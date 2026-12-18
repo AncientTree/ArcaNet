@@ -168,7 +168,7 @@ pub async fn run_peer_node(
     }
 
     // 中继预约状态：listener_id -> 对应的中继 PeerId；已成功预约的中继集合
-    let mut circuit_listeners: HashMap<libp2p::swarm::ListenerId, PeerId> = HashMap::new();
+    let mut circuit_listeners: HashMap<libp2p::core::transport::ListenerId, PeerId> = HashMap::new();
     let mut reserved_relays: HashSet<PeerId> = HashSet::new();
 
     // 周期重试（首次 tick 立即触发）：保证拨号失败 / 中继预约丢失后能自动恢复
