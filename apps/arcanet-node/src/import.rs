@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 const SOURCE_UPLOAD_FILES: &str = "annas_archive/upload_files";
 const SOURCE_UPLOAD_RECORDS: &str = "annas_archive/upload_records";
 const SOURCE_DUXIU_RECORDS: &str = "annas_archive/duxiu_records";
+const SOURCE_DUXIU_FILES: &str = "annas_archive/duxiu_files";
 
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
@@ -62,11 +63,19 @@ struct DuxiuMeta {
     author: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct DuxiuFileMeta {
+    aacid: String,
+    filesize: Option<u64>,
+}
+
 #[derive(Debug, Default)]
 struct MetadataIndex {
     upload_files: HashMap<String, FileMeta>,
     upload_records: HashMap<String, RecordMeta>,
     duxiu_records: HashMap<String, DuxiuMeta>,
+    /// Keyed by both `md5` and `original_md5` from duxiu_files records.
+    duxiu_files: HashMap<String, DuxiuFileMeta>,
 }
 
 fn collect_files(path: &Path) -> Result<Vec<PathBuf>> {
@@ -322,6 +331,28 @@ fn load_metadata(
                 if let Some(md) = value.get("metadata") {
                     let rec = parse_record_meta(aacid, md);
                     index.upload_records.insert(md5, rec);
+                }
+            } else if aacid.starts_with("aacid__duxiu_files_") {
+                if let Some(md) = value.get("metadata") {
+                    let md5 = json_str(md.get("md5")).map(|s| s.to_ascii_lowercase());
+                    let original_md5 =
+                        json_str(md.get("original_md5")).map(|s| s.to_ascii_lowercase());
+                    let original_pdf_md5 =
+                        json_str(md.get("original_pdf_md5")).map(|s| s.to_ascii_lowercase());
+                    let keys: Vec<String> = [md5.clone(), original_md5.clone(), original_pdf_md5]
+                        .into_iter()
+                        .flatten()
+                        .filter(|m| target_md5s.contains(m))
+                        .collect();
+                    if !keys.is_empty() {
+                        let meta = DuxiuFileMeta {
+                            aacid: aacid.to_string(),
+                            filesize: md.get("filesize").and_then(|v| v.as_u64()),
+                        };
+                        for key in keys {
+                            index.duxiu_files.insert(key, meta.clone());
+                        }
+                    }
                 }
             } else if aacid.starts_with("aacid__duxiu_records_") && !duxiu_files.contains(path) {
                 duxiu_files.push(path.clone());
@@ -851,9 +882,15 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
     };
     if !options.metadata.is_empty() {
         println!(
-            "已加载元数据: upload_files {} 条, upload_records {} 条(按 md5), duxiu_records {} 条; 目标文件 {} 个",
+            "已加载元数据: upload_files {} 条, upload_records {} 条(按 md5), duxiu_files {} 个匹配, duxiu_records {} 条; 目标文件 {} 个",
             metadata.upload_files.len(),
             metadata.upload_records.len(),
+            metadata
+                .duxiu_files
+                .values()
+                .map(|m| m.aacid.as_str())
+                .collect::<HashSet<_>>()
+                .len(),
             metadata.duxiu_records.len(),
             targets.len()
         );
@@ -918,6 +955,7 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
             },
         };
         let record = metadata.upload_records.get(&md5);
+        let duxiu_file = metadata.duxiu_files.get(&md5);
 
         if let Some(expected_md5) = file_meta.and_then(|m| m.md5.as_deref()) {
             if !md5.eq_ignore_ascii_case(expected_md5) {
@@ -974,6 +1012,15 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
                     filesize: None,
                 });
             }
+        }
+        if let Some(df) = duxiu_file {
+            sources.push(SourceRef {
+                source: SOURCE_DUXIU_FILES.to_string(),
+                aacid: Some(df.aacid.clone()),
+                filepath: None,
+                md5: Some(md5.clone()),
+                filesize: df.filesize.or(Some(file_size)),
+            });
         }
 
         let meta_title = record_title.clone().or_else(|| {

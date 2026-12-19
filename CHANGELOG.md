@@ -23,6 +23,7 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
   - `lookup` 支持 `md5:<32hex>`、`aacid:<...>`、`book:<64hex>` 精确查询本地 manifest 库
   - `import` 导入 ATor/Anna's Archive `upload_files` 数据包：`--metadata` 可重复传入文件或目录，自动识别 `upload_files`（aacid→文件信息）/ `upload_records`（md5→filepath、exiftool/pikepdf 的 Title/Author/Creator、duxiu_ssid）/ `duxiu_records`（ssid→record.title/author 回退），支持 `.jsonl`/`.jsonl.seekable.zst`；md5/filesize 校验、按 `book_id` 去重并合并来源、已存在条目回填标题/作者、配额保护、`--dry-run`、`--max-file-size`
   - 无 AA 元数据时的本地嵌入式提取：GBK/GB18030/UTF-16 文本识别（不再把 GBK txt 标为 bin）、文本 `《书名》`/`书名：`/`作者：` 解析、PDF Info/XMP 标题作者解析；已存在 manifest 回填时不重新编码
+  - 支持 `aacid__duxiu_files_` 元数据：按 md5 / original_md5 / original_pdf_md5 匹配目标文件并在 manifest 中追加 `annas_archive/duxiu_files` 来源
 - `crates/arcanet-node/src/import.rs`：AAC 数据包解包/导入协议与魔数类型提示
 - 文档：新增 `docs/开发日志.md`（数据包格式、解包方式、实测结果）
 
