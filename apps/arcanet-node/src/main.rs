@@ -11,7 +11,7 @@ enum NodeMode {
 }
 
 #[derive(Parser)]
-#[command(name = "arcanet-node", about = "ArcaNet Distributed Storage Daemon")]
+#[command(name = "arcanet-node", version, about = "ArcaNet Distributed Storage Daemon")]
 struct Cli {
     /// 运行模式: relay (公网VPS) 或 peer (家用PC)
     #[arg(long, value_enum, default_value_t = NodeMode::Peer)]

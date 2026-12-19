@@ -1,0 +1,179 @@
+# ArcaNet
+
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可证)
+[![Rust](https://img.shields.io/badge/rust-1.83%2B-orange.svg)](https://www.rust-lang.org)
+[![Release](https://img.shields.io/github/v/release/AncientTree/ArcaNet?include_prereleases&label=release)](https://github.com/AncientTree/ArcaNet/releases)
+
+ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。它以一个纯守护进程二进制运行，同时支持公网 VPS 中继节点与家用宽带对等节点，通过 Circuit Relay v2 + DCUtR 实现跨 NAT 的节点互联。
+
+> **当前状态：`v0.1.0-alpha`（基础设施验证版）** —— 仅完成里程碑 **M1：多点在线与内网穿透**，存储、加密、检索等功能在后续里程碑中实现，详见[路线图](#路线图)。
+
+## 特性
+
+当前版本（M1）已实现：
+
+- **持久化身份**：Ed25519 密钥保存在 `<data-dir>/identity.key`，重启后 `PeerId` 不变
+- **双传输栈**：QUIC v1（UDP 4001）优先，TCP + Noise + Yamux（TCP 4001）备选
+- **节点发现**：Kademlia DHT（`/arcanet/kad/0.1.0`）+ Identify + Ping + AutoNAT
+- **内网穿透**：Circuit Relay v2 中继预约与中继连接，连接建立后由 DCUtR 自动打洞升级为 UDP 直连
+- **自动恢复**：15 秒周期重试中继拨号、中继预约与目标节点拨号，网络恢复后无需重启进程
+- **单一二进制**：`--mode relay`（公网 VPS）与 `--mode peer`（家用 PC）共用 `arcanet-node`
+
+## 下载安装
+
+从 [GitHub Releases](https://github.com/AncientTree/ArcaNet/releases) 下载对应平台的压缩包。产物命名格式为：
+
+```text
+arcanet-node-<版本>-<目标平台>.zip       # Windows
+arcanet-node-<版本>-<目标平台>.tar.gz    # Linux
+```
+
+解压后目录包含可执行文件、`README.md`、`LICENSE-MIT` 与 `LICENSE-APACHE`。
+
+发布页同时提供 `SHA256SUMS.txt`，下载后可校验完整性：
+
+```powershell
+# Windows PowerShell
+Get-FileHash .\arcanet-node-0.1.0-alpha-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+```
+
+```bash
+# Linux
+sha256sum -c SHA256SUMS.txt
+```
+
+## 快速开始
+
+以下示例中 `<...>` 为需要替换的占位符（公网 IP、`PeerId` 等），请勿直接复制占位符。
+
+### 1. 启动中继 / 引导节点（公网 VPS）
+
+```bash
+./arcanet-node --mode relay --port 4001 --public-ip <PUBLIC_IP> --data-dir /var/lib/arcanet
+```
+
+启动日志会输出本地 `Local PeerId` 以及可用的引导地址：
+
+```text
+Local PeerId: 12D3KooW...
+Bootstrap Addr (QUIC): /ip4/<PUBLIC_IP>/udp/4001/quic-v1/p2p/<RELAY_PEER_ID>
+Bootstrap Addr (TCP):  /ip4/<PUBLIC_IP>/tcp/4001/p2p/<RELAY_PEER_ID>
+```
+
+请确保防火墙 / 安全组同时放行 **UDP 4001** 与 **TCP 4001**。
+
+### 2. 启动家用宽带节点（PC-A）
+
+```powershell
+.\arcanet-node.exe --mode peer --port 4001 --data-dir D:\arcanet-data `
+  --bootstrap /ip4/<PUBLIC_IP>/udp/4001/quic-v1/p2p/<RELAY_PEER_ID>
+```
+
+确认日志出现 `Listening on .../p2p-circuit/...`，表示中继预约成功。
+
+### 3. 启动第二个对等节点并连接 PC-A（PC-B）
+
+```powershell
+.\arcanet-node.exe --mode peer --port 4001 --data-dir D:\arcanet-data `
+  --bootstrap /ip4/<PUBLIC_IP>/udp/4001/quic-v1/p2p/<RELAY_PEER_ID> `
+  --dial-peer <PC_A_PEER_ID>
+```
+
+连接建立后应依次看到 `Type=RELAY`、`[DCUtR Hole-Punching] ... Ok(...)`、`Type=DIRECT` 以及 `[Ping]` 延迟日志。
+
+> 完整的四节点联调拓扑、预期日志与踩坑排查见 [`docs/M1-四节点联调调试文档.md`](docs/M1-四节点联调调试文档.md)。
+
+## 命令行参数
+
+| 参数 | 取值 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--mode` | `relay` \| `peer` | `peer` | 运行模式：公网中继/引导节点或家用对等节点 |
+| `--port` | `u16` | `4001` | 同时监听 UDP/QUIC 与 TCP 端口 |
+| `--data-dir` | 路径 | `./arcanet-data` | 数据目录（保存 `identity.key`），建议使用绝对路径 |
+| `--public-ip` | IPv4 | 无 | 仅 relay 模式：声明公网 IP 并打印引导地址 |
+| `--bootstrap` | Multiaddr | 无 | 仅 peer 模式：引导/中继节点地址，可重复传入 |
+| `--dial-peer` | PeerId | 无 | 仅 peer 模式：经首个中继主动拨号的目标节点 |
+| `-V`, `--version` | — | — | 打印版本号 |
+| `-h`, `--help` | — | — | 打印帮助 |
+
+日志级别可通过 `RUST_LOG` 环境变量调整，例如：
+
+```bash
+RUST_LOG=info,arcanet_p2p=debug ./arcanet-node --mode peer --bootstrap <ADDR>
+```
+
+## 从源码构建
+
+需要 Rust **1.83 及以上**（[安装 rustup](https://rustup.rs)）。
+
+```bash
+git clone https://github.com/AncientTree/ArcaNet.git
+cd ArcaNet
+cargo build --release
+```
+
+产物位于 `target/release/arcanet-node`（Windows 下为 `arcanet-node.exe`）。
+
+## 打包发布
+
+仓库提供本地打包脚本，生成带目标平台三元组命名的压缩包与校验和（输出到 `dist/`）：
+
+```powershell
+# Windows PowerShell
+.\scripts\package-windows.ps1          # 可加 -SkipBuild 跳过编译
+```
+
+```bash
+# Linux / WSL
+./scripts/package.sh                   # 可加 SKIP_BUILD=1 跳过编译
+```
+
+发布步骤：
+
+```bash
+git tag v0.1.0-alpha
+git push origin master --tags
+# 在 GitHub Releases 页面上传 dist/ 下的压缩包与 SHA256SUMS.txt
+```
+
+## 路线图
+
+| 阶段 | 名称 | 验收标准 | 状态 |
+| --- | --- | --- | --- |
+| **M1** | 多点在线与内网穿透 | 四节点测试网：两台 VPS 固定 PeerId 启动中继；两台 PC 经中继互相发现并触发 DCUtR 打洞；支持 Ping 测速 | ✅ 已完成 |
+| M2 | 分片存储与 P2P 传输 | `encode_book` / `decode_book`（AES-256-GCM + RS(2,2)）与 5 GiB 本地分片仓库；跨节点分片推送与拉取校验 | 计划中 |
+| M3 | FTS5 检索与整书闭环 | 导入三册《资治通鉴》PDF；关键词检索并一键还原；任意关闭 2 个节点仍可完整下载 | 计划中 |
+| M4 | 托盘与 VS Code WebUI | 系统托盘、`rust-embed` 内嵌前端、i18n 多语言切换，完成 v0.1-alpha 完整体 | 计划中 |
+
+## 项目结构
+
+```text
+ArcaNet/
+├── apps/
+│   └── arcanet-node/          # 统一二进制入口（relay / peer 模式）
+├── crates/
+│   └── arcanet-p2p/           # libp2p 网络层（QUIC/TCP/Kademlia/Relay/DCUtR/AutoNAT）
+├── docs/
+│   └── M1-四节点联调调试文档.md # 四节点联调与排查指南
+├── scripts/
+│   ├── package-windows.ps1    # Windows 打包脚本
+│   └── package.sh             # Linux / WSL 打包脚本
+├── 设计文档.md                 # 软件设计文档（SDD v0.1）
+├── CHANGELOG.md
+└── Cargo.toml                 # Cargo Workspace 配置
+```
+
+后续里程碑将新增 `arcanet-core`、`arcanet-storage`、`arcanet-index`、`arcanet-api`、`arcanet-ledger`（v1.0）等 crate。
+
+## 文档
+
+- [设计文档（SDD v0.1）](设计文档.md)
+- [M1 四节点联调调试文档](docs/M1-四节点联调调试文档.md)
+- [更新日志](CHANGELOG.md)
+
+## 许可证
+
+本项目采用双许可，任选其一：
+
+- [MIT License](LICENSE-MIT)
+- [Apache License 2.0](LICENSE-APACHE)

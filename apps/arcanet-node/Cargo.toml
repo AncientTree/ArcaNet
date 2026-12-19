@@ -2,7 +2,12 @@
 name = "arcanet-node"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Single-binary ArcaNet node daemon supporting relay (public VPS) and peer (home PC) modes."
+keywords = ["p2p", "distributed-storage", "libp2p", "nat-traversal"]
+categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
 anyhow.workspace = true

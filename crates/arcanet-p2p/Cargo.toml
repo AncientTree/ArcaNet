@@ -2,7 +2,12 @@
 name = "arcanet-p2p"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "P2P networking layer for ArcaNet: QUIC/TCP, Kademlia DHT, Circuit Relay v2 and DCUtR NAT traversal built on libp2p."
+keywords = ["p2p", "libp2p", "kademlia", "nat-traversal"]
+categories = ["network-programming"]
 
 [dependencies]
 anyhow.workspace = true

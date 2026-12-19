@@ -6,9 +6,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-alpha"
 edition = "2021"
+rust-version = "1.83"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/AncientTree/ArcaNet"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -31,3 +33,8 @@ libp2p = { version = "0.54", features = [
 tokio = { version = "1.41", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
