@@ -16,6 +16,7 @@ arcanet-core = { path = "../../crates/arcanet-core" }
 arcanet-p2p = { path = "../../crates/arcanet-p2p" }
 arcanet-storage = { path = "../../crates/arcanet-storage" }
 base64.workspace = true
+encoding_rs.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 tracing.workspace = true

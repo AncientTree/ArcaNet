@@ -16,7 +16,7 @@
 //! `allthethings/page/sources/upload.py` and `duxiu.py`.
 
 use anyhow::{bail, Context, Result};
-use arcanet_core::{encode_book, BookMetadata, ManifestEnvelope, SourceRef};
+use arcanet_core::{chunk_id_of, encode_book, BookMetadata, ManifestEnvelope, SourceRef};
 use arcanet_storage::Vault;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use md5::{Digest, Md5};
@@ -412,6 +412,347 @@ fn compute_file_md5(path: &Path) -> Result<String> {
     Ok(out)
 }
 
+fn decode_text_best(data: &[u8]) -> Option<String> {
+    if data.is_empty() {
+        return Some(String::new());
+    }
+    if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(&data[3..]).ok().map(|s| s.to_string());
+    }
+    if data.starts_with(&[0xFF, 0xFE]) {
+        let (text, _, had_errors) = encoding_rs::UTF_16LE.decode(data);
+        if !had_errors {
+            return Some(text.into_owned());
+        }
+    }
+    if data.starts_with(&[0xFE, 0xFF]) {
+        let (text, _, had_errors) = encoding_rs::UTF_16BE.decode(data);
+        if !had_errors {
+            return Some(text.into_owned());
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(data) {
+        return Some(text.to_string());
+    }
+    let (text, _, had_errors) = encoding_rs::GB18030.decode(data);
+    if !had_errors {
+        Some(text.into_owned())
+    } else {
+        None
+    }
+}
+
+fn looks_like_text(text: &str) -> bool {
+    let mut total = 0usize;
+    let mut control = 0usize;
+    for ch in text.chars().take(8192) {
+        if ch == '\0' {
+            return false;
+        }
+        total += 1;
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t' | '\x0c') {
+            control += 1;
+        }
+    }
+    total == 0 || control * 50 <= total
+}
+
+fn line_labeled_value(line: &str, labels: &[&str]) -> Option<String> {
+    let sep_pos = line
+        .char_indices()
+        .find(|(_, c)| matches!(c, ':' | '：' | '='))
+        .map(|(i, _)| i)?;
+    let key: String = line[..sep_pos]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    for label in labels {
+        let compact: String = label.chars().filter(|c| !c.is_whitespace()).collect();
+        if key == compact {
+            let value = line[sep_pos..]
+                .trim_start_matches(|c: char| matches!(c, ':' | '：' | '=') || c.is_whitespace())
+                .trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn clean_text_candidate(value: Option<String>) -> Option<String> {
+    let text = value?;
+    let cleaned = text
+        .trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '"' || c == '\'')
+        .trim()
+        .to_string();
+    if cleaned.is_empty() || cleaned.chars().count() > 200 {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn extract_text_metadata(text: &str) -> (Option<String>, Option<String>) {
+    let mut title: Option<String> = None;
+    let mut author: Option<String> = None;
+    let mut first_plain_line: Option<String> = None;
+
+    for (index, raw) in text.lines().enumerate() {
+        if index > 200 {
+            break;
+        }
+        let line = raw.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        if title.is_none() {
+            if let (Some(a), Some(b)) = (line.find('《'), line.find('》')) {
+                if b > a + '《'.len_utf8() {
+                    let cand = line[a + '《'.len_utf8()..b].trim();
+                    if !cand.is_empty() && cand.chars().count() <= 120 {
+                        title = Some(cand.to_string());
+                    }
+                }
+            }
+            if title.is_none() {
+                if let Some(v) = line_labeled_value(
+                    line,
+                    &[
+                        "书名",
+                        "标题",
+                        "书籍名称",
+                        "名称",
+                        "作品名",
+                        "小说名",
+                        "片名",
+                        "剧名",
+                        "Title",
+                    ],
+                ) {
+                    title = Some(v);
+                }
+            }
+        }
+        if author.is_none() {
+            if let Some(v) = line_labeled_value(line, &["作者", "Author", "原著"]) {
+                author = Some(v);
+            }
+        }
+        if title.is_none() && first_plain_line.is_none() {
+            let skip = line.contains("作者")
+                || line.contains("http")
+                || line.contains("www.")
+                || line.contains("下载")
+                || line.contains("声明")
+                || line.contains("版权")
+                || line.contains("简介")
+                || line.starts_with('[')
+                || line.starts_with("新");
+            if !skip && line.chars().count() >= 2 && line.chars().count() <= 60 {
+                first_plain_line = Some(line.to_string());
+            }
+        }
+        if title.is_some() && author.is_some() {
+            break;
+        }
+    }
+    if title.is_none() {
+        title = first_plain_line;
+    }
+    (title, author)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn pdf_decode_string(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let (text, _, had_errors) = encoding_rs::UTF_16BE.decode(bytes);
+        if !had_errors {
+            return Some(text.into_owned());
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Some(text.to_string());
+    }
+    let (text, _, had_errors) = encoding_rs::GB18030.decode(bytes);
+    if !had_errors {
+        return Some(text.into_owned());
+    }
+    Some(bytes.iter().map(|&b| b as char).collect())
+}
+
+fn find_pdf_info_string(data: &[u8], key: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos + key.len() < data.len() {
+        let offset = find_subslice(&data[pos..], key)?;
+        let key_end = pos + offset + key.len();
+        pos = key_end;
+        let mut i = key_end;
+        while i < data.len() && data[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= data.len() {
+            continue;
+        }
+        let candidate = match data[i] {
+            b'(' => {
+                let mut out = Vec::new();
+                let mut depth = 1usize;
+                let mut j = i + 1;
+                while j < data.len() && depth > 0 {
+                    let b = data[j];
+                    if b == b'\\' {
+                        j += 1;
+                        if j >= data.len() {
+                            break;
+                        }
+                        match data[j] {
+                            b'n' => out.push(b'\n'),
+                            b'r' => out.push(b'\r'),
+                            b't' => out.push(b'\t'),
+                            b'(' => out.push(b'('),
+                            b')' => out.push(b')'),
+                            b'\\' => out.push(b'\\'),
+                            b'0'..=b'7' => {
+                                let mut v = (data[j] - b'0') as u32;
+                                let mut consumed = 1usize;
+                                while consumed < 3
+                                    && j + 1 < data.len()
+                                    && (b'0'..=b'7').contains(&data[j + 1])
+                                {
+                                    j += 1;
+                                    v = v * 8 + (data[j] - b'0') as u32;
+                                    consumed += 1;
+                                }
+                                out.push(v as u8);
+                            }
+                            other => out.push(other),
+                        }
+                    } else if b == b'(' {
+                        depth += 1;
+                        out.push(b);
+                    } else if b == b')' {
+                        depth -= 1;
+                        if depth > 0 {
+                            out.push(b);
+                        }
+                    } else {
+                        out.push(b);
+                    }
+                    j += 1;
+                }
+                pdf_decode_string(&out)
+            }
+            b'<' if i + 1 < data.len() && data[i + 1] != b'<' => {
+                let rel_end = data[i + 1..].iter().position(|&b| b == b'>')?;
+                let hexpart = &data[i + 1..i + 1 + rel_end];
+                let mut bytes = Vec::new();
+                let mut hi: Option<u8> = None;
+                for &c in hexpart {
+                    if c.is_ascii_whitespace() {
+                        continue;
+                    }
+                    let v = match c {
+                        b'0'..=b'9' => c - b'0',
+                        b'a'..=b'f' => c - b'a' + 10,
+                        b'A'..=b'F' => c - b'A' + 10,
+                        _ => continue,
+                    };
+                    if let Some(h) = hi.take() {
+                        bytes.push(h * 16 + v);
+                    } else {
+                        hi = Some(v);
+                    }
+                }
+                pdf_decode_string(&bytes)
+            }
+            _ => None,
+        };
+        if let Some(text) = candidate {
+            let cleaned = text.trim_matches('\0').trim().to_string();
+            if !cleaned.is_empty()
+                && cleaned.chars().count() <= 300
+                && !cleaned
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+            {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+fn decode_xml_entities(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_xmp_value(data: &[u8], tag: &[u8]) -> Option<String> {
+    let start = find_subslice(data, tag)? + tag.len();
+    let end = (start + 2048).min(data.len());
+    let slice = &data[start..end];
+    let raw = if let Some(li_pos) = find_subslice(slice, b"<rdf:li") {
+        let after_tag = &slice[li_pos + 7..];
+        let gt = after_tag.iter().position(|&b| b == b'>')?;
+        let content = &after_tag[gt + 1..];
+        let lt = content.iter().position(|&b| b == b'<')?;
+        String::from_utf8_lossy(&content[..lt]).trim().to_string()
+    } else {
+        let gt = slice.iter().position(|&b| b == b'>')?;
+        let content = &slice[gt + 1..];
+        let lt = content.iter().position(|&b| b == b'<')?;
+        String::from_utf8_lossy(&content[..lt]).trim().to_string()
+    };
+    if raw.is_empty() {
+        None
+    } else {
+        Some(decode_xml_entities(&raw))
+    }
+}
+
+fn is_junk_pdf_metadata(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    text.trim().is_empty() || lower.contains("untitled") || lower.contains("microsoft word")
+}
+
+fn extract_pdf_metadata(data: &[u8]) -> (Option<String>, Option<String>) {
+    let title = find_pdf_info_string(data, b"/Title")
+        .filter(|s| !is_junk_pdf_metadata(s))
+        .or_else(|| extract_xmp_value(data, b"<dc:title"))
+        .filter(|s| !is_junk_pdf_metadata(s));
+    let author = find_pdf_info_string(data, b"/Author")
+        .filter(|s| !is_junk_pdf_metadata(s))
+        .or_else(|| extract_xmp_value(data, b"<dc:creator"))
+        .filter(|s| !is_junk_pdf_metadata(s));
+    (clean_text_candidate(title), clean_text_candidate(author))
+}
+
+fn extract_embedded_metadata(data: &[u8]) -> (Option<String>, Option<String>) {
+    if data.starts_with(b"%PDF") {
+        return extract_pdf_metadata(data);
+    }
+    if let Some(text) = decode_text_best(data) {
+        if looks_like_text(&text) {
+            let (title, author) = extract_text_metadata(&text);
+            return (clean_text_candidate(title), clean_text_candidate(author));
+        }
+    }
+    (None, None)
+}
+
 fn detect_type_hint(data: &[u8], meta_filepath: Option<&str>) -> String {
     if let Some(p) = meta_filepath {
         if let Some(ext) = Path::new(p).extension().and_then(|e| e.to_str()) {
@@ -445,8 +786,12 @@ fn detect_type_hint(data: &[u8], meta_filepath: Option<&str>) -> String {
         "7z".into()
     } else if data.starts_with(b"Rar!") {
         "rar".into()
-    } else if std::str::from_utf8(data).is_ok() {
-        "txt".into()
+    } else if let Some(text) = decode_text_best(data) {
+        if looks_like_text(&text) {
+            "txt".into()
+        } else {
+            "bin".into()
+        }
     } else {
         "bin".into()
     }
@@ -574,6 +919,13 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
         };
         let record = metadata.upload_records.get(&md5);
 
+        if let Some(expected_md5) = file_meta.and_then(|m| m.md5.as_deref()) {
+            if !md5.eq_ignore_ascii_case(expected_md5) {
+                errors += 1;
+                println!("[Import][跳过] {name}: md5 不匹配（计算 {md5}, 元数据 {expected_md5}）");
+                continue;
+            }
+        }
         let data = match fs::read(file) {
             Ok(data) => data,
             Err(e) => {
@@ -582,33 +934,16 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
                 continue;
             }
         };
-        let encoded = match encode_book(&data) {
-            Ok(encoded) => encoded,
-            Err(e) => {
-                errors += 1;
-                println!("[Import][跳过] {name}: 编码失败: {e}");
-                continue;
-            }
-        };
-        if let Some(expected_md5) = file_meta.and_then(|m| m.md5.as_deref()) {
-            if !encoded.md5.eq_ignore_ascii_case(expected_md5) {
-                errors += 1;
-                println!(
-                    "[Import][跳过] {name}: md5 不匹配（计算 {}, 元数据 {}）",
-                    encoded.md5, expected_md5
-                );
-                continue;
-            }
-        }
+        let book_id = chunk_id_of(&data);
+        let manifest_path = manifest_dir.join(format!("{book_id}.json"));
+        let (embedded_title, embedded_author) = extract_embedded_metadata(&data);
 
         let filepath = record
             .and_then(|r| r.filepath.clone())
             .or_else(|| file_meta.and_then(|m| m.filepath.clone()));
-        let record_title = record.and_then(|r| r.title.clone());
-        let record_author = record.and_then(|r| r.author.clone());
+        let record_title = record.and_then(|r| r.title.clone()).or(embedded_title);
+        let record_author = record.and_then(|r| r.author.clone()).or(embedded_author);
         let type_hint = detect_type_hint(&data, filepath.as_deref());
-        let book_id = encoded.manifest.book_id.clone();
-        let manifest_path = manifest_dir.join(format!("{book_id}.json"));
 
         let mut sources: Vec<SourceRef> = Vec::new();
         if file_meta.is_some() || name.starts_with("aacid__upload_files_") {
@@ -618,7 +953,7 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
                 filepath: file_meta
                     .and_then(|m| m.filepath.clone())
                     .or_else(|| filepath.clone()),
-                md5: Some(encoded.md5.clone()),
+                md5: Some(md5.clone()),
                 filesize: Some(file_size),
             });
         }
@@ -627,7 +962,7 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
                 source: SOURCE_UPLOAD_RECORDS.to_string(),
                 aacid: Some(rec.aacid.clone()),
                 filepath: rec.filepath.clone(),
-                md5: Some(encoded.md5.clone()),
+                md5: Some(md5.clone()),
                 filesize: Some(file_size),
             });
             if let Some(duxiu_aacid) = &rec.duxiu_aacid {
@@ -697,6 +1032,14 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
             continue;
         }
 
+        let encoded = match encode_book(&data) {
+            Ok(encoded) => encoded,
+            Err(e) => {
+                errors += 1;
+                println!("[Import][跳过] {name}: 编码失败: {e}");
+                continue;
+            }
+        };
         let needed: u64 = encoded.chunks.iter().map(|c| c.data.len() as u64).sum();
         let usage = vault.usage_bytes()?;
         if usage.saturating_add(needed) > vault.quota_bytes() {
@@ -731,7 +1074,7 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
         let metadata_record = BookMetadata {
             title,
             author: record_author.unwrap_or_default(),
-            md5: Some(encoded.md5.clone()),
+            md5: Some(md5.clone()),
             sha256: Some(encoded.sha256.clone()),
             sources,
         };
