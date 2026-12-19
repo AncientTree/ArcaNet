@@ -287,9 +287,24 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
         };
 
         if manifest_path.exists() {
-            // Same content already imported: only merge provenance.
+            // Same content already imported: only merge provenance/title.
+            let meta_title = meta
+                .and_then(|m| m.filepath.as_deref())
+                .and_then(|p| Path::new(p).file_stem())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             if let Ok(json) = fs::read_to_string(&manifest_path) {
                 if let Ok(mut envelope) = ManifestEnvelope::from_json(&json) {
+                    let mut changed = false;
+                    if let Some(title) = &meta_title {
+                        if envelope.metadata.title.is_empty()
+                            || envelope.metadata.title.starts_with("aacid__")
+                        {
+                            envelope.metadata.title = title.clone();
+                            changed = true;
+                        }
+                    }
                     let already = envelope
                         .metadata
                         .sources
@@ -297,6 +312,9 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
                         .any(|s| s.source == source.source && s.aacid == source.aacid);
                     if !already {
                         envelope.metadata.sources.push(source);
+                        changed = true;
+                    }
+                    if changed {
                         if let Ok(updated) = envelope.to_json() {
                             let _ = write_atomic(&manifest_path, &updated);
                         }
@@ -361,8 +379,8 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
         imported += 1;
         println!(
             "[Import] {name} -> book_id={} manifest_id={} size={} type={type_hint} md5={} chunks={}",
-            short_id(&book_id),
-            short_id(&envelope.manifest_id),
+            book_id,
+            envelope.manifest_id,
             file_size,
             encoded.md5,
             encoded.chunks.len()

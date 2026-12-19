@@ -103,7 +103,7 @@ struct DownloadArgs {
 
 #[derive(Args)]
 struct LookupArgs {
-    /// md5:<32hex> | aacid:<...> | book:<64hex>（也可直接传 32 位 md5 或 64 位 book_id）
+    /// md5:<32hex> | aacid:<...> | book:<64hex 或 ≥8 位前缀>（也可直接传完整 md5/book_id）
     query: String,
     #[command(flatten)]
     overrides: Overrides,
@@ -297,16 +297,23 @@ fn lookup_local(manifest_dir: &Path, query: &str) -> Result<()> {
     } else if let Some(rest) = query.strip_prefix("aacid:") {
         ("aacid", rest.trim().to_string())
     } else if let Some(rest) = query.strip_prefix("book:") {
-        ("book", rest.trim().to_ascii_lowercase())
+        let v = rest.trim().to_ascii_lowercase();
+        if v.len() < 8 || v.len() > 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("book 查询需要 8~64 位十六进制前缀或完整 book_id，收到: {v}");
+        }
+        ("book", v)
     } else {
         let q = query.trim();
         if q.len() == 32 && q.bytes().all(|b| b.is_ascii_hexdigit()) {
             ("md5", q.to_ascii_lowercase())
         } else if q.len() == 64 && q.bytes().all(|b| b.is_ascii_hexdigit()) {
             ("book", q.to_ascii_lowercase())
+        } else if (8..64).contains(&q.len()) && q.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // Short book_id prefix (as printed in import logs).
+            ("book", q.to_ascii_lowercase())
         } else {
             bail!(
-                "无法识别的查询 '{}'，请使用 md5:<32hex> / aacid:<...> / book:<64hex>",
+                "无法识别的查询 '{}'，请使用 md5:<32hex> / aacid:<...> / book:<64hex 或前缀>",
                 query
             );
         }
@@ -353,7 +360,7 @@ fn lookup_local(manifest_dir: &Path, query: &str) -> Result<()> {
                 .sources
                 .iter()
                 .any(|s| s.aacid.as_deref() == Some(value.as_str())),
-            "book" => envelope.core.book_id == value,
+            "book" => envelope.core.book_id.starts_with(&value),
             _ => false,
         };
         if hit {
@@ -369,6 +376,9 @@ fn lookup_local(manifest_dir: &Path, query: &str) -> Result<()> {
                 path.display()
             );
         }
+    }
+    if matches > 1 {
+        println!("共匹配 {matches} 条，可提供更长的 book_id 前缀以缩小范围");
     }
     if matches == 0 {
         bail!(
