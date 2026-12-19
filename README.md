@@ -6,7 +6,7 @@
 
 ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。它以一个纯守护进程二进制运行，同时支持公网 VPS 中继节点与家用宽带对等节点，通过 Circuit Relay v2 + DCUtR 实现跨 NAT 的节点互联。
 
-> **当前状态**：已发布 `v0.1.0-alpha`（里程碑 **M1：多点在线与内网穿透**）；仓库中已完成 **M2：分片存储与 P2P 传输**（待发新版本），检索（M3）与 WebUI（M4）计划中，详见[路线图](#路线图)。
+> **当前状态**：已发布 `v0.2.0-alpha`（里程碑 **M1：多点在线与内网穿透** + **M2：分片存储与 P2P 传输**），检索（M3）与 WebUI（M4）计划中，详见[路线图](#路线图)。
 
 ## 特性
 
@@ -37,7 +37,7 @@ arcanet-node-<版本>-<目标平台>.tar.gz    # Linux
 
 ```powershell
 # Windows PowerShell
-Get-FileHash .\arcanet-node-0.1.0-alpha-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-FileHash .\arcanet-node-0.2.0-alpha-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 ```
 
 ```bash
@@ -167,7 +167,7 @@ cargo build --release
 发布步骤：
 
 ```bash
-git tag v0.1.0-alpha
+git tag v0.2.0-alpha
 git push origin master --tags
 # 在 GitHub Releases 页面上传 dist/ 下的压缩包与 SHA256SUMS.txt
 ```
@@ -177,7 +177,7 @@ git push origin master --tags
 | 阶段 | 名称 | 验收标准 | 状态 |
 | --- | --- | --- | --- |
 | **M1** | 多点在线与内网穿透 | 四节点测试网：两台 VPS 固定 PeerId 启动中继；两台 PC 经中继互相发现并触发 DCUtR 打洞；支持 Ping 测速 | ✅ 已完成 |
-| **M2** | 分片存储与 P2P 传输 | `encode_book` / `decode_book`（AES-256-GCM + RS(2,2)）与 5 GiB 本地分片仓库；跨节点分片推送与拉取校验 | ✅ 已完成（待发版） |
+| **M2** | 分片存储与 P2P 传输 | `encode_book` / `decode_book`（AES-256-GCM + RS(2,2)）与 5 GiB 本地分片仓库；跨节点分片推送与拉取校验 | ✅ 已完成 |
 | M3 | FTS5 检索与整书闭环 | 导入三册《资治通鉴》PDF；关键词检索并一键还原；任意关闭 2 个节点仍可完整下载 | 计划中 |
 | M4 | 托盘与 VS Code WebUI | 系统托盘、`rust-embed` 内嵌前端、i18n 多语言切换，完成 v0.1-alpha 完整体 | 计划中 |
 

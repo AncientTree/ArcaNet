@@ -2,7 +2,7 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.2.0-alpha] - 2026-12-19
 
 对应设计文档里程碑 **M2：分片存储与 P2P 传输**。
 
@@ -21,6 +21,9 @@
   - 分片 `Put` / `Get` 服务接入 relay 与 peer 节点
   - relay circuit 限额提升至 1 GiB / 10 分钟（原默认 128 KiB / 2 分钟）
   - 上传轮询分发到 本机 + `--target` 节点；下载本地优先、远端拉取、按条带 K 片重组（容忍任意 2 节点离线）
+  - 下载按条带按需请求分片，候选分片轮换，单个分片失败不再拖死整个任务；按 Ping RTT 优先选择低延迟节点
+  - 启用 libp2p DNS 特性：`--bootstrap` 支持 `/dns4/<域名>` 等域名 multiaddr，`--public-ip` 支持 IPv4/IPv6/域名
+  - 中继预约改为连接建立后立即触发，避免启动时的预约竞态
 - `arcanet-node`：新增 `--quota-bytes`、`--upload`、`--title`、`--author`、`--manifest-out`、`--target`、`--download`、`--output`、`--exit-after-task`
 - 文档：`docs/M2-四节点分片传输调试文档.md`；`设计文档.md` 补充 M2 设计章节
 
@@ -28,12 +31,14 @@
 
 - `arcanet-core` 21 项、`arcanet-storage` 7 项、`arcanet-p2p` 3 项单元测试
 - 本机四实例端到端验证：10 MiB 文件 → 12 分片分布于 4 节点，还原 SHA-256 一致；停 2 节点后仍可还原
+- 跨机器四节点验证：7.5 MB PDF → 2 条带 8 分片分布到 2 台 VPS + PC-A + PC-B，PC-B 还原并校验通过；关闭节点后按剩余可用分片重组成功
 
 ### Known Issues
 
 - 整文件一次性加解密，内存峰值约为文件大小的数倍
 - M2 的 manifest 需手工复制到下载方（索引/API 在 M3/M4 实现）
 - 真实跨 NAT 打洞复测仍为 M1 遗留项
+- 跨境慢速/丢包链路下 2 MiB 分片传输可能极慢（接近请求超时上限）
 
 ## [0.1.0-alpha] - 2026-12-19
 
@@ -59,4 +64,5 @@
 - 真实跨 NAT 打洞（DIRECT 地址为公网 NAT 映射地址）尚待按联调文档 5.1 节隔离虚拟网后复测
 - M2 及以后的加密、纠删码、本地仓库、检索与 WebUI 尚未实现
 
+[0.2.0-alpha]: https://github.com/AncientTree/ArcaNet/releases/tag/v0.2.0-alpha
 [0.1.0-alpha]: https://github.com/AncientTree/ArcaNet/releases/tag/v0.1.0-alpha
