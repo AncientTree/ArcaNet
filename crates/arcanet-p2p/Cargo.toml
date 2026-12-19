@@ -5,13 +5,19 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "P2P networking layer for ArcaNet: QUIC/TCP, Kademlia DHT, Circuit Relay v2 and DCUtR NAT traversal built on libp2p."
+description = "P2P networking layer for ArcaNet: QUIC/TCP, Kademlia DHT, Circuit Relay v2, DCUtR NAT traversal and the chunk transfer protocol built on libp2p."
 keywords = ["p2p", "libp2p", "kademlia", "nat-traversal"]
 categories = ["network-programming"]
 
 [dependencies]
 anyhow.workspace = true
+arcanet-core = { path = "../arcanet-core" }
+arcanet-storage = { path = "../arcanet-storage" }
+async-trait.workspace = true
+cbor4ii.workspace = true
 futures.workspace = true
 libp2p.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
 tokio.workspace = true
 tracing.workspace = true

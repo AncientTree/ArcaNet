@@ -2,6 +2,39 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+对应设计文档里程碑 **M2：分片存储与 P2P 传输**。
+
+### Added
+
+- `arcanet-core`：核心原语
+  - AES-256-GCM 整文件加密（随机 32B key + 12B nonce）
+  - RS(2,2) 纠删码 `encode_book` / `decode_book`（4 MiB 条带 → 4 个 2 MiB 分片，密文填充后再分片）
+  - Manifest JSON（`version`/`book_id`/`crypto`/`erasure`/`stripes`）及严格校验
+  - `ChunkRequest { chunk_id, voucher }` 与 `ZeroCostPaymentProvider`
+- `arcanet-storage`：本地分片仓库 `Vault`
+  - 目录 `<data-dir>/vault/<id[0..2]>/<chunk_id>`，仅存内容寻址密文分片
+  - 默认 5 GiB 配额、LRU 淘汰、哈希校验、原子写入、元数据持久化
+- `arcanet-p2p`：分片传输协议 `/arcanet/chunk/0.1.0`
+  - 自定义 CBOR Codec（16 MiB 帧上限，解决内置 1 MiB 请求上限）
+  - 分片 `Put` / `Get` 服务接入 relay 与 peer 节点
+  - relay circuit 限额提升至 1 GiB / 10 分钟（原默认 128 KiB / 2 分钟）
+  - 上传轮询分发到 本机 + `--target` 节点；下载本地优先、远端拉取、按条带 K 片重组（容忍任意 2 节点离线）
+- `arcanet-node`：新增 `--quota-bytes`、`--upload`、`--title`、`--author`、`--manifest-out`、`--target`、`--download`、`--output`、`--exit-after-task`
+- 文档：`docs/M2-四节点分片传输调试文档.md`；`设计文档.md` 补充 M2 设计章节
+
+### Tests
+
+- `arcanet-core` 21 项、`arcanet-storage` 7 项、`arcanet-p2p` 3 项单元测试
+- 本机四实例端到端验证：10 MiB 文件 → 12 分片分布于 4 节点，还原 SHA-256 一致；停 2 节点后仍可还原
+
+### Known Issues
+
+- 整文件一次性加解密，内存峰值约为文件大小的数倍
+- M2 的 manifest 需手工复制到下载方（索引/API 在 M3/M4 实现）
+- 真实跨 NAT 打洞复测仍为 M1 遗留项
+
 ## [0.1.0-alpha] - 2026-12-19
 
 首个公开测试版本，对应设计文档里程碑 **M1：多点在线与内网穿透**。
