@@ -17,10 +17,13 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
   - 小文件不再按 4 MiB 条带补零；分片上限 256 KiB，显著降低慢链路重试代价
   - `CoreManifest` + `ManifestEnvelope`（`manifest_id = BLAKE3(canonical core JSON)`），标题/作者/md5/sha256/来源记录写入可变 metadata
   - 黄金测试向量锁定跨平台一致性
-- `arcanet-node` 子命令式 CLI：`run`、`upload`、`download`、`lookup`、`config`
+- `arcanet-node` 子命令式 CLI：`run`、`upload`、`download`、`lookup`、`import`、`config`
   - 上传/下载为一次性任务，结束后自动退出；默认参数来自 config，可用 `--data-dir`、`--port`、`--bootstrap` 等临时覆盖
   - 上传自动把 manifest 保存到 `<data_dir>/manifests/<book_id>.json`，可另加 `--manifest-out`
   - `lookup` 支持 `md5:<32hex>`、`aacid:<...>`、`book:<64hex>` 精确查询本地 manifest 库
+  - `import` 导入 ATor/Anna's Archive `upload_files` 数据包：可选 AAC 元数据（`.jsonl` / `.jsonl.zst`，含 `filepath_raw_base64`）、md5/filesize 校验、按 `book_id` 去重并合并来源、配额保护、`--dry-run`、`--max-file-size`
+- `crates/arcanet-node/src/import.rs`：AAC 数据包解包/导入协议与魔数类型提示
+- 文档：新增 `docs/开发日志.md`（数据包格式、解包方式、实测结果）
 
 ### Changed
 
@@ -30,9 +33,9 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
 
 ### Remaining for M3
 
-- ATor/AA 数据包 `import` 管线（元数据解析、去重入库、PackIndex/SourceRecord）
+- 大文件流式编码（当前整文件内存编码，`import` 默认跳过 >32 MiB 文件）
 - 下载缓存/断点续传与更完善的传输可靠性
-- `aacid` 来源关联与导入后的 `lookup aacid:` 数据来源
+- `import` 结果向网络推送/播种（`import --upload`）与 PackIndex 索引表
 
 ## [0.2.0-alpha] - 2026-12-19
 

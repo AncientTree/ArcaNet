@@ -1,3 +1,5 @@
+mod import;
+
 use anyhow::{bail, Context, Result};
 use arcanet_config::{Config, NodeMode};
 use arcanet_core::ManifestEnvelope;
@@ -34,6 +36,8 @@ enum Command {
     Download(DownloadArgs),
     /// 按 md5 / aacid / book_id 在本地 manifest 库中精确查询
     Lookup(LookupArgs),
+    /// 导入 ATor / Anna's Archive 数据包到本地规范存储（确定性去重）
+    Import(ImportArgs),
     /// 查看或修改 config.toml
     Config(ConfigArgs),
 }
@@ -109,6 +113,26 @@ struct LookupArgs {
 struct ConfigArgs {
     #[command(subcommand)]
     action: ConfigAction,
+}
+
+#[derive(Args)]
+struct ImportArgs {
+    /// 数据包目录或单个文件（自动忽略 .torrent / .tmp / .xltd）
+    path: PathBuf,
+    /// 可选 upload_files AAC 元数据（.jsonl 或 .jsonl.seekable.zst）
+    #[arg(long)]
+    metadata: Option<PathBuf>,
+    /// 单文件最大导入字节数，超过跳过（当前整文件内存编码限制）
+    #[arg(long, default_value_t = 32 * 1024 * 1024)]
+    max_file_size: u64,
+    /// 最多处理多少个文件（便于测试）
+    #[arg(long)]
+    limit: Option<usize>,
+    /// 只演练统计，不写入 vault / manifests
+    #[arg(long)]
+    dry_run: bool,
+    #[command(flatten)]
+    overrides: Overrides,
 }
 
 #[derive(Subcommand)]
@@ -378,6 +402,25 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
         Command::Lookup(args) => {
             let net = resolve_network(config, &args.overrides)?;
             lookup_local(&net.manifest_dir, &args.query)?;
+        }
+        Command::Import(args) => {
+            let net = resolve_network(config, &args.overrides)?;
+            let vault = Arc::new(
+                Vault::open(net.data_dir.join("vault"), net.quota_bytes).with_context(|| {
+                    format!("初始化本地分片仓库失败: {}", net.data_dir.display())
+                })?,
+            );
+            import::run_import(
+                &net.manifest_dir,
+                &vault,
+                import::ImportOptions {
+                    path: args.path,
+                    metadata: args.metadata,
+                    max_file_size: args.max_file_size,
+                    limit: args.limit,
+                    dry_run: args.dry_run,
+                },
+            )?;
         }
         Command::Run(args) => {
             let net = resolve_network(config, &args.overrides)?;
