@@ -364,7 +364,6 @@ struct DownloadRun {
     in_flight: HashMap<OutboundRequestId, String>,
     total: usize,
     initialized: bool,
-    cursor: usize,
     last_progress: Instant,
 }
 
@@ -557,6 +556,7 @@ fn drive_task(
     vault: &Vault,
     state: &mut PeerTaskState,
     bootstraps: &[Multiaddr],
+    peer_rtts: &HashMap<PeerId, Duration>,
 ) -> Result<TaskDrive> {
     match state {
         PeerTaskState::UploadWait { opts } => {
@@ -802,7 +802,17 @@ fn drive_task(
             }
 
             let mut connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
-            connected.sort_by_key(|p| p.to_string());
+            // Prefer peers with the lowest measured ping RTT so a slow/lossy relay
+            // or far-away node does not block fast direct peers.
+            connected.sort_by_key(|p| {
+                (
+                    peer_rtts
+                        .get(p)
+                        .copied()
+                        .unwrap_or_else(|| Duration::from_secs(3600)),
+                    p.to_string(),
+                )
+            });
             if connected.is_empty() {
                 return Ok(TaskDrive::Continue);
             }
@@ -812,7 +822,6 @@ fn drive_task(
                 return Ok(TaskDrive::Continue);
             }
             let provider = ZeroCostPaymentProvider;
-            let mut cursor = dl.cursor;
             let k = dl.manifest.erasure.data_shards as usize;
             let stripes = dl.manifest.stripes.clone();
 
@@ -856,28 +865,20 @@ fn drive_task(
                     if budget == 0 {
                         break;
                     }
-                    // Prefer connected peers that have not yet been tried for this chunk.
+                    // Prefer the fastest connected peer that has not been tried for
+                    // this chunk yet.
                     let peer = {
                         let Some(p) = dl.pending.get_mut(&id) else {
                             continue;
                         };
-                        let mut chosen = None;
-                        for offset in 0..connected.len() {
-                            let candidate = connected[(cursor + offset) % connected.len()];
-                            if !p.tried.contains(&candidate) {
-                                chosen = Some(candidate);
-                                break;
-                            }
-                        }
-                        match chosen {
+                        match connected.iter().copied().find(|c| !p.tried.contains(c)) {
                             Some(candidate) => candidate,
                             None => {
                                 p.tried.clear();
-                                connected[cursor % connected.len()]
+                                connected[0]
                             }
                         }
                     };
-                    cursor = cursor.wrapping_add(1);
                     let request = ChunkProtocolRequest::Get(ChunkRequest {
                         chunk_id: id.clone(),
                         voucher: provider.authorize(),
@@ -899,7 +900,6 @@ fn drive_task(
                     }
                 }
             }
-            dl.cursor = cursor;
             Ok(TaskDrive::Continue)
         }
     }
@@ -949,7 +949,6 @@ pub async fn run_peer_node(
                 in_flight: HashMap::new(),
                 total,
                 initialized: false,
-                cursor: 0,
                 last_progress: Instant::now(),
             }))
         }
@@ -1014,6 +1013,7 @@ pub async fn run_peer_node(
     let mut circuit_listeners: HashMap<libp2p::core::transport::ListenerId, PeerId> =
         HashMap::new();
     let mut reserved_relays: HashSet<PeerId> = HashSet::new();
+    let mut peer_rtts: HashMap<PeerId, Duration> = HashMap::new();
 
     // 周期重试（首次 tick 立即触发）：保证拨号失败 / 中继预约丢失后能自动恢复
     let mut retry = tokio::time::interval(NETWORK_RETRY_INTERVAL);
@@ -1077,7 +1077,10 @@ pub async fn run_peer_node(
                     }
                     SwarmEvent::Behaviour(PeerBehaviourEvent::Ping(ping::Event { peer, result, .. })) => {
                         match result {
-                            Ok(rtt) => info!("[Ping] Peer={} RTT={:?}", peer, rtt),
+                            Ok(rtt) => {
+                                peer_rtts.insert(peer, rtt);
+                                info!("[Ping] Peer={} RTT={:?}", peer, rtt);
+                            }
                             Err(e) => warn!("[Ping Failed] Peer={} err={:?}", peer, e),
                         }
                     }
@@ -1159,7 +1162,7 @@ pub async fn run_peer_node(
             }
             _ = task_tick.tick(), if task_state.is_some() => {
                 if let Some(state) = task_state.as_mut() {
-                    let outcome = drive_task(&mut swarm, &vault, state, &bootstraps);
+                    let outcome = drive_task(&mut swarm, &vault, state, &bootstraps, &peer_rtts);
                     match outcome {
                         Ok(TaskDrive::Continue) => {}
                         Ok(TaskDrive::Finished) => {
