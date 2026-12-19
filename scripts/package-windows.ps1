@@ -58,7 +58,9 @@ $Lines = Get-ChildItem $Dist -File |
         $Hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
         "$Hash  $($_.Name)"
     }
-Set-Content -Path $ChecksumFile -Value $Lines -Encoding ascii
+# 使用 LF 行尾，保证 Linux / WSL 下 sha256sum -c 可直接校验
+$Content = (($Lines -join "`n") + "`n")
+[System.IO.File]::WriteAllText($ChecksumFile, $Content, (New-Object System.Text.ASCIIEncoding))
 
 Write-Host ""
 Write-Host "打包完成："
