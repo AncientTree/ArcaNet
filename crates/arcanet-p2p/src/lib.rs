@@ -22,7 +22,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::{error, info, warn};
 
@@ -42,10 +42,12 @@ pub const RELAY_MAX_CIRCUIT_DURATION: Duration = Duration::from_secs(10 * 60);
 const NETWORK_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 /// Task state machine tick.
 const TASK_TICK: Duration = Duration::from_secs(2);
-/// Maximum send/fetch attempts per chunk before the task fails.
+/// Maximum send attempts per chunk before an upload fails.
 const MAX_ATTEMPTS: u32 = 30;
 /// Maximum concurrent outbound chunk fetches during download.
 const MAX_INFLIGHT_FETCH: usize = 16;
+/// Abort a download if no new chunk has been collected for this long.
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone)]
 pub struct UploadOptions {
@@ -363,6 +365,7 @@ struct DownloadRun {
     total: usize,
     initialized: bool,
     cursor: usize,
+    last_progress: Instant,
 }
 
 impl DownloadRun {
@@ -472,6 +475,7 @@ fn handle_chunk_response(
                     } else {
                         dl.pending.remove(&chunk_id);
                         dl.collected.insert(chunk_id.clone(), data);
+                        dl.last_progress = Instant::now();
                         info!(
                             "[Download] 分片 {} 校验通过 <- {} ({}/{})",
                             short_id(&chunk_id),
@@ -535,9 +539,6 @@ fn handle_outbound_failure(
                 if let Some(p) = dl.pending.get_mut(&chunk_id) {
                     p.in_flight = false;
                     p.tried.insert(peer);
-                    if fatal {
-                        p.attempts = MAX_ATTEMPTS;
-                    }
                 }
                 warn!(
                     "[Download] 请求分片 {} <- {} 失败: {}",
@@ -739,6 +740,7 @@ fn drive_task(
                             dl.pending.remove(&id);
                             let len = data.len();
                             dl.collected.insert(id.clone(), data);
+                            dl.last_progress = Instant::now();
                             info!("[Download] 本地命中分片 {} ({} 字节)", short_id(&id), len);
                         }
                         Ok(None) => {}
@@ -792,12 +794,11 @@ fn drive_task(
                 return Ok(TaskDrive::Finished);
             }
 
-            if let Some((id, p)) = dl
-                .pending
-                .iter()
-                .find(|(_, p)| !p.in_flight && p.attempts >= MAX_ATTEMPTS)
-            {
-                bail!("分片 {} 获取失败（已重试 {} 次）", short_id(id), p.attempts);
+            if dl.last_progress.elapsed() > DOWNLOAD_STALL_TIMEOUT {
+                bail!(
+                    "下载长时间无进展（{} 秒内未获取到新分片）",
+                    dl.last_progress.elapsed().as_secs()
+                );
             }
 
             let mut connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
@@ -810,60 +811,92 @@ fn drive_task(
             if budget == 0 {
                 return Ok(TaskDrive::Continue);
             }
-            let mut ids: Vec<String> = dl
-                .pending
-                .iter()
-                .filter(|(_, p)| !p.in_flight && p.attempts < MAX_ATTEMPTS)
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.sort();
-
             let provider = ZeroCostPaymentProvider;
             let mut cursor = dl.cursor;
-            for id in ids {
+            let k = dl.manifest.erasure.data_shards as usize;
+            let stripes = dl.manifest.stripes.clone();
+
+            // Per-stripe scheduling: only request as many missing shards as each
+            // stripe still needs to reach K, and rotate candidates so that chunks
+            // held by offline nodes do not block the ones held by online nodes.
+            for stripe in &stripes {
                 if budget == 0 {
                     break;
                 }
-                // Prefer connected peers that have not yet been tried for this chunk.
-                let peer = {
-                    let Some(p) = dl.pending.get_mut(&id) else {
+                let mut seen = HashSet::new();
+                let mut present = 0usize;
+                let mut active = 0usize;
+                let mut candidates: Vec<(u32, String)> = Vec::new();
+                for id in stripe {
+                    if !seen.insert(id.as_str()) {
                         continue;
+                    }
+                    if dl.collected.contains_key(id) {
+                        present += 1;
+                        continue;
+                    }
+                    if let Some(p) = dl.pending.get(id) {
+                        if p.in_flight {
+                            active += 1;
+                        } else {
+                            candidates.push((p.attempts, id.clone()));
+                        }
+                    }
+                }
+                if present >= k {
+                    continue;
+                }
+                let needed_slots = k.saturating_sub(present + active);
+                if needed_slots == 0 {
+                    continue;
+                }
+                // Prefer candidates that have been attempted least so far.
+                candidates.sort();
+                for (_, id) in candidates.into_iter().take(needed_slots) {
+                    if budget == 0 {
+                        break;
+                    }
+                    // Prefer connected peers that have not yet been tried for this chunk.
+                    let peer = {
+                        let Some(p) = dl.pending.get_mut(&id) else {
+                            continue;
+                        };
+                        let mut chosen = None;
+                        for offset in 0..connected.len() {
+                            let candidate = connected[(cursor + offset) % connected.len()];
+                            if !p.tried.contains(&candidate) {
+                                chosen = Some(candidate);
+                                break;
+                            }
+                        }
+                        match chosen {
+                            Some(candidate) => candidate,
+                            None => {
+                                p.tried.clear();
+                                connected[cursor % connected.len()]
+                            }
+                        }
                     };
-                    let mut chosen = None;
-                    for offset in 0..connected.len() {
-                        let candidate = connected[(cursor + offset) % connected.len()];
-                        if !p.tried.contains(&candidate) {
-                            chosen = Some(candidate);
-                            break;
-                        }
+                    cursor = cursor.wrapping_add(1);
+                    let request = ChunkProtocolRequest::Get(ChunkRequest {
+                        chunk_id: id.clone(),
+                        voucher: provider.authorize(),
+                    });
+                    let request_id = swarm.behaviour_mut().chunk.send_request(&peer, request);
+                    if let Some(p) = dl.pending.get_mut(&id) {
+                        p.in_flight = true;
+                        p.attempts += 1;
+                        p.tried.insert(peer);
+                        let attempts = p.attempts;
+                        dl.in_flight.insert(request_id, id.clone());
+                        budget -= 1;
+                        info!(
+                            "[Download] <- {} 请求分片 {} (第 {} 次尝试)",
+                            peer,
+                            short_id(&id),
+                            attempts
+                        );
                     }
-                    match chosen {
-                        Some(candidate) => candidate,
-                        None => {
-                            p.tried.clear();
-                            connected[cursor % connected.len()]
-                        }
-                    }
-                };
-                cursor = cursor.wrapping_add(1);
-                let request = ChunkProtocolRequest::Get(ChunkRequest {
-                    chunk_id: id.clone(),
-                    voucher: provider.authorize(),
-                });
-                let request_id = swarm.behaviour_mut().chunk.send_request(&peer, request);
-                if let Some(p) = dl.pending.get_mut(&id) {
-                    p.in_flight = true;
-                    p.attempts += 1;
-                    p.tried.insert(peer);
-                    let attempts = p.attempts;
-                    dl.in_flight.insert(request_id, id.clone());
-                    budget -= 1;
-                    info!(
-                        "[Download] <- {} 请求分片 {} (第 {} 次尝试)",
-                        peer,
-                        short_id(&id),
-                        attempts
-                    );
                 }
             }
             dl.cursor = cursor;
@@ -917,6 +950,7 @@ pub async fn run_peer_node(
                 total,
                 initialized: false,
                 cursor: 0,
+                last_progress: Instant::now(),
             }))
         }
         None => None,

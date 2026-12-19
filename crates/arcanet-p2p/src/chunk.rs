@@ -17,8 +17,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 pub const CHUNK_PROTOCOL: &str = "/arcanet/chunk/0.1.0";
 /// Maximum encoded CBOR frame accepted on either direction.
 pub const MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024;
-/// Request timeout for chunk transfers (2 MiB shards over relayed links).
-pub const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Request timeout for chunk transfers (2 MiB shards over slow/relayed links).
+pub const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChunkProtocolRequest {
