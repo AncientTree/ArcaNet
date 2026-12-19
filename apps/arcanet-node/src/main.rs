@@ -36,6 +36,8 @@ enum Command {
     Download(DownloadArgs),
     /// 按 md5 / aacid / book_id 在本地 manifest 库中精确查询
     Lookup(LookupArgs),
+    /// 列出本地 manifest 库中的书籍（标题、作者、大小、md5、book_id）
+    List(ListArgs),
     /// 导入 ATor / Anna's Archive 数据包到本地规范存储（确定性去重）
     Import(ImportArgs),
     /// 查看或修改 config.toml
@@ -105,6 +107,21 @@ struct DownloadArgs {
 struct LookupArgs {
     /// md5:<32hex> | aacid:<...> | book:<64hex 或 ≥8 位前缀>（也可直接传完整 md5/book_id）
     query: String,
+    #[command(flatten)]
+    overrides: Overrides,
+}
+
+#[derive(Args)]
+struct ListArgs {
+    /// 仅列出标题为空或以 aacid__ 开头的条目（可用于找出待回填的书）
+    #[arg(long)]
+    missing_title: bool,
+    /// 输出 JSON Lines（每行一个对象）
+    #[arg(long)]
+    json: bool,
+    /// 按标题/作者/md5/book_id 子串过滤（忽略大小写）
+    #[arg(long)]
+    filter: Option<String>,
     #[command(flatten)]
     overrides: Overrides,
 }
@@ -292,6 +309,110 @@ fn handle_config_command(config_path_arg: Option<&Path>, args: ConfigArgs) -> Re
     Ok(())
 }
 
+#[derive(Debug)]
+struct ListEntry {
+    title: String,
+    author: String,
+    size: u64,
+    md5: String,
+    book_id: String,
+    manifest_id: String,
+    file: String,
+}
+
+fn list_local(manifest_dir: &Path, args: &ListArgs) -> Result<()> {
+    if !manifest_dir.is_dir() {
+        bail!(
+            "本地 manifest 目录不存在: {}（先执行一次 upload / import 或设置 tasks.manifest_dir）",
+            manifest_dir.display()
+        );
+    }
+    let filter = args.filter.as_ref().map(|s| s.to_lowercase());
+    let mut entries: Vec<ListEntry> = Vec::new();
+    for entry in std::fs::read_dir(manifest_dir)
+        .with_context(|| format!("读取 manifest 目录失败: {}", manifest_dir.display()))?
+    {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let json = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        let envelope = match ManifestEnvelope::from_json(&json) {
+            Ok(env) => env,
+            Err(_) => continue,
+        };
+        let title = envelope.metadata.title.trim().to_string();
+        let author = envelope.metadata.author.trim().to_string();
+        if args.missing_title && !(title.is_empty() || title.starts_with("aacid__")) {
+            continue;
+        }
+        let md5 = envelope.metadata.md5.unwrap_or_default();
+        if let Some(f) = &filter {
+            let haystack = format!(
+                "{}
+{}
+{}
+{}",
+                title, author, md5, envelope.core.book_id
+            )
+            .to_lowercase();
+            if !haystack.contains(f) {
+                continue;
+            }
+        }
+        entries.push(ListEntry {
+            title,
+            author,
+            size: envelope.core.original_size,
+            md5,
+            book_id: envelope.core.book_id,
+            manifest_id: envelope.manifest_id,
+            file: path.display().to_string(),
+        });
+    }
+    entries.sort_by(|a, b| {
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then_with(|| a.book_id.cmp(&b.book_id))
+    });
+    for e in &entries {
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "title": e.title,
+                    "author": e.author,
+                    "size": e.size,
+                    "md5": e.md5,
+                    "book_id": e.book_id,
+                    "manifest_id": e.manifest_id,
+                    "file": e.file,
+                }))?
+            );
+        } else {
+            let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                clean(&e.title),
+                clean(&e.author),
+                e.size,
+                e.md5,
+                e.book_id
+            );
+        }
+    }
+    eprintln!("共 {} 条", entries.len());
+    Ok(())
+}
+
 fn lookup_local(manifest_dir: &Path, query: &str) -> Result<()> {
     let (kind, value) = if let Some(rest) = query.strip_prefix("md5:") {
         ("md5", rest.trim().to_ascii_lowercase())
@@ -413,6 +534,10 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
         Command::Lookup(args) => {
             let net = resolve_network(config, &args.overrides)?;
             lookup_local(&net.manifest_dir, &args.query)?;
+        }
+        Command::List(args) => {
+            let net = resolve_network(config, &args.overrides)?;
+            list_local(&net.manifest_dir, &args)?;
         }
         Command::Import(args) => {
             let net = resolve_network(config, &args.overrides)?;
