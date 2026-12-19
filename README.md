@@ -102,7 +102,7 @@ CLI 临时参数 > 环境变量 > `config.toml` > 内置默认值。
 | `arcanet-node upload <FILE> [--title T] [--author A] [--manifest-out P] [--target PEER]...` | 编码并分发文件，结束后退出 |
 | `arcanet-node download <MANIFEST> --output <FILE>` | 拉取分片并还原，结束后退出 |
 | `arcanet-node lookup <md5:...\|aacid:...\|book:...>` | 在本地 manifest 库精确查询 |
-| `arcanet-node import <PACK_DIR\|FILE> [--metadata <AAC.jsonl[.zst]>] [--max-file-size N] [--dry-run]` | 导入 ATor/AA `upload_files` 数据包到本地规范存储 |
+| `arcanet-node import <PACK_DIR\|FILE> [--metadata <FILE_OR_DIR>]... [--max-file-size N] [--dry-run]` | 导入 ATor/AA `upload_files` 数据包到本地规范存储；`--metadata` 自动识别 `upload_files`/`upload_records`/`duxiu_records`（恢复标题/作者/原始路径并校验 md5） |
 
 常用配置项（完整见 `config show`）：
 

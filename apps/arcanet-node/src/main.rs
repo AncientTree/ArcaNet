@@ -119,9 +119,10 @@ struct ConfigArgs {
 struct ImportArgs {
     /// 数据包目录或单个文件（自动忽略 .torrent / .tmp / .xltd）
     path: PathBuf,
-    /// 可选 upload_files AAC 元数据（.jsonl 或 .jsonl.seekable.zst）
+    /// AAC 元数据文件或目录（可重复）：自动识别 upload_files / upload_records / duxiu_records，
+    /// 支持 .jsonl 与 .jsonl.seekable.zst，用于恢复真实标题/作者/原始路径并校验 md5
     #[arg(long)]
-    metadata: Option<PathBuf>,
+    metadata: Vec<PathBuf>,
     /// 单文件最大导入字节数，超过跳过（当前整文件内存编码限制）
     #[arg(long, default_value_t = 32 * 1024 * 1024)]
     max_file_size: u64,

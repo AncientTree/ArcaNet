@@ -156,6 +156,7 @@ dependencies = [
  "base64",
  "clap",
  "libp2p",
+ "md-5",
  "serde_json",
  "tokio",
  "toml",

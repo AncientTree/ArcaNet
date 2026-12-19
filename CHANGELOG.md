@@ -21,7 +21,7 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
   - 上传/下载为一次性任务，结束后自动退出；默认参数来自 config，可用 `--data-dir`、`--port`、`--bootstrap` 等临时覆盖
   - 上传自动把 manifest 保存到 `<data_dir>/manifests/<book_id>.json`，可另加 `--manifest-out`
   - `lookup` 支持 `md5:<32hex>`、`aacid:<...>`、`book:<64hex>` 精确查询本地 manifest 库
-  - `import` 导入 ATor/Anna's Archive `upload_files` 数据包：可选 AAC 元数据（`.jsonl` / `.jsonl.zst`，含 `filepath_raw_base64`）、md5/filesize 校验、按 `book_id` 去重并合并来源、配额保护、`--dry-run`、`--max-file-size`
+  - `import` 导入 ATor/Anna's Archive `upload_files` 数据包：`--metadata` 可重复传入文件或目录，自动识别 `upload_files`（aacid→文件信息）/ `upload_records`（md5→filepath、exiftool/pikepdf 的 Title/Author/Creator、duxiu_ssid）/ `duxiu_records`（ssid→record.title/author 回退），支持 `.jsonl`/`.jsonl.seekable.zst`；md5/filesize 校验、按 `book_id` 去重并合并来源、已存在条目回填标题/作者、配额保护、`--dry-run`、`--max-file-size`
 - `crates/arcanet-node/src/import.rs`：AAC 数据包解包/导入协议与魔数类型提示
 - 文档：新增 `docs/开发日志.md`（数据包格式、解包方式、实测结果）
 

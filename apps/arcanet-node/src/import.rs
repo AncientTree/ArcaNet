@@ -2,34 +2,71 @@
 //! canonical ArcaNet storage (deterministic chunks + manifest store).
 //!
 //! Each torrent file is the raw uploaded file named by its `upload_files`
-//! aacid. Extension / original path / md5 / filesize come from the optional
-//! `upload_files` AAC metadata JSONL (`annas_archive_meta__aacid__upload_files__*.jsonl[.seekable.zst]`).
+//! aacid. Metadata is taken from the optional AAC dumps (all auto-detected):
+//!
+//! - `annas_archive_meta__aacid__upload_files__*.jsonl[.zst]`
+//!   (`aacid -> data_folder / md5 / filesize / filepath`)
+//! - `annas_archive_meta__aacid__upload_records__*.jsonl[.zst]`
+//!   (`md5 -> filepath / exiftool_output.Title / pikepdf_docinfo /Title ...`, plus `duxiu_ssid`)
+//! - `annas_archive_meta__aacid__duxiu_records__*.jsonl[.zst]`
+//!   (`duxiu_ssid -> record.title / record.author`, linked via the upload filepath)
+//!
+//! `--metadata` accepts files or directories and may be repeated. The record
+//! layout and title/author precedence follow Anna's Archive
+//! `allthethings/page/sources/upload.py` and `duxiu.py`.
 
 use anyhow::{bail, Context, Result};
 use arcanet_core::{encode_book, BookMetadata, ManifestEnvelope, SourceRef};
 use arcanet_storage::Vault;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use md5::{Digest, Md5};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-const SOURCE_NAME: &str = "annas_archive/upload_files";
+const SOURCE_UPLOAD_FILES: &str = "annas_archive/upload_files";
+const SOURCE_UPLOAD_RECORDS: &str = "annas_archive/upload_records";
+const SOURCE_DUXIU_RECORDS: &str = "annas_archive/duxiu_records";
 
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
     pub path: PathBuf,
-    pub metadata: Option<PathBuf>,
+    pub metadata: Vec<PathBuf>,
     pub max_file_size: u64,
     pub limit: Option<usize>,
     pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Default)]
-struct MetaRecord {
+struct FileMeta {
     md5: Option<String>,
     filesize: Option<u64>,
     filepath: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RecordMeta {
+    aacid: String,
+    filepath: Option<String>,
+    title: Option<String>,
+    author: Option<String>,
+    duxiu_ssid: Option<String>,
+    duxiu_aacid: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DuxiuMeta {
+    aacid: String,
+    title: Option<String>,
+    author: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct MetadataIndex {
+    upload_files: HashMap<String, FileMeta>,
+    upload_records: HashMap<String, RecordMeta>,
+    duxiu_records: HashMap<String, DuxiuMeta>,
 }
 
 fn collect_files(path: &Path) -> Result<Vec<PathBuf>> {
@@ -61,6 +98,33 @@ fn collect_files(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+fn expand_metadata_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            let mut entries: Vec<PathBuf> = fs::read_dir(p)
+                .with_context(|| format!("读取元数据目录失败: {}", p.display()))?
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                .map(|e| e.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.contains(".jsonl"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            entries.sort();
+            out.extend(entries);
+        } else if p.is_file() {
+            out.push(p.clone());
+        } else {
+            bail!("元数据路径不存在: {}", p.display());
+        }
+    }
+    Ok(out)
+}
+
 fn open_metadata_reader(path: &Path) -> Result<Box<dyn BufRead>> {
     let file =
         File::open(path).with_context(|| format!("打开元数据文件失败: {}", path.display()))?;
@@ -74,52 +138,278 @@ fn open_metadata_reader(path: &Path) -> Result<Box<dyn BufRead>> {
     }
 }
 
-fn load_metadata(path: &Path, targets: &HashSet<String>) -> Result<HashMap<String, MetaRecord>> {
-    let reader = open_metadata_reader(path)?;
-    let mut map = HashMap::new();
-    for line in reader.lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+fn json_str(value: Option<&serde_json::Value>) -> Option<String> {
+    let text = match value? {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Array(items) => {
+            return items.iter().find_map(|item| json_str(Some(item)));
         }
-        let value: serde_json::Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let Some(aacid) = value.get("aacid").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !targets.is_empty() && !targets.contains(aacid) {
-            continue;
-        }
-        let md = value.get("metadata");
-        let md5 = md
-            .and_then(|m| m.get("md5"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        let filesize = md.and_then(|m| m.get("filesize")).and_then(|v| v.as_u64());
-        let filepath_from_b64 = md
-            .and_then(|m| m.get("filepath_raw_base64"))
-            .and_then(|v| v.as_str())
-            .and_then(|b64| BASE64.decode(b64).ok())
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-        let filepath = filepath_from_b64.or_else(|| {
-            md.and_then(|m| m.get("filepath"))
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        });
-        map.insert(
-            aacid.to_string(),
-            MetaRecord {
-                md5,
-                filesize,
-                filepath,
-            },
-        );
+        _ => return None,
+    };
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
     }
-    Ok(map)
+}
+
+fn decode_b64_field(value: Option<&serde_json::Value>) -> Option<String> {
+    let b64 = json_str(value)?;
+    BASE64
+        .decode(b64.as_bytes())
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn exiftool_field(md: &serde_json::Value, key: &str) -> Option<String> {
+    json_str(md.get("exiftool_output").and_then(|v| v.get(key)))
+}
+
+fn pikepdf_field(md: &serde_json::Value, key: &str) -> Option<String> {
+    json_str(md.get("pikepdf_docinfo").and_then(|v| v.get(key)))
+}
+
+/// Extract an 8-digit DuXiu SSID from a filepath following AA's
+/// `extract_ssid_or_ssno_from_filepath` (underscore-prefixed matches first).
+fn extract_duxiu_ssid(filepath: &str) -> Option<String> {
+    let parts: Vec<&str> = filepath.split('/').collect();
+    for part in parts.iter().rev() {
+        if let Some(v) = find_8_digit_run(part, true) {
+            return Some(v);
+        }
+    }
+    for part in parts.iter().rev() {
+        if let Some(v) = find_8_digit_run(part, false) {
+            return Some(v);
+        }
+    }
+    find_8_digit_run(filepath, true).or_else(|| find_8_digit_run(filepath, false))
+}
+
+fn find_8_digit_run(text: &str, require_underscore: bool) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i - start == 8 && (!require_underscore || (start > 0 && bytes[start - 1] == b'_')) {
+                return Some(text[start..i].to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_record_meta(aacid: &str, md: &serde_json::Value) -> RecordMeta {
+    let filepath = json_str(md.get("filepath"))
+        .or_else(|| decode_b64_field(md.get("filepath_raw_base64")))
+        .or_else(|| decode_b64_field(md.get("full_filepath_raw_base64")));
+
+    // Order follows allthethings/page/sources/upload.py:
+    // OPF (not parsed here) > exiftool Title > pikepdf /Title
+    // author: OPF > exiftool Author > pikepdf /Author > exiftool Creator
+    let title = exiftool_field(md, "Title").or_else(|| pikepdf_field(md, "/Title"));
+    let author = exiftool_field(md, "Author")
+        .or_else(|| pikepdf_field(md, "/Author"))
+        .or_else(|| exiftool_field(md, "Creator"));
+
+    let subcollection_is_duxiu =
+        aacid.contains("upload_records_duxiu") || aacid.contains("woz9ts_duxiu");
+    let duxiu_ssid = if subcollection_is_duxiu {
+        filepath.as_deref().and_then(extract_duxiu_ssid)
+    } else {
+        None
+    };
+
+    RecordMeta {
+        aacid: aacid.to_string(),
+        filepath,
+        title,
+        author,
+        duxiu_ssid,
+        duxiu_aacid: None,
+    }
+}
+
+fn parse_duxiu_record(md: &serde_json::Value) -> Option<(String, Option<String>, Option<String>)> {
+    let rec = md.get("record")?;
+    let id = json_str(md.get("id")).or_else(|| json_str(rec.get("id")));
+    let ssid = id
+        .as_deref()
+        .and_then(|s| s.strip_prefix("duxiu_ssid_"))
+        .map(String::from)
+        .or_else(|| {
+            json_str(rec.get("ss_id"))
+                .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .or_else(|| {
+            json_str(rec.get("ssno"))
+                .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()))
+        })?;
+    let title = json_str(rec.get("title"))
+        .or_else(|| json_str(rec.get("common_title")))
+        .or_else(|| json_str(rec.get("Title")))
+        .or_else(|| json_str(rec.get("title_old")));
+    let author = json_str(rec.get("author"))
+        .or_else(|| json_str(rec.get("creator")))
+        .or_else(|| json_str(rec.get("Creator")))
+        .or_else(|| json_str(rec.get("author_old")));
+    Some((ssid, title, author))
+}
+
+fn load_metadata(
+    paths: &[PathBuf],
+    targets: &HashSet<String>,
+    target_md5s: &HashSet<String>,
+) -> Result<MetadataIndex> {
+    let files = expand_metadata_paths(paths)?;
+    let mut index = MetadataIndex::default();
+    let mut duxiu_files: Vec<PathBuf> = Vec::new();
+
+    for path in &files {
+        let reader = open_metadata_reader(path)?;
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let value: serde_json::Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let Some(aacid) = value.get("aacid").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if aacid.starts_with("aacid__upload_files_") {
+                if !targets.contains(aacid) {
+                    continue;
+                }
+                if let Some(md) = value.get("metadata") {
+                    let md5 = json_str(md.get("md5")).map(|s| s.to_ascii_lowercase());
+                    let filesize = md.get("filesize").and_then(|v| v.as_u64());
+                    let filepath = json_str(md.get("filepath"))
+                        .or_else(|| decode_b64_field(md.get("filepath_raw_base64")));
+                    index.upload_files.insert(
+                        aacid.to_string(),
+                        FileMeta {
+                            md5,
+                            filesize,
+                            filepath,
+                        },
+                    );
+                }
+            } else if aacid.starts_with("aacid__upload_records_") {
+                let Some(md5) = value
+                    .pointer("/metadata/md5")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if !target_md5s.is_empty() && !target_md5s.contains(&md5) {
+                    continue;
+                }
+                if let Some(md) = value.get("metadata") {
+                    let rec = parse_record_meta(aacid, md);
+                    index.upload_records.insert(md5, rec);
+                }
+            } else if aacid.starts_with("aacid__duxiu_records_") && !duxiu_files.contains(path) {
+                duxiu_files.push(path.clone());
+                break;
+            }
+        }
+    }
+
+    // Second pass: duxiu_records only for SSIDs referenced by target upload_records.
+    let needed: HashSet<String> = index
+        .upload_records
+        .values()
+        .filter_map(|r| r.duxiu_ssid.clone())
+        .collect();
+    if !needed.is_empty() {
+        for path in &duxiu_files {
+            let reader = open_metadata_reader(path)?;
+            for line in reader.lines() {
+                let line = line?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let value: serde_json::Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let Some(aacid) = value.get("aacid").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if !aacid.starts_with("aacid__duxiu_records_") {
+                    continue;
+                }
+                let Some(md) = value.get("metadata") else {
+                    continue;
+                };
+                if let Some((ssid, title, author)) = parse_duxiu_record(md) {
+                    if needed.contains(&ssid) {
+                        index.duxiu_records.insert(
+                            ssid,
+                            DuxiuMeta {
+                                aacid: aacid.to_string(),
+                                title,
+                                author,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Attach duxiu title/author as fallback for upload records.
+    let duxiu = &index.duxiu_records;
+    for rec in index.upload_records.values_mut() {
+        if let Some(ssid) = &rec.duxiu_ssid {
+            if let Some(dx) = duxiu.get(ssid) {
+                if rec.title.is_none() {
+                    rec.title = dx.title.clone();
+                }
+                if rec.author.is_none() {
+                    rec.author = dx.author.clone();
+                }
+                rec.duxiu_aacid = Some(dx.aacid.clone());
+            }
+        }
+    }
+    Ok(index)
+}
+
+fn compute_file_md5(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut ctx = Md5::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let digest = ctx.finalize();
+    let mut out = String::with_capacity(32);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
 }
 
 fn detect_type_hint(data: &[u8], meta_filepath: Option<&str>) -> String {
@@ -187,15 +477,39 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
         .iter()
         .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
         .collect();
-    let metadata = match &options.metadata {
-        Some(path) => load_metadata(path, &targets)
-            .with_context(|| format!("加载元数据失败: {}", path.display()))?,
-        None => HashMap::new(),
+
+    // Pre-compute md5 for eligible files (used to join upload_records by md5).
+    let mut pre_md5: HashMap<PathBuf, (u64, String)> = HashMap::new();
+    let mut target_md5s: HashSet<String> = HashSet::new();
+    for (index_file, file) in files.iter().enumerate() {
+        if let Some(limit) = options.limit {
+            if index_file >= limit {
+                break;
+            }
+        }
+        let Ok(meta) = fs::metadata(file) else {
+            continue;
+        };
+        if meta.len() > options.max_file_size {
+            continue;
+        }
+        if let Ok(md5) = compute_file_md5(file) {
+            target_md5s.insert(md5.clone());
+            pre_md5.insert(file.clone(), (meta.len(), md5));
+        }
+    }
+
+    let metadata = if options.metadata.is_empty() {
+        MetadataIndex::default()
+    } else {
+        load_metadata(&options.metadata, &targets, &target_md5s)?
     };
-    if options.metadata.is_some() {
+    if !options.metadata.is_empty() {
         println!(
-            "已加载元数据 {} 条（匹配目标文件 {} 个）",
-            metadata.len(),
+            "已加载元数据: upload_files {} 条, upload_records {} 条(按 md5), duxiu_records {} 条; 目标文件 {} 个",
+            metadata.upload_files.len(),
+            metadata.upload_records.len(),
+            metadata.duxiu_records.len(),
             targets.len()
         );
     }
@@ -220,7 +534,7 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
             .and_then(|n| n.to_str())
             .unwrap_or("unknown")
             .to_string();
-        let meta = metadata.get(&name);
+        let file_meta = metadata.upload_files.get(&name);
 
         let file_size = match fs::metadata(file) {
             Ok(m) => m.len(),
@@ -230,7 +544,7 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
                 continue;
             }
         };
-        if let Some(expected) = meta.and_then(|m| m.filesize) {
+        if let Some(expected) = file_meta.and_then(|m| m.filesize) {
             if expected != file_size {
                 errors += 1;
                 println!(
@@ -247,6 +561,18 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
             );
             continue;
         }
+        let md5 = match pre_md5.get(file) {
+            Some((_, md5)) => md5.clone(),
+            None => match compute_file_md5(file) {
+                Ok(md5) => md5,
+                Err(e) => {
+                    errors += 1;
+                    println!("[Import][跳过] {name}: 计算 md5 失败: {e}");
+                    continue;
+                }
+            },
+        };
+        let record = metadata.upload_records.get(&md5);
 
         let data = match fs::read(file) {
             Ok(data) => data,
@@ -264,7 +590,7 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
                 continue;
             }
         };
-        if let Some(expected_md5) = meta.and_then(|m| m.md5.as_deref()) {
+        if let Some(expected_md5) = file_meta.and_then(|m| m.md5.as_deref()) {
             if !encoded.md5.eq_ignore_ascii_case(expected_md5) {
                 errors += 1;
                 println!(
@@ -275,25 +601,58 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
             }
         }
 
-        let type_hint = detect_type_hint(&data, meta.and_then(|m| m.filepath.as_deref()));
+        let filepath = record
+            .and_then(|r| r.filepath.clone())
+            .or_else(|| file_meta.and_then(|m| m.filepath.clone()));
+        let record_title = record.and_then(|r| r.title.clone());
+        let record_author = record.and_then(|r| r.author.clone());
+        let type_hint = detect_type_hint(&data, filepath.as_deref());
         let book_id = encoded.manifest.book_id.clone();
         let manifest_path = manifest_dir.join(format!("{book_id}.json"));
-        let source = SourceRef {
-            source: SOURCE_NAME.to_string(),
-            aacid: Some(name.clone()),
-            filepath: meta.and_then(|m| m.filepath.clone()),
-            md5: Some(encoded.md5.clone()),
-            filesize: Some(file_size),
-        };
 
-        if manifest_path.exists() {
-            // Same content already imported: only merge provenance/title.
-            let meta_title = meta
-                .and_then(|m| m.filepath.as_deref())
+        let mut sources: Vec<SourceRef> = Vec::new();
+        if file_meta.is_some() || name.starts_with("aacid__upload_files_") {
+            sources.push(SourceRef {
+                source: SOURCE_UPLOAD_FILES.to_string(),
+                aacid: Some(name.clone()),
+                filepath: file_meta
+                    .and_then(|m| m.filepath.clone())
+                    .or_else(|| filepath.clone()),
+                md5: Some(encoded.md5.clone()),
+                filesize: Some(file_size),
+            });
+        }
+        if let Some(rec) = record {
+            sources.push(SourceRef {
+                source: SOURCE_UPLOAD_RECORDS.to_string(),
+                aacid: Some(rec.aacid.clone()),
+                filepath: rec.filepath.clone(),
+                md5: Some(encoded.md5.clone()),
+                filesize: Some(file_size),
+            });
+            if let Some(duxiu_aacid) = &rec.duxiu_aacid {
+                sources.push(SourceRef {
+                    source: SOURCE_DUXIU_RECORDS.to_string(),
+                    aacid: Some(duxiu_aacid.clone()),
+                    filepath: None,
+                    md5: None,
+                    filesize: None,
+                });
+            }
+        }
+
+        let meta_title = record_title.clone().or_else(|| {
+            filepath
+                .as_deref()
                 .and_then(|p| Path::new(p).file_stem())
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
-                .map(String::from);
+                .map(String::from)
+        });
+
+        if manifest_path.exists() {
+            // Same content already imported: merge provenance and backfill
+            // title/author when the existing values are placeholders.
             if let Ok(json) = fs::read_to_string(&manifest_path) {
                 if let Ok(mut envelope) = ManifestEnvelope::from_json(&json) {
                     let mut changed = false;
@@ -305,14 +664,22 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
                             changed = true;
                         }
                     }
-                    let already = envelope
-                        .metadata
-                        .sources
-                        .iter()
-                        .any(|s| s.source == source.source && s.aacid == source.aacid);
-                    if !already {
-                        envelope.metadata.sources.push(source);
-                        changed = true;
+                    if let Some(author) = &record_author {
+                        if envelope.metadata.author.is_empty() {
+                            envelope.metadata.author = author.clone();
+                            changed = true;
+                        }
+                    }
+                    for source in sources {
+                        let exists = envelope
+                            .metadata
+                            .sources
+                            .iter()
+                            .any(|s| s.source == source.source && s.aacid == source.aacid);
+                        if !exists {
+                            envelope.metadata.sources.push(source);
+                            changed = true;
+                        }
                     }
                     if changed {
                         if let Ok(updated) = envelope.to_json() {
@@ -360,19 +727,13 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
                 .with_context(|| format!("写入本地分片 {} 失败", short_id(&chunk.id)))?;
         }
 
-        let title = meta
-            .and_then(|m| m.filepath.as_deref())
-            .and_then(|p| Path::new(p).file_stem())
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| name.clone());
+        let title = meta_title.unwrap_or_else(|| name.clone());
         let metadata_record = BookMetadata {
             title,
-            author: String::new(),
+            author: record_author.unwrap_or_default(),
             md5: Some(encoded.md5.clone()),
             sha256: Some(encoded.sha256.clone()),
-            sources: vec![source],
+            sources,
         };
         let envelope = ManifestEnvelope::new(encoded.manifest, metadata_record)?;
         write_atomic(&manifest_path, &envelope.to_json()?)?;
