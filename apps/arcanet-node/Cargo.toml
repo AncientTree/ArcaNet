@@ -11,8 +11,12 @@ categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
 anyhow.workspace = true
+arcanet-config = { path = "../../crates/arcanet-config" }
+arcanet-core = { path = "../../crates/arcanet-core" }
 arcanet-p2p = { path = "../../crates/arcanet-p2p" }
 arcanet-storage = { path = "../../crates/arcanet-storage" }
+toml.workspace = true
+tracing.workspace = true
 clap.workspace = true
 libp2p.workspace = true
 tokio.workspace = true

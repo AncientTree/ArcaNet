@@ -1,5 +1,5 @@
-//! ArcaNet core primitives: encryption, Reed-Solomon erasure coding,
-//! manifest format and the payment provider interface.
+//! ArcaNet core primitives: deterministic encryption, adaptive Reed-Solomon
+//! erasure coding, canonical manifests and the payment provider interface.
 
 pub mod crypto;
 pub mod erasure;
@@ -7,11 +7,12 @@ pub mod manifest;
 pub mod payment;
 pub mod protocol;
 
-pub use erasure::{decode_book, encode_book, encode_book_with, Chunk, EncodedBook};
+pub use erasure::{decode_book, encode_book, Chunk, EncodedBook};
 pub use manifest::{
-    chunk_id_of, is_valid_chunk_id, CryptoInfo, ErasureInfo, Manifest, ALG_AES_256_GCM,
-    DEFAULT_DATA_SHARDS, DEFAULT_PARITY_SHARDS, DEFAULT_STRIPE_SIZE, FILE_KEY_LEN, GCM_TAG_LEN,
-    MANIFEST_VERSION, NONCE_LEN,
+    canonical_shard_size, canonical_stripe_size, chunk_id_of, is_valid_chunk_id, BookMetadata,
+    CoreManifest, CryptoInfo, ErasureInfo, ManifestEnvelope, SourceRef, ALG_AES_256_GCM,
+    DEFAULT_DATA_SHARDS, DEFAULT_PARITY_SHARDS, GCM_TAG_LEN, KEY_DERIVATION_V1, MANIFEST_VERSION,
+    MAX_SHARD_SIZE, MIN_SHARD_SIZE, NONCE_DERIVATION_V1, PROFILE_CHUNKING_V1, SHARD_ALIGNMENT,
 };
 pub use payment::{PaymentProvider, ZeroCostPaymentProvider};
 pub use protocol::ChunkRequest;

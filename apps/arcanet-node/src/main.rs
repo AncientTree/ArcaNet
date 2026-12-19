@@ -1,17 +1,13 @@
 use anyhow::{bail, Context, Result};
+use arcanet_config::{Config, NodeMode};
+use arcanet_core::ManifestEnvelope;
 use arcanet_p2p::{DownloadOptions, PeerTask, UploadOptions};
-use arcanet_storage::{Vault, DEFAULT_QUOTA_BYTES};
-use clap::{Parser, ValueEnum};
+use arcanet_storage::Vault;
+use clap::{Args, Parser, Subcommand};
 use libp2p::{Multiaddr, PeerId};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
-
-#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
-enum NodeMode {
-    Relay,
-    Peer,
-}
 
 #[derive(Parser)]
 #[command(
@@ -20,135 +16,464 @@ enum NodeMode {
     about = "ArcaNet Distributed Storage Daemon"
 )]
 struct Cli {
-    /// 运行模式: relay (公网VPS) 或 peer (家用PC)
-    #[arg(long, value_enum, default_value_t = NodeMode::Peer)]
-    mode: NodeMode,
+    /// 配置文件路径（默认：系统配置目录下的 config.toml）
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
 
-    /// 监听端口 (同时绑定 UDP/QUIC 和 TCP)
-    #[arg(long, default_value_t = 4001)]
-    port: u16,
+    #[command(subcommand)]
+    command: Command,
+}
 
-    /// 数据目录 (存放 identity.key、vault 等)
-    #[arg(long, default_value = "./arcanet-data")]
-    data_dir: PathBuf,
+#[derive(Subcommand)]
+enum Command {
+    /// 启动节点守护进程（读取 config，可被命令行参数临时覆盖）
+    Run(RunArgs),
+    /// 编码并上传文件分发到存储节点，完成后退出
+    Upload(UploadArgs),
+    /// 按 manifest 下载并还原文件，完成后退出
+    Download(DownloadArgs),
+    /// 按 md5 / aacid / book_id 在本地 manifest 库中精确查询
+    Lookup(LookupArgs),
+    /// 查看或修改 config.toml
+    Config(ConfigArgs),
+}
 
-    /// 本地分片仓库配额（字节），默认 5 GiB
-    #[arg(long, default_value_t = DEFAULT_QUOTA_BYTES)]
-    quota_bytes: u64,
-
-    /// [仅 relay 模式] 声明公网 IP 或域名（IPv6 及域名将以对应 multiaddr 形式通告）
+#[derive(Args, Default, Clone)]
+struct Overrides {
+    /// 覆盖 data_dir（默认取 config.identity.data_dir）
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// 覆盖监听端口
+    #[arg(long)]
+    port: Option<u16>,
+    /// 覆盖本地分片仓库配额（字节）
+    #[arg(long)]
+    quota_bytes: Option<u64>,
+    /// 覆盖 relay 模式的公网 IP / IPv6 / 域名
     #[arg(long)]
     public_ip: Option<String>,
-
-    /// [仅 peer 模式] 引导/中继节点 Multiaddr（IP 或 /dns4/<域名>），可多次传入
+    /// 覆盖引导/中继地址（可重复；不传则用 config.network.bootstraps）
     #[arg(long)]
     bootstrap: Vec<Multiaddr>,
-
-    /// [仅 peer 模式] M1 测试用：主动拨号的目标 PC PeerId
+    /// 覆盖经中继主动拨号的目标节点
     #[arg(long)]
     dial_peer: Option<PeerId>,
+}
 
-    /// [仅 peer 模式] 上传文件：编码分片并分发到本机与 --target 节点
-    #[arg(long)]
-    upload: Option<PathBuf>,
+#[derive(Args)]
+struct RunArgs {
+    #[command(flatten)]
+    overrides: Overrides,
+}
 
-    /// 上传标题（写入 manifest），默认使用文件名
+#[derive(Args)]
+struct UploadArgs {
+    /// 待上传文件
+    file: PathBuf,
+    /// 写入 manifest 的标题，默认使用文件名
     #[arg(long)]
     title: Option<String>,
-
-    /// 上传作者（写入 manifest）
+    /// 写入 manifest 的作者
     #[arg(long, default_value = "")]
     author: String,
-
-    /// manifest 输出路径，默认 <FILE>.manifest.json
+    /// 额外写出 manifest 的路径（同时总会保存到 <data_dir>/manifests/<book_id>.json）
     #[arg(long)]
     manifest_out: Option<PathBuf>,
-
-    /// 上传目标存储节点 PeerId，可重复指定；本机始终作为存储节点之一
+    /// 覆盖 config.tasks.upload_targets 的存储节点 PeerId，可重复
     #[arg(long = "target")]
     targets: Vec<PeerId>,
+    #[command(flatten)]
+    overrides: Overrides,
+}
 
-    /// [仅 peer 模式] 下载并还原：manifest 文件路径
+#[derive(Args)]
+struct DownloadArgs {
+    /// manifest 文件路径
+    manifest: PathBuf,
+    /// 还原输出文件路径
     #[arg(long)]
-    download: Option<PathBuf>,
+    output: PathBuf,
+    #[command(flatten)]
+    overrides: Overrides,
+}
 
-    /// [仅 peer 模式] 下载还原的输出文件路径
-    #[arg(long)]
-    output: Option<PathBuf>,
+#[derive(Args)]
+struct LookupArgs {
+    /// md5:<32hex> | aacid:<...> | book:<64hex>（也可直接传 32 位 md5 或 64 位 book_id）
+    query: String,
+    #[command(flatten)]
+    overrides: Overrides,
+}
 
-    /// 上传/下载任务结束（成功或失败）后退出进程
-    #[arg(long)]
-    exit_after_task: bool,
+#[derive(Args)]
+struct ConfigArgs {
+    #[command(subcommand)]
+    action: ConfigAction,
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// 生成默认配置文件（已存在时需 --force）
+    Init {
+        #[arg(long)]
+        force: bool,
+    },
+    /// 打印配置文件路径
+    Path,
+    /// 显示当前配置
+    Show,
+    /// 读取配置项，如 identity.data_dir
+    Get { key: String },
+    /// 设置配置项，如 network.bootstraps '["..."]'
+    Set { key: String, value: String },
+}
+
+fn parse_optional_peer(value: &str, field: &str) -> Result<Option<PeerId>> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        let peer = trimmed
+            .parse::<PeerId>()
+            .with_context(|| format!("config 中的 {field} 不是合法 PeerId: {trimmed}"))?;
+        Ok(Some(peer))
+    }
+}
+
+fn parse_peer_list(values: &[String], field: &str) -> Result<Vec<PeerId>> {
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let peer = trimmed
+            .parse::<PeerId>()
+            .with_context(|| format!("config 中的 {field} 包含非法 PeerId: {trimmed}"))?;
+        out.push(peer);
+    }
+    Ok(out)
+}
+
+fn parse_bootstraps(values: &[String]) -> Result<Vec<Multiaddr>> {
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let addr = trimmed.parse::<Multiaddr>().with_context(|| {
+            format!("config 中的 network.bootstraps 包含非法 Multiaddr: {trimmed}")
+        })?;
+        out.push(addr);
+    }
+    Ok(out)
+}
+
+struct EffectiveNetwork {
+    data_dir: PathBuf,
+    port: u16,
+    quota_bytes: u64,
+    public_ip: Option<String>,
+    bootstraps: Vec<Multiaddr>,
+    dial_peer: Option<PeerId>,
+    manifest_dir: PathBuf,
+    mode: NodeMode,
+}
+
+fn resolve_network(config: &Config, overrides: &Overrides) -> Result<EffectiveNetwork> {
+    let data_dir = overrides
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| config.identity.data_dir.clone());
+    let port = overrides.port.unwrap_or(config.network.port);
+    let quota_bytes = overrides.quota_bytes.unwrap_or(config.network.quota_bytes);
+    let public_ip = overrides.public_ip.clone().or_else(|| {
+        let v = config.network.public_ip.trim();
+        if v.is_empty() {
+            None
+        } else {
+            Some(v.to_string())
+        }
+    });
+    let bootstraps = if !overrides.bootstrap.is_empty() {
+        overrides.bootstrap.clone()
+    } else {
+        parse_bootstraps(&config.network.bootstraps)?
+    };
+    let dial_peer = match overrides.dial_peer {
+        Some(peer) => Some(peer),
+        None => parse_optional_peer(&config.network.dial_peer, "network.dial_peer")?,
+    };
+    let manifest_dir = if config.tasks.manifest_dir.is_absolute() {
+        config.tasks.manifest_dir.clone()
+    } else {
+        data_dir.join(&config.tasks.manifest_dir)
+    };
+    Ok(EffectiveNetwork {
+        data_dir,
+        port,
+        quota_bytes,
+        public_ip,
+        bootstraps,
+        dial_peer,
+        manifest_dir,
+        mode: config.network.mode,
+    })
+}
+
+fn init_tracing(config: &Config) {
+    let fallback = EnvFilter::new(if config.log.level.trim().is_empty() {
+        "info".to_string()
+    } else {
+        config.log.level.clone()
+    });
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or(fallback))
+        .try_init();
+}
+
+fn short_id(id: &str) -> &str {
+    &id[..id.len().min(12)]
+}
+
+fn handle_config_command(config_path_arg: Option<&Path>, args: ConfigArgs) -> Result<()> {
+    let (mut config, path) = Config::load(config_path_arg)?;
+    match args.action {
+        ConfigAction::Init { force } => {
+            if path.exists() && !force {
+                bail!("配置文件已存在: {}（如需覆盖请加 --force）", path.display());
+            }
+            config.save(&path)?;
+            println!("已生成配置文件: {}", path.display());
+        }
+        ConfigAction::Path => {
+            println!("{}", path.display());
+        }
+        ConfigAction::Show => {
+            let text = toml::to_string_pretty(&config)?;
+            print!("{text}");
+        }
+        ConfigAction::Get { key } => {
+            println!("{}", config.get(&key)?);
+        }
+        ConfigAction::Set { key, value } => {
+            config.set(&key, &value)?;
+            config.save(&path)?;
+            println!("已更新 {key} = {}", config.get(&key)?);
+            println!("配置文件: {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn lookup_local(manifest_dir: &Path, query: &str) -> Result<()> {
+    let (kind, value) = if let Some(rest) = query.strip_prefix("md5:") {
+        ("md5", rest.trim().to_ascii_lowercase())
+    } else if let Some(rest) = query.strip_prefix("aacid:") {
+        ("aacid", rest.trim().to_string())
+    } else if let Some(rest) = query.strip_prefix("book:") {
+        ("book", rest.trim().to_ascii_lowercase())
+    } else {
+        let q = query.trim();
+        if q.len() == 32 && q.bytes().all(|b| b.is_ascii_hexdigit()) {
+            ("md5", q.to_ascii_lowercase())
+        } else if q.len() == 64 && q.bytes().all(|b| b.is_ascii_hexdigit()) {
+            ("book", q.to_ascii_lowercase())
+        } else {
+            bail!(
+                "无法识别的查询 '{}'，请使用 md5:<32hex> / aacid:<...> / book:<64hex>",
+                query
+            );
+        }
+    };
+
+    if !manifest_dir.is_dir() {
+        bail!(
+            "本地 manifest 目录不存在: {}（先执行一次 upload 或设置 tasks.manifest_dir）",
+            manifest_dir.display()
+        );
+    }
+
+    let mut matches = 0usize;
+    for entry in std::fs::read_dir(manifest_dir)
+        .with_context(|| format!("读取 manifest 目录失败: {}", manifest_dir.display()))?
+    {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let json = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        let envelope = match ManifestEnvelope::from_json(&json) {
+            Ok(env) => env,
+            Err(_) => continue,
+        };
+        let hit = match kind {
+            "md5" => {
+                envelope.metadata.md5.as_deref() == Some(value.as_str())
+                    || envelope
+                        .metadata
+                        .sources
+                        .iter()
+                        .any(|s| s.md5.as_deref() == Some(value.as_str()))
+            }
+            "aacid" => envelope
+                .metadata
+                .sources
+                .iter()
+                .any(|s| s.aacid.as_deref() == Some(value.as_str())),
+            "book" => envelope.core.book_id == value,
+            _ => false,
+        };
+        if hit {
+            matches += 1;
+            println!(
+                "book_id={} manifest_id={} size={} title={:?} author={:?} md5={} file={}",
+                envelope.core.book_id,
+                envelope.manifest_id,
+                envelope.core.original_size,
+                envelope.metadata.title,
+                envelope.metadata.author,
+                envelope.metadata.md5.as_deref().unwrap_or(""),
+                path.display()
+            );
+        }
+    }
+    if matches == 0 {
+        bail!(
+            "未在本地 manifest 库（{}）中找到 {}:{} 对应的条目",
+            manifest_dir.display(),
+            kind,
+            short_id(&value)
+        );
+    }
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    let config_arg = cli.config.clone();
 
-    if cli.upload.is_some() && cli.download.is_some() {
-        bail!("--upload 与 --download 不能同时指定");
-    }
-    if cli.mode == NodeMode::Relay && (cli.upload.is_some() || cli.download.is_some()) {
-        bail!("--upload / --download 仅支持 --mode peer");
-    }
-    if cli.download.is_some() && cli.output.is_none() {
-        bail!("--download 需要同时指定 --output");
-    }
-    if cli.download.is_none() && cli.output.is_some() {
-        bail!("--output 仅与 --download 一起使用");
-    }
-
-    let key_path = cli.data_dir.join("identity.key");
-    let keypair = arcanet_p2p::load_or_generate_keypair(&key_path)?;
-
-    let vault_dir = cli.data_dir.join("vault");
-    let vault = Arc::new(
-        Vault::open(&vault_dir, cli.quota_bytes)
-            .with_context(|| format!("初始化本地分片仓库失败: {}", vault_dir.display()))?,
-    );
-
-    match cli.mode {
-        NodeMode::Relay => {
-            arcanet_p2p::run_relay_node(keypair, cli.port, cli.public_ip, vault).await?;
+    match cli.command {
+        Command::Config(args) => handle_config_command(config_arg.as_deref(), args),
+        command => {
+            let (config, config_path) = Config::load(config_arg.as_deref())?;
+            init_tracing(&config);
+            run_command(command, &config, &config_path).await
         }
-        NodeMode::Peer => {
-            let task = if let Some(file) = cli.upload {
-                let title = cli.title.unwrap_or_else(|| {
-                    file.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("untitled")
-                        .to_string()
-                });
-                Some(PeerTask::Upload(UploadOptions {
-                    file,
-                    title,
-                    author: cli.author,
-                    manifest_out: cli.manifest_out,
-                    targets: cli.targets,
-                }))
-            } else if let Some(manifest) = cli.download {
-                Some(PeerTask::Download(DownloadOptions {
-                    manifest,
-                    output: cli.output.expect("validated above"),
-                }))
-            } else {
-                None
-            };
+    }
+}
 
+async fn run_command(command: Command, config: &Config, config_path: &Path) -> Result<()> {
+    match command {
+        Command::Config(_) => unreachable!("handled by caller"),
+        Command::Lookup(args) => {
+            let net = resolve_network(config, &args.overrides)?;
+            lookup_local(&net.manifest_dir, &args.query)?;
+        }
+        Command::Run(args) => {
+            let net = resolve_network(config, &args.overrides)?;
+            tracing::info!("配置: {}", config_path.display());
+            let keypair =
+                arcanet_p2p::load_or_generate_keypair(&net.data_dir.join("identity.key"))?;
+            let vault = Arc::new(
+                Vault::open(net.data_dir.join("vault"), net.quota_bytes).with_context(|| {
+                    format!("初始化本地分片仓库失败: {}", net.data_dir.display())
+                })?,
+            );
+            match net.mode {
+                NodeMode::Relay => {
+                    arcanet_p2p::run_relay_node(keypair, net.port, net.public_ip, vault).await?;
+                }
+                NodeMode::Peer => {
+                    arcanet_p2p::run_peer_node(
+                        keypair,
+                        net.port,
+                        net.bootstraps,
+                        net.dial_peer,
+                        vault,
+                        None,
+                        false,
+                    )
+                    .await?;
+                }
+            }
+        }
+        Command::Upload(args) => {
+            let net = resolve_network(config, &args.overrides)?;
+            if net.mode != NodeMode::Peer {
+                bail!("upload 仅支持 peer 模式（请在 config 中设置 network.mode = \"peer\"）");
+            }
+            let title = args.title.unwrap_or_else(|| {
+                args.file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("untitled")
+                    .to_string()
+            });
+            let targets = if !args.targets.is_empty() {
+                args.targets.clone()
+            } else {
+                parse_peer_list(&config.tasks.upload_targets, "tasks.upload_targets")?
+            };
+            let keypair =
+                arcanet_p2p::load_or_generate_keypair(&net.data_dir.join("identity.key"))?;
+            let vault = Arc::new(
+                Vault::open(net.data_dir.join("vault"), net.quota_bytes).with_context(|| {
+                    format!("初始化本地分片仓库失败: {}", net.data_dir.display())
+                })?,
+            );
+            let task = PeerTask::Upload(UploadOptions {
+                file: args.file,
+                title,
+                author: args.author,
+                manifest_out: args.manifest_out,
+                manifest_store_dir: Some(net.manifest_dir),
+                targets,
+            });
             arcanet_p2p::run_peer_node(
                 keypair,
-                cli.port,
-                cli.bootstrap,
-                cli.dial_peer,
+                net.port,
+                net.bootstraps,
+                net.dial_peer,
                 vault,
-                task,
-                cli.exit_after_task,
+                Some(task),
+                true,
+            )
+            .await?;
+        }
+        Command::Download(args) => {
+            let net = resolve_network(config, &args.overrides)?;
+            if net.mode != NodeMode::Peer {
+                bail!("download 仅支持 peer 模式（请在 config 中设置 network.mode = \"peer\"）");
+            }
+            let keypair =
+                arcanet_p2p::load_or_generate_keypair(&net.data_dir.join("identity.key"))?;
+            let vault = Arc::new(
+                Vault::open(net.data_dir.join("vault"), net.quota_bytes).with_context(|| {
+                    format!("初始化本地分片仓库失败: {}", net.data_dir.display())
+                })?,
+            );
+            let task = PeerTask::Download(DownloadOptions {
+                manifest: args.manifest,
+                output: args.output,
+            });
+            arcanet_p2p::run_peer_node(
+                keypair,
+                net.port,
+                net.bootstraps,
+                net.dial_peer,
+                vault,
+                Some(task),
+                true,
             )
             .await?;
         }

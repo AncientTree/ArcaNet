@@ -2,6 +2,38 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不兼容 v0.2 旧数据/旧 CLI**）。
+
+### Added
+
+- `arcanet-config`：CLI / daemon / WebUI 共用 `config.toml`
+  - 默认路径 `%APPDATA%\ArcaNet\config.toml` / `~/.config/arcanet/config.toml`，支持 `--config`
+  - `config init/path/show/get/set`，点路径（如 `network.bootstraps`）读写与校验
+- `arcanet-core` Canonical Profile v1（`arcanet/chunking/v1`）
+  - 确定性收敛加密：key/nonce 由 `book_id` 经 BLAKE3 derive_key 派生，同一文件跨平台/版本逐字节一致
+  - 自适应分片：`shard_size = clamp(round_up(ceil((size+16)/2), 4 KiB), 4 KiB, 256 KiB)`，`K=2, M=2`
+  - 小文件不再按 4 MiB 条带补零；分片上限 256 KiB，显著降低慢链路重试代价
+  - `CoreManifest` + `ManifestEnvelope`（`manifest_id = BLAKE3(canonical core JSON)`），标题/作者/md5/sha256/来源记录写入可变 metadata
+  - 黄金测试向量锁定跨平台一致性
+- `arcanet-node` 子命令式 CLI：`run`、`upload`、`download`、`lookup`、`config`
+  - 上传/下载为一次性任务，结束后自动退出；默认参数来自 config，可用 `--data-dir`、`--port`、`--bootstrap` 等临时覆盖
+  - 上传自动把 manifest 保存到 `<data_dir>/manifests/<book_id>.json`，可另加 `--manifest-out`
+  - `lookup` 支持 `md5:<32hex>`、`aacid:<...>`、`book:<64hex>` 精确查询本地 manifest 库
+
+### Changed
+
+- 上传/下载使用 v2 `ManifestEnvelope`（`core` + `manifest_id` + `metadata`），下载时校验 `manifest_id`
+- `encode_book` 改为确定性编码并返回 md5/sha256；移除随机 key/nonce 与旧 `Manifest` 结构
+- 文档：新增 `docs/后续策划-统一配置与迁移检索.md`；README 改为 config 驱动 CLI
+
+### Remaining for M3
+
+- ATor/AA 数据包 `import` 管线（元数据解析、去重入库、PackIndex/SourceRecord）
+- 下载缓存/断点续传与更完善的传输可靠性
+- `aacid` 来源关联与导入后的 `lookup aacid:` 数据来源
+
 ## [0.2.0-alpha] - 2026-12-19
 
 对应设计文档里程碑 **M2：分片存储与 P2P 传输**。

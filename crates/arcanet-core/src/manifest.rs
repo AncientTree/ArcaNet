@@ -1,44 +1,22 @@
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 
 use crate::{CoreError, Result};
 
-pub const MANIFEST_VERSION: u32 = 1;
+/// Version of the core manifest format. v2 introduces the canonical profile
+/// with deterministic encryption and adaptive shard sizes (no v0.2 compat).
+pub const MANIFEST_VERSION: u32 = 2;
+pub const PROFILE_CHUNKING_V1: &str = "arcanet/chunking/v1";
 pub const ALG_AES_256_GCM: &str = "AES-256-GCM";
-/// 4 MiB stripe.
-pub const DEFAULT_STRIPE_SIZE: u32 = 4 * 1024 * 1024;
+pub const KEY_DERIVATION_V1: &str = "blake3-derive-key/v1";
+pub const NONCE_DERIVATION_V1: &str = "blake3-derive-key/v1";
 pub const DEFAULT_DATA_SHARDS: u8 = 2;
 pub const DEFAULT_PARITY_SHARDS: u8 = 2;
-pub const FILE_KEY_LEN: usize = 32;
-pub const NONCE_LEN: usize = 12;
 pub const GCM_TAG_LEN: usize = 16;
 
-/// Manifest describing an encrypted and erasure-coded book.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Manifest {
-    pub version: u32,
-    pub book_id: String,
-    pub title: String,
-    pub author: String,
-    pub original_size: u64,
-    pub crypto: CryptoInfo,
-    pub erasure: ErasureInfo,
-    pub stripes: Vec<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CryptoInfo {
-    pub alg: String,
-    pub key_b64: String,
-    pub nonce_b64: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ErasureInfo {
-    pub stripe_size: u32,
-    pub data_shards: u8,
-    pub parity_shards: u8,
-}
+/// Adaptive shard sizing bounds for Canonical Profile v1.
+pub const MIN_SHARD_SIZE: u32 = 4096;
+pub const MAX_SHARD_SIZE: u32 = 262_144;
+pub const SHARD_ALIGNMENT: u32 = 4096;
 
 /// Hex BLAKE3 digest of a chunk.
 pub fn chunk_id_of(data: &[u8]) -> String {
@@ -53,12 +31,105 @@ pub fn is_valid_chunk_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-impl Manifest {
+/// Canonical shard size for a plaintext of `original_size` bytes.
+///
+/// ```text
+/// ciphertext_len = original_size + 16
+/// per_shard = ceil(ciphertext_len / K)
+/// shard_size = clamp(round_up(per_shard, 4 KiB), 4 KiB, 256 KiB)
+/// ```
+///
+/// The formula depends only on `original_size`, so every node computes the
+/// same geometry for the same content.
+pub fn canonical_shard_size(original_size: u64) -> usize {
+    let ciphertext_len = original_size.saturating_add(GCM_TAG_LEN as u64);
+    let per_shard = ciphertext_len.div_ceil(DEFAULT_DATA_SHARDS as u64);
+    let align = SHARD_ALIGNMENT as u64;
+    let aligned = per_shard.div_ceil(align).saturating_mul(align);
+    aligned.clamp(MIN_SHARD_SIZE as u64, MAX_SHARD_SIZE as u64) as usize
+}
+
+/// Canonical stripe size: `K * shard_size`.
+pub fn canonical_stripe_size(original_size: u64) -> usize {
+    canonical_shard_size(original_size) * DEFAULT_DATA_SHARDS as usize
+}
+
+/// Immutable, content-addressed core manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreManifest {
+    pub version: u32,
+    pub profile: String,
+    pub book_id: String,
+    pub original_size: u64,
+    pub crypto: CryptoInfo,
+    pub erasure: ErasureInfo,
+    pub stripes: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CryptoInfo {
+    pub alg: String,
+    pub key_derivation: String,
+    pub nonce_derivation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErasureInfo {
+    pub stripe_size: u32,
+    pub data_shards: u8,
+    pub parity_shards: u8,
+}
+
+/// Source provenance (e.g. an Anna's Archive upload_files record).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRef {
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aacid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filepath: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesize: Option<u64>,
+}
+
+/// Mutable bibliographic metadata stored beside the core manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookMetadata {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceRef>,
+}
+
+/// User-facing manifest file: immutable core + its content hash + metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestEnvelope {
+    pub manifest_id: String,
+    pub core: CoreManifest,
+    #[serde(default)]
+    pub metadata: BookMetadata,
+}
+
+impl CoreManifest {
     pub fn validate(&self) -> Result<()> {
         if self.version != MANIFEST_VERSION {
             return Err(CoreError::InvalidManifest(format!(
                 "unsupported version {}",
                 self.version
+            )));
+        }
+        if self.profile != PROFILE_CHUNKING_V1 {
+            return Err(CoreError::InvalidManifest(format!(
+                "unsupported profile {}",
+                self.profile
             )));
         }
         if !is_valid_chunk_id(&self.book_id) {
@@ -72,36 +143,26 @@ impl Manifest {
                 self.crypto.alg
             )));
         }
-        let key = BASE64
-            .decode(&self.crypto.key_b64)
-            .map_err(|e| CoreError::InvalidManifest(format!("invalid key_b64: {e}")))?;
-        if key.len() != FILE_KEY_LEN {
-            return Err(CoreError::InvalidManifest(format!(
-                "key must be {FILE_KEY_LEN} bytes, got {}",
-                key.len()
-            )));
-        }
-        let nonce = BASE64
-            .decode(&self.crypto.nonce_b64)
-            .map_err(|e| CoreError::InvalidManifest(format!("invalid nonce_b64: {e}")))?;
-        if nonce.len() != NONCE_LEN {
-            return Err(CoreError::InvalidManifest(format!(
-                "nonce must be {NONCE_LEN} bytes, got {}",
-                nonce.len()
-            )));
+        if self.crypto.key_derivation != KEY_DERIVATION_V1
+            || self.crypto.nonce_derivation != NONCE_DERIVATION_V1
+        {
+            return Err(CoreError::InvalidManifest(
+                "unsupported key/nonce derivation".into(),
+            ));
         }
 
         let k = self.erasure.data_shards as usize;
         let m = self.erasure.parity_shards as usize;
-        if k == 0 || m == 0 || k + m > 255 {
+        if k != DEFAULT_DATA_SHARDS as usize || m != DEFAULT_PARITY_SHARDS as usize {
             return Err(CoreError::InvalidManifest(format!(
-                "invalid shard counts K={k}, M={m}"
+                "profile v1 requires K={DEFAULT_DATA_SHARDS}, M={DEFAULT_PARITY_SHARDS}, got K={k}, M={m}"
             )));
         }
-        let stripe_size = self.erasure.stripe_size as usize;
-        if stripe_size == 0 || stripe_size % k != 0 {
+        let expected_stripe_size = canonical_stripe_size(self.original_size) as u32;
+        if self.erasure.stripe_size != expected_stripe_size {
             return Err(CoreError::InvalidManifest(format!(
-                "stripe_size {stripe_size} must be a non-zero multiple of K={k}"
+                "stripe_size {} does not match canonical value {expected_stripe_size}",
+                self.erasure.stripe_size
             )));
         }
 
@@ -134,33 +195,16 @@ impl Manifest {
         Ok(())
     }
 
-    pub fn to_json(&self) -> Result<String> {
+    /// Deterministic compact JSON bytes used for `manifest_id` hashing.
+    pub fn canonical_json(&self) -> Result<String> {
         self.validate()?;
-        Ok(serde_json::to_string_pretty(self)?)
+        Ok(serde_json::to_string(self)?)
     }
 
-    pub fn from_json(json: &str) -> Result<Self> {
-        let manifest: Manifest = serde_json::from_str(json)?;
-        manifest.validate()?;
-        Ok(manifest)
-    }
-
-    pub fn key(&self) -> Result<[u8; FILE_KEY_LEN]> {
-        let bytes = BASE64
-            .decode(&self.crypto.key_b64)
-            .map_err(|e| CoreError::InvalidManifest(format!("invalid key_b64: {e}")))?;
-        bytes
-            .try_into()
-            .map_err(|_| CoreError::InvalidManifest(format!("key must be {FILE_KEY_LEN} bytes")))
-    }
-
-    pub fn nonce(&self) -> Result<[u8; NONCE_LEN]> {
-        let bytes = BASE64
-            .decode(&self.crypto.nonce_b64)
-            .map_err(|e| CoreError::InvalidManifest(format!("invalid nonce_b64: {e}")))?;
-        bytes
-            .try_into()
-            .map_err(|_| CoreError::InvalidManifest(format!("nonce must be {NONCE_LEN} bytes")))
+    /// `manifest_id = BLAKE3(canonical core manifest bytes)`.
+    pub fn manifest_id(&self) -> Result<String> {
+        let bytes = self.canonical_json()?;
+        Ok(blake3::hash(bytes.as_bytes()).to_hex().to_string())
     }
 
     /// Number of chunks per stripe (data + parity).
@@ -179,28 +223,59 @@ impl Manifest {
     }
 }
 
+impl ManifestEnvelope {
+    pub fn new(core: CoreManifest, metadata: BookMetadata) -> Result<Self> {
+        core.validate()?;
+        let manifest_id = core.manifest_id()?;
+        Ok(Self {
+            manifest_id,
+            core,
+            metadata,
+        })
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        self.core.validate()?;
+        if self.core.manifest_id()? != self.manifest_id {
+            return Err(CoreError::InvalidManifest(
+                "manifest_id does not match core".into(),
+            ));
+        }
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn from_json(json: &str) -> Result<Self> {
+        let envelope: ManifestEnvelope = serde_json::from_str(json)?;
+        envelope.core.validate()?;
+        if envelope.core.manifest_id()? != envelope.manifest_id {
+            return Err(CoreError::InvalidManifest(
+                "manifest_id does not match core".into(),
+            ));
+        }
+        Ok(envelope)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_manifest() -> Manifest {
-        let key = BASE64.encode([1u8; FILE_KEY_LEN]);
-        let nonce = BASE64.encode([2u8; NONCE_LEN]);
-        Manifest {
+    fn sample_manifest() -> CoreManifest {
+        // original_size 100 => ciphertext 116 => shard_size 4096 => stripe 8192
+        CoreManifest {
             version: MANIFEST_VERSION,
+            profile: PROFILE_CHUNKING_V1.into(),
             book_id: "a".repeat(64),
-            title: "资治通鉴".into(),
-            author: "司马光".into(),
             original_size: 100,
             crypto: CryptoInfo {
                 alg: ALG_AES_256_GCM.into(),
-                key_b64: key,
-                nonce_b64: nonce,
+                key_derivation: KEY_DERIVATION_V1.into(),
+                nonce_derivation: NONCE_DERIVATION_V1.into(),
             },
             erasure: ErasureInfo {
-                stripe_size: DEFAULT_STRIPE_SIZE,
-                data_shards: 2,
-                parity_shards: 2,
+                stripe_size: 8192,
+                data_shards: DEFAULT_DATA_SHARDS,
+                parity_shards: DEFAULT_PARITY_SHARDS,
             },
             stripes: vec![vec![
                 "1".repeat(64),
@@ -212,76 +287,103 @@ mod tests {
     }
 
     #[test]
-    fn json_field_names_match_spec() {
-        let json = sample_manifest().to_json().unwrap();
+    fn adaptive_shard_size_matches_table() {
+        // 10 KiB -> 8 KiB
+        assert_eq!(canonical_shard_size(10 * 1024), 8192);
+        // 100 KiB -> 52 KiB
+        assert_eq!(canonical_shard_size(100 * 1024), 52 * 1024);
+        // large files cap at 256 KiB
+        assert_eq!(canonical_shard_size(7_519_650), 262_144);
+        assert_eq!(canonical_shard_size(0), 4096);
+        assert_eq!(canonical_stripe_size(7_519_650), 524_288);
+    }
+
+    #[test]
+    fn json_field_names_match_profile_v1() {
+        let env = ManifestEnvelope::new(
+            sample_manifest(),
+            BookMetadata {
+                title: "Test".into(),
+                author: "Author".into(),
+                md5: Some("0".repeat(32)),
+                sha256: None,
+                sources: vec![],
+            },
+        )
+        .unwrap();
+        let json = env.to_json().unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        for field in [
-            "version",
-            "book_id",
-            "title",
-            "author",
-            "original_size",
-            "crypto",
-            "erasure",
-            "stripes",
-        ] {
+        for field in ["manifest_id", "core", "metadata"] {
             assert!(value.get(field).is_some(), "missing field {field}");
         }
-        assert_eq!(value["crypto"]["key_b64"].as_str().unwrap().len(), 44);
-        assert_eq!(value["crypto"]["nonce_b64"].as_str().unwrap().len(), 16);
-        assert_eq!(value["crypto"]["alg"], "AES-256-GCM");
-        assert_eq!(value["erasure"]["stripe_size"], 4 * 1024 * 1024);
-        assert_eq!(value["erasure"]["data_shards"], 2);
-        assert_eq!(value["erasure"]["parity_shards"], 2);
-        assert!(value["stripes"][0].is_array());
+        assert_eq!(value["core"]["version"], 2);
+        assert_eq!(value["core"]["profile"], "arcanet/chunking/v1");
+        assert_eq!(value["core"]["crypto"]["alg"], "AES-256-GCM");
+        assert_eq!(
+            value["core"]["crypto"]["key_derivation"],
+            "blake3-derive-key/v1"
+        );
+        assert!(value["core"]["crypto"].get("key_b64").is_none());
+        assert_eq!(value["core"]["erasure"]["stripe_size"], 8192);
+        assert_eq!(value["metadata"]["title"], "Test");
+        assert_eq!(ManifestEnvelope::from_json(&json).unwrap(), env);
     }
 
     #[test]
-    fn json_roundtrip() {
-        let manifest = sample_manifest();
-        let json = manifest.to_json().unwrap();
-        assert_eq!(Manifest::from_json(&json).unwrap(), manifest);
+    fn manifest_id_changes_with_core_not_metadata() {
+        let core = sample_manifest();
+        let id1 = core.manifest_id().unwrap();
+        let env_a = ManifestEnvelope::new(
+            core.clone(),
+            BookMetadata {
+                title: "A".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let env_b = ManifestEnvelope::new(
+            core,
+            BookMetadata {
+                title: "B".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(env_a.manifest_id, id1);
+        assert_eq!(env_a.manifest_id, env_b.manifest_id);
     }
 
     #[test]
-    fn rejects_bad_version_and_algo() {
+    fn rejects_bad_version_profile_and_crypto() {
         let mut m = sample_manifest();
-        m.version = 2;
-        assert!(matches!(m.validate(), Err(CoreError::InvalidManifest(_))));
+        m.version = 1;
+        assert!(m.validate().is_err());
+
+        let mut m = sample_manifest();
+        m.profile = "arcanet/chunking/v0".into();
+        assert!(m.validate().is_err());
 
         let mut m = sample_manifest();
         m.crypto.alg = "ChaCha20".into();
-        assert!(matches!(m.validate(), Err(CoreError::InvalidManifest(_))));
-    }
-
-    #[test]
-    fn rejects_bad_key_and_nonce() {
-        let mut m = sample_manifest();
-        m.crypto.key_b64 = BASE64.encode([0u8; 31]);
         assert!(m.validate().is_err());
 
         let mut m = sample_manifest();
-        m.crypto.nonce_b64 = "not-base64!!".into();
+        m.crypto.key_derivation = "random".into();
         assert!(m.validate().is_err());
     }
 
     #[test]
-    fn rejects_bad_shard_geometry() {
+    fn rejects_non_canonical_erasure_or_stripes() {
         let mut m = sample_manifest();
-        m.erasure.stripe_size = 4 * 1024 * 1024 + 1; // not divisible by K=2
+        m.erasure.stripe_size = 1_048_576;
         assert!(m.validate().is_err());
 
         let mut m = sample_manifest();
-        m.erasure.data_shards = 200;
-        m.erasure.parity_shards = 56; // K+M > 255
-        m.stripes = vec![vec!["1".repeat(64); 256]];
+        m.erasure.data_shards = 4;
         assert!(m.validate().is_err());
-    }
 
-    #[test]
-    fn rejects_duplicate_or_malformed_chunk_ids_and_wrong_stripes() {
         let mut m = sample_manifest();
-        m.stripes[0][0] = "A".repeat(64); // uppercase not allowed
+        m.stripes[0][0] = "A".repeat(64);
         assert!(m.validate().is_err());
 
         let mut m = sample_manifest();
@@ -289,8 +391,16 @@ mod tests {
         assert!(m.validate().is_err());
 
         let mut m = sample_manifest();
-        m.original_size = DEFAULT_STRIPE_SIZE as u64; // needs 2 stripes
+        m.original_size = 100_000; // needs more stripes and different shard size
         assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_tampered_manifest_id() {
+        let mut env = ManifestEnvelope::new(sample_manifest(), BookMetadata::default()).unwrap();
+        env.manifest_id = "0".repeat(64);
+        let json = serde_json::to_string(&env).unwrap();
+        assert!(ManifestEnvelope::from_json(&json).is_err());
     }
 
     #[test]

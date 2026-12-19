@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use md5::Md5;
 use reed_solomon_erasure::galois_8::ReedSolomon;
+use sha2::{Digest, Sha256};
 
 use crate::{
-    chunk_id_of, crypto, CoreError, CryptoInfo, ErasureInfo, Manifest, Result, ALG_AES_256_GCM,
-    DEFAULT_DATA_SHARDS, DEFAULT_PARITY_SHARDS, DEFAULT_STRIPE_SIZE, GCM_TAG_LEN, MANIFEST_VERSION,
+    canonical_shard_size, chunk_id_of, crypto, CoreError, CoreManifest, CryptoInfo, ErasureInfo,
+    Result, ALG_AES_256_GCM, DEFAULT_DATA_SHARDS, DEFAULT_PARITY_SHARDS, GCM_TAG_LEN,
+    KEY_DERIVATION_V1, MANIFEST_VERSION, NONCE_DERIVATION_V1, PROFILE_CHUNKING_V1,
 };
 
 /// A single encrypted erasure-coded shard identified by its BLAKE3 digest.
@@ -15,69 +17,57 @@ pub struct Chunk {
     pub data: Vec<u8>,
 }
 
-/// Result of [`encode_book`]: manifest plus all chunks ready to distribute.
+/// Result of [`encode_book`]: manifest plus all deterministic chunks.
 #[derive(Debug, Clone)]
 pub struct EncodedBook {
-    pub manifest: Manifest,
+    pub manifest: CoreManifest,
     pub chunks: Vec<Chunk>,
+    pub md5: String,
+    pub sha256: String,
 }
 
-/// Encode a book with the v0.1 defaults: 4 MiB stripes, RS(2, 2).
-pub fn encode_book(
-    plaintext: &[u8],
-    title: impl Into<String>,
-    author: impl Into<String>,
-) -> Result<EncodedBook> {
-    encode_book_with(
-        plaintext,
-        title,
-        author,
-        DEFAULT_STRIPE_SIZE,
-        DEFAULT_DATA_SHARDS,
-        DEFAULT_PARITY_SHARDS,
-    )
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
-/// Encode with explicit erasure parameters (used by tests and future RS(16,16)).
-pub fn encode_book_with(
-    plaintext: &[u8],
-    title: impl Into<String>,
-    author: impl Into<String>,
-    stripe_size: u32,
-    data_shards: u8,
-    parity_shards: u8,
-) -> Result<EncodedBook> {
-    let k = data_shards as usize;
-    let m = parity_shards as usize;
-    if k == 0 || m == 0 || k + m > 255 {
-        return Err(CoreError::InvalidManifest(format!(
-            "invalid shard counts K={k}, M={m}"
-        )));
-    }
-    let stripe_size_usize = stripe_size as usize;
-    if stripe_size_usize == 0 || stripe_size_usize % k != 0 {
-        return Err(CoreError::InvalidManifest(format!(
-            "stripe_size {stripe_size} must be a non-zero multiple of K={k}"
-        )));
-    }
-    let shard_len = stripe_size_usize / k;
+fn md5_hex(data: &[u8]) -> String {
+    hex_encode(&Md5::digest(data))
+}
 
-    let key = crypto::random_key();
-    let nonce = crypto::random_nonce();
-    let ciphertext = crypto::encrypt(plaintext, &key, &nonce)?;
+fn sha256_hex(data: &[u8]) -> String {
+    hex_encode(&Sha256::digest(data))
+}
+
+/// Deterministically encode a plaintext into Canonical Profile v1 chunks.
+///
+/// Key/nonce are derived from `book_id = BLAKE3(plaintext)`; shard sizing is a
+/// pure function of the plaintext size, so the same file always produces the
+/// exact same ciphertext, chunks and manifest on every platform/version.
+pub fn encode_book(plaintext: &[u8]) -> Result<EncodedBook> {
+    let k = DEFAULT_DATA_SHARDS as usize;
+    let m = DEFAULT_PARITY_SHARDS as usize;
     let book_id = blake3::hash(plaintext).to_hex().to_string();
 
-    // Pad the *ciphertext* (never the plaintext) up to a whole number of stripes.
-    let stripe_count = ciphertext.len().div_ceil(stripe_size_usize);
-    let mut padded = vec![0u8; stripe_count * stripe_size_usize];
+    let key = crypto::derive_key(&book_id);
+    let nonce = crypto::derive_nonce(&book_id);
+    let ciphertext = crypto::encrypt(plaintext, &key, &nonce)?;
+
+    let shard_len = canonical_shard_size(plaintext.len() as u64);
+    let stripe_size = shard_len * k;
+    let stripe_count = ciphertext.len().div_ceil(stripe_size);
+    let mut padded = vec![0u8; stripe_count * stripe_size];
     padded[..ciphertext.len()].copy_from_slice(&ciphertext);
 
     let rs = ReedSolomon::new(k, m).map_err(|e| CoreError::Erasure(e.to_string()))?;
-
     let mut stripes = Vec::with_capacity(stripe_count);
     let mut chunks = Vec::with_capacity(stripe_count * (k + m));
     for stripe_index in 0..stripe_count {
-        let base = stripe_index * stripe_size_usize;
+        let base = stripe_index * stripe_size;
         let mut shards: Vec<Vec<u8>> = Vec::with_capacity(k + m);
         for i in 0..k {
             let start = base + i * shard_len;
@@ -99,37 +89,41 @@ pub fn encode_book_with(
         stripes.push(stripe_ids);
     }
 
-    let manifest = Manifest {
+    let manifest = CoreManifest {
         version: MANIFEST_VERSION,
+        profile: PROFILE_CHUNKING_V1.to_string(),
         book_id,
-        title: title.into(),
-        author: author.into(),
         original_size: plaintext.len() as u64,
         crypto: CryptoInfo {
             alg: ALG_AES_256_GCM.to_string(),
-            key_b64: BASE64.encode(key),
-            nonce_b64: BASE64.encode(nonce),
+            key_derivation: KEY_DERIVATION_V1.to_string(),
+            nonce_derivation: NONCE_DERIVATION_V1.to_string(),
         },
         erasure: ErasureInfo {
-            stripe_size,
-            data_shards,
-            parity_shards,
+            stripe_size: stripe_size as u32,
+            data_shards: DEFAULT_DATA_SHARDS,
+            parity_shards: DEFAULT_PARITY_SHARDS,
         },
         stripes,
     };
     manifest.validate()?;
-    Ok(EncodedBook { manifest, chunks })
+    Ok(EncodedBook {
+        md5: md5_hex(plaintext),
+        sha256: sha256_hex(plaintext),
+        manifest,
+        chunks,
+    })
 }
 
-/// Decode a book from its manifest and whichever chunks are available.
+/// Decode a book from its core manifest and whichever chunks are available.
 ///
 /// Provided chunks are hash-verified before use. Missing chunks are rebuilt
 /// from any K valid shards of the stripe using Reed-Solomon.
-pub fn decode_book(manifest: &Manifest, chunks: &HashMap<String, Vec<u8>>) -> Result<Vec<u8>> {
+pub fn decode_book(manifest: &CoreManifest, chunks: &HashMap<String, Vec<u8>>) -> Result<Vec<u8>> {
     manifest.validate()?;
 
-    let key = manifest.key()?;
-    let nonce = manifest.nonce()?;
+    let key = crypto::derive_key(&manifest.book_id);
+    let nonce = crypto::derive_nonce(&manifest.book_id);
     let k = manifest.erasure.data_shards as usize;
     let m = manifest.erasure.parity_shards as usize;
     let stripes_count = manifest.stripes.len();
@@ -171,7 +165,6 @@ pub fn decode_book(manifest: &Manifest, chunks: &HashMap<String, Vec<u8>>) -> Re
             });
         }
 
-        // Reconstruct the data shards if any of them are missing.
         if shards[..k].iter().any(Option::is_none) {
             rs.reconstruct_data(&mut shards)
                 .map_err(|e| CoreError::Erasure(e.to_string()))?;
@@ -214,9 +207,7 @@ pub fn decode_book(manifest: &Manifest, chunks: &HashMap<String, Vec<u8>>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::is_valid_chunk_id;
-
-    const SMALL_STRIPE: u32 = 64 * 1024;
+    use crate::manifest::{canonical_stripe_size, is_valid_chunk_id};
 
     fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
         let mut state = seed;
@@ -230,10 +221,6 @@ mod tests {
         out
     }
 
-    fn small_encode(data: &[u8]) -> EncodedBook {
-        encode_book_with(data, "title", "author", SMALL_STRIPE, 2, 2).unwrap()
-    }
-
     fn map_of(book: &EncodedBook) -> HashMap<String, Vec<u8>> {
         book.chunks
             .iter()
@@ -242,66 +229,93 @@ mod tests {
     }
 
     #[test]
-    fn stripe_geometry_boundaries() {
-        // ciphertext_len = plaintext_len + 16
+    fn adaptive_geometry_small_files_avoid_2mib_padding() {
         let sizes = [
             0usize,
-            SMALL_STRIPE as usize - GCM_TAG_LEN, // exactly 1 stripe
-            SMALL_STRIPE as usize - GCM_TAG_LEN + 1, // spills into stripe 2
-            SMALL_STRIPE as usize + 1,
-            SMALL_STRIPE as usize * 2 + 123,
+            1,
+            4095,
+            10 * 1024,
+            100 * 1024,
+            500 * 1024,
+            1_500_000,
         ];
         for size in sizes {
             let plaintext = pseudo_random(size, 7);
-            let book = small_encode(&plaintext);
+            let book = encode_book(&plaintext).unwrap();
             let ciphertext_len = size + GCM_TAG_LEN;
-            let expected_stripes = ciphertext_len.div_ceil(SMALL_STRIPE as usize);
+            let shard_len = canonical_shard_size(size as u64);
+            let stripe_size = canonical_stripe_size(size as u64);
+            let expected_stripes = ciphertext_len.div_ceil(stripe_size);
+            assert_eq!(book.manifest.shard_len(), shard_len, "size {size}");
+            assert_eq!(book.manifest.erasure.stripe_size as usize, stripe_size);
             assert_eq!(book.manifest.stripes.len(), expected_stripes, "size {size}");
             assert_eq!(book.chunks.len(), expected_stripes * 4, "size {size}");
             assert_eq!(book.manifest.original_size, size as u64);
-            assert_eq!(book.manifest.shard_len(), SMALL_STRIPE as usize / 2);
-            for stripe in &book.manifest.stripes {
-                assert_eq!(stripe.len(), 4);
-                for id in stripe {
-                    assert!(is_valid_chunk_id(id));
-                }
-            }
+            assert!(shard_len <= 262_144);
             for chunk in &book.chunks {
-                assert_eq!(chunk.data.len(), SMALL_STRIPE as usize / 2);
+                assert_eq!(chunk.data.len(), shard_len);
                 assert_eq!(chunk.id, chunk_id_of(&chunk.data));
+                assert!(is_valid_chunk_id(&chunk.id));
             }
-            assert_eq!(
-                book.manifest.book_id,
-                blake3::hash(&plaintext).to_hex().to_string()
-            );
-
+            assert!(book.manifest.validate().is_ok());
             let restored = decode_book(&book.manifest, &map_of(&book)).unwrap();
             assert_eq!(restored, plaintext, "size {size}");
         }
     }
 
     #[test]
-    fn padding_is_applied_after_encryption() {
-        // Plaintext filled with a recognizable byte; padding bytes of the last
-        // stripe must be zero and not affect decryption.
+    fn ten_kib_file_uses_small_shards() {
+        let plaintext = pseudo_random(10 * 1024, 1);
+        let book = encode_book(&plaintext).unwrap();
+        assert_eq!(book.chunks.len(), 4);
+        assert_eq!(book.chunks[0].data.len(), 8192);
+        assert_eq!(book.manifest.erasure.stripe_size, 16384);
+    }
+
+    #[test]
+    fn encoding_is_deterministic_across_runs() {
+        let plaintext = pseudo_random(200_000, 42);
+        let a = encode_book(&plaintext).unwrap();
+        let b = encode_book(&plaintext).unwrap();
+        assert_eq!(a.manifest, b.manifest);
+        assert_eq!(a.chunks, b.chunks);
+        assert_eq!(
+            a.manifest.manifest_id().unwrap(),
+            b.manifest.manifest_id().unwrap()
+        );
+        assert_eq!(a.md5, b.md5);
+        assert_eq!(a.sha256, b.sha256);
+    }
+
+    #[test]
+    fn different_content_changes_identity() {
+        let a = encode_book(b"one").unwrap();
+        let b = encode_book(b"two").unwrap();
+        assert_ne!(a.manifest.book_id, b.manifest.book_id);
+        assert_ne!(a.manifest.stripes, b.manifest.stripes);
+    }
+
+    #[test]
+    fn padding_is_applied_after_encryption_and_bounded() {
         let plaintext = vec![0xABu8; 1000];
-        let book = small_encode(&plaintext);
-        assert_eq!(book.manifest.stripes.len(), 1);
-        // Concatenating data shards yields the 64 KiB padded ciphertext.
+        let book = encode_book(&plaintext).unwrap();
+        let shard_len = book.manifest.shard_len();
+        assert_eq!(shard_len, 4096);
         let data_shards: Vec<u8> = book.chunks[..2]
             .iter()
             .flat_map(|c| c.data.clone())
             .collect();
-        assert_eq!(data_shards.len(), SMALL_STRIPE as usize);
+        assert_eq!(data_shards.len(), 8192);
         let ciphertext_len = plaintext.len() + GCM_TAG_LEN;
         assert!(data_shards[ciphertext_len..].iter().all(|&b| b == 0));
+        assert!(data_shards.len() - ciphertext_len < 8192);
     }
 
     #[test]
     fn any_two_missing_shards_are_recovered() {
-        let plaintext = pseudo_random(SMALL_STRIPE as usize * 2 + 500, 42);
-        let book = small_encode(&plaintext);
-        assert_eq!(book.manifest.stripes.len(), 3);
+        let plaintext = pseudo_random(1_500_000, 42); // multi-stripe
+        let book = encode_book(&plaintext).unwrap();
+        assert!(book.manifest.stripes.len() >= 2);
 
         for (drop_a, drop_b) in [(0usize, 1usize), (0, 3), (1, 2), (2, 3)] {
             let mut chunks = map_of(&book);
@@ -317,7 +331,7 @@ mod tests {
     #[test]
     fn three_missing_shards_fail() {
         let plaintext = pseudo_random(1000, 1);
-        let book = small_encode(&plaintext);
+        let book = encode_book(&plaintext).unwrap();
         let mut chunks = map_of(&book);
         for id in &book.manifest.stripes[0][..3] {
             chunks.remove(id);
@@ -336,7 +350,7 @@ mod tests {
     #[test]
     fn corrupted_chunk_is_rejected() {
         let plaintext = pseudo_random(1000, 2);
-        let book = small_encode(&plaintext);
+        let book = encode_book(&plaintext).unwrap();
         let mut chunks = map_of(&book);
         let victim = &book.manifest.stripes[0][0];
         let data = chunks.get_mut(victim).unwrap();
@@ -347,15 +361,11 @@ mod tests {
 
     #[test]
     fn duplicate_chunk_id_does_not_count_twice() {
-        // Build a manifest claiming the same chunk appears twice in a stripe:
-        // it should only count once towards the K threshold.
         let plaintext = pseudo_random(1000, 3);
-        let book = small_encode(&plaintext);
+        let book = encode_book(&plaintext).unwrap();
         let id = book.manifest.stripes[0][0].clone();
         let mut manifest = book.manifest.clone();
         manifest.stripes[0][1] = id.clone();
-        // Recompute the digest the manifest describes? No: keep stripes valid
-        // and only supply one real chunk plus one unrelated valid chunk.
         let mut chunks = HashMap::new();
         chunks.insert(id, book.chunks[0].data.clone());
         let err = decode_book(&manifest, &chunks).unwrap_err();
@@ -372,17 +382,20 @@ mod tests {
     #[test]
     fn tampered_book_id_or_size_is_rejected() {
         let plaintext = pseudo_random(1000, 4);
-        let book = small_encode(&plaintext);
+        let book = encode_book(&plaintext).unwrap();
 
         let mut bad_hash = book.manifest.clone();
         bad_hash.book_id = "0".repeat(64);
         let err = decode_book(&bad_hash, &map_of(&book)).unwrap_err();
-        assert!(matches!(err, CoreError::BookHashMismatch { .. }));
+        // Changing book_id also changes the derived key/nonce, so GCM
+        // authentication fails before the hash comparison.
+        assert!(matches!(
+            err,
+            CoreError::BookHashMismatch { .. } | CoreError::Decrypt
+        ));
 
         let mut bad_size = book.manifest.clone();
         bad_size.original_size += 1;
-        // This changes the expected stripe count too if it crosses a boundary;
-        // 1000+16=1016 is far below 64 KiB so stripe count stays 1.
         let err = decode_book(&bad_size, &map_of(&book)).unwrap_err();
         assert!(matches!(
             err,
@@ -391,13 +404,38 @@ mod tests {
     }
 
     #[test]
-    fn default_encode_book_roundtrip() {
-        let plaintext = pseudo_random(128 * 1024, 9);
-        let book = encode_book(&plaintext, "资治通鉴", "司马光").unwrap();
-        assert_eq!(book.manifest.stripes.len(), 1);
-        assert_eq!(book.chunks.len(), 4);
-        assert_eq!(book.chunks[0].data.len(), 2 * 1024 * 1024);
-        let restored = decode_book(&book.manifest, &map_of(&book)).unwrap();
-        assert_eq!(restored, plaintext);
+    fn golden_vector_v1() {
+        // Locks the canonical profile v1 across platforms and versions.
+        let plaintext = b"ArcaNet canonical profile v1 golden vector\n";
+        let book = encode_book(plaintext).unwrap();
+        let book_id = "5f7d241c95d68dae49f5f2e06851479aae4bdcc0a7da850fa9414b211d235bc0";
+        assert_eq!(book.manifest.book_id, book_id);
+        assert_eq!(book.md5, "7162a350f6c130c77148f8867e08e9f6");
+        assert_eq!(
+            book.sha256,
+            "0d1e4da725f9a73597750916255730abd21e7ecc15157535a5299dba5c3fc5ad"
+        );
+        assert_eq!(
+            book.manifest.manifest_id().unwrap(),
+            "a58199f89228ce545052acd494a9e8544ce803c6c2add9461f14197aed003322"
+        );
+        assert_eq!(
+            hex_encode(&crypto::derive_key(book_id)),
+            "fea1f6c995eafd002942782222fa59726bffb012055518f83a39c0259af16b89"
+        );
+        assert_eq!(
+            hex_encode(&crypto::derive_nonce(book_id)),
+            "1d1a66f9043251723c2c66f7"
+        );
+        assert_eq!(book.manifest.erasure.stripe_size, 8192);
+        assert_eq!(book.manifest.shard_len(), 4096);
+        let expected_chunks = [
+            "705621c720038224a8482c70c67f6d421c356692f6812bc58c2247cfb3c55e12",
+            "b6fb73fc46938c981e2b0b4b1ef282adcfc89854d01bfe3972fdc4785b41b2c7",
+            "ee4f9b0ca3fbdece526c80511fc86d1c7a8c239bfa17eae358dbf56bc8fcea4d",
+            "08fd92d558876ddc3b2d20e232ffec5330215a7dd32f91cbcea86858ad2f8890",
+        ];
+        let actual: Vec<&str> = book.chunks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(actual, expected_chunks);
     }
 }

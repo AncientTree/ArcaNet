@@ -6,7 +6,7 @@
 
 ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。它以一个纯守护进程二进制运行，同时支持公网 VPS 中继节点与家用宽带对等节点，通过 Circuit Relay v2 + DCUtR 实现跨 NAT 的节点互联。
 
-> **当前状态**：已发布 `v0.2.0-alpha`（里程碑 **M1：多点在线与内网穿透** + **M2：分片存储与 P2P 传输**），检索（M3）与 WebUI（M4）计划中，详见[路线图](#路线图)。
+> **当前状态**：已发布 `v0.2.0-alpha`（M1 多点在线 + M2 分片存储与 P2P 传输）；当前 `master` 正在开发 M3（统一配置、Canonical 编码 v1、迁移导入基础），随后进行 M4（托盘与 WebUI）与 M5（FTS5 索引与检索）。详见[路线图](#路线图)与 [`docs/后续策划-统一配置与迁移检索.md`](docs/后续策划-统一配置与迁移检索.md)。
 
 ## 特性
 
@@ -15,12 +15,13 @@ ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。�
 - **持久化身份**：Ed25519 密钥保存在 `<data-dir>/identity.key`，重启后 `PeerId` 不变
 - **双传输栈**：QUIC v1（UDP 4001）优先，TCP + Noise + Yamux（TCP 4001）备选
 - **节点发现**：Kademlia DHT（`/arcanet/kad/0.1.0`）+ Identify + Ping + AutoNAT
-- **内网穿透**：Circuit Relay v2 中继预约与中继连接，连接建立后由 DCUtR 自动打洞升级为 UDP 直连
-- **自动恢复**：15 秒周期重试中继拨号、中继预约与目标节点拨号，网络恢复后无需重启进程
-- **单一二进制**：`--mode relay`（公网 VPS）与 `--mode peer`（家用 PC）共用 `arcanet-node`
-- **文件加密与纠删码（M2）**：AES-256-GCM 整文件加密 + BLAKE3 寻址 + RS(2,2) 纠删码（4 MiB 条带 → 4 个 2 MiB 分片），Manifest JSON 描述
-- **本地分片仓库（M2）**：默认 5 GiB 配额，内容寻址 `vault/<id[0..2]>/<chunk_id>`，LRU 淘汰与哈希校验
-- **分片 P2P 传输（M2）**：`/arcanet/chunk/0.1.0`（CBOR）分片推送与拉取；上传按节点轮询分发，下载自动容忍最多 2 个节点离线（任意 K 片重建）
+- **内网穿透**：Circuit Relay v2 中继预约与中继连接，DCUtR 自动打洞升级为 UDP 直连
+- **自动恢复**：15 秒周期重试中继拨号、预约与目标节点拨号
+- **域名支持**：`--bootstrap` 支持 `/dns4/<域名>/...` multiaddr，`--public-ip` 支持 IPv4/IPv6/域名
+- **本地分片仓库**：默认 5 GiB 配额，内容寻址 `vault/<id[0..2]>/<chunk_id>`，LRU 淘汰与哈希校验
+- **分片 P2P 传输**：`/arcanet/chunk/0.1.0`（CBOR，16 MiB 帧上限）；按条带 K 片重组，容忍任意 2 节点离线
+- **Canonical 编码 v1（M3，开发中）**：确定性加密（key/nonce 由 `book_id` 派生）、`4 KiB~256 KiB` 自适应分片、`ManifestEnvelope`（`manifest_id = BLAKE3(canonical core)`）
+- **统一配置（M3，开发中）**：CLI 与 WebUI 共用 `config.toml`，`run/upload/download/lookup/config` 子命令，不再重复输入大量参数
 
 ## 下载安装
 
@@ -31,112 +32,93 @@ arcanet-node-<版本>-<目标平台>.zip       # Windows
 arcanet-node-<版本>-<目标平台>.tar.gz    # Linux
 ```
 
-解压后目录包含可执行文件、`README.md`、`LICENSE-MIT` 与 `LICENSE-APACHE`。
+解压后目录包含可执行文件、`README.md`、`CHANGELOG.md`、`LICENSE-MIT` 与 `LICENSE-APACHE`。发布页同时提供 `SHA256SUMS.txt`。
 
-发布页同时提供 `SHA256SUMS.txt`，下载后可校验完整性：
+> 注：已发布的 `v0.2.0-alpha` 使用旧的参数式 CLI 与随机加密格式；`master` 中的 M3 起改为统一配置子命令与确定性 Canonical 编码，不兼容 v0.2 数据。
+
+## 快速开始（config 驱动）
+
+以下示例中 `<...>` 为需要替换的占位符（公网 IP、`PeerId` 等）。配置文件默认位于：
+Windows `%APPDATA%\ArcaNet\config.toml`，Linux `~/.config/arcanet/config.toml`；可用 `--config <PATH>` 指定其他路径。
+
+CLI 临时参数 > 环境变量 > `config.toml` > 内置默认值。
+
+### 1. 初始化配置
 
 ```powershell
-# Windows PowerShell
-Get-FileHash .\arcanet-node-0.2.0-alpha-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+.\arcanet-node.exe config init
+.\arcanet-node.exe config set identity.data_dir "D:/arcanet-data"
+.\arcanet-node.exe config show          # 查看当前配置
 ```
+
+### 2. 启动中继 / 引导节点（公网 VPS，前台运行）
 
 ```bash
-# Linux
-sha256sum -c SHA256SUMS.txt
+./arcanet-node config init
+./arcanet-node config set identity.data_dir "/var/lib/arcanet-r1"
+./arcanet-node config set network.mode relay
+./arcanet-node config set network.public_ip <PUBLIC_IP>
+./arcanet-node run
 ```
 
-## 快速开始
+启动日志会输出 `Local PeerId` 与引导地址；请确保放行 **UDP 4001** 与 **TCP 4001**。
 
-以下示例中 `<...>` 为需要替换的占位符（公网 IP、`PeerId` 等），请勿直接复制占位符。
-
-### 1. 启动中继 / 引导节点（公网 VPS）
-
-```bash
-./arcanet-node --mode relay --port 4001 --public-ip <PUBLIC_IP> --data-dir /var/lib/arcanet
-```
-
-启动日志会输出本地 `Local PeerId` 以及可用的引导地址：
-
-```text
-Local PeerId: 12D3KooW...
-Bootstrap Addr (QUIC): /ip4/<PUBLIC_IP>/udp/4001/quic-v1/p2p/<RELAY_PEER_ID>
-Bootstrap Addr (TCP):  /ip4/<PUBLIC_IP>/tcp/4001/p2p/<RELAY_PEER_ID>
-```
-
-请确保防火墙 / 安全组同时放行 **UDP 4001** 与 **TCP 4001**。
-
-### 2. 启动家用宽带节点（PC-A）
+### 3. 启动对等节点（PC-A / PC-B，前台运行）
 
 ```powershell
-.\arcanet-node.exe --mode peer --port 4001 --data-dir D:\arcanet-data `
-  --bootstrap /ip4/<PUBLIC_IP>/udp/4001/quic-v1/p2p/<RELAY_PEER_ID>
+.\arcanet-node.exe config set network.bootstraps '["/ip4/<RELAY1_IP>/udp/4001/quic-v1/p2p/<RELAY1_PEER_ID>", "/ip4/<RELAY2_IP>/udp/4001/quic-v1/p2p/<RELAY2_PEER_ID>"]'
+.\arcanet-node.exe config set network.dial_peer <TARGET_PEER_ID>
+.\arcanet-node.exe run
 ```
 
-确认日志出现 `Listening on .../p2p-circuit/...`，表示中继预约成功。
+确认日志出现 `Listening on .../p2p-circuit/...` 与到目标节点的 `[Connected]`（DCUtR 后可能出现 `Type=DIRECT`）。
 
-### 3. 启动第二个对等节点并连接 PC-A（PC-B）
+### 4. 上传 / 查询 / 下载（M3 CLI）
 
 ```powershell
-.\arcanet-node.exe --mode peer --port 4001 --data-dir D:\arcanet-data `
-  --bootstrap /ip4/<PUBLIC_IP>/udp/4001/quic-v1/p2p/<RELAY_PEER_ID> `
-  --dial-peer <PC_A_PEER_ID>
+# 配置上传目标节点（存储节点 = 本机 + 这些 targets）
+.\arcanet-node.exe config set tasks.upload_targets '["<RELAY1_PEER_ID>", "<RELAY2_PEER_ID>", "<PC_B_PEER_ID>"]'
+
+# 上传（一次性任务，完成后退出；manifest 自动保存到 <data_dir>/manifests/<book_id>.json，可另加 --manifest-out）
+.\arcanet-node.exe upload D:\test\sample.bin --title "Sample" --author "ArcaNet"
+
+# 按 md5 / aacid / book_id 在本地 manifest 库精确查询
+.\arcanet-node.exe lookup md5:<32位md5>
+
+# 下载并还原（manifest 路径可取自本地 manifests 目录或从上传方复制）
+.\arcanet-node.exe download D:\arcanet-data\manifests\<book_id>.json --output D:\test\restored.bin
 ```
 
-连接建立后应依次看到 `Type=RELAY`、`[DCUtR Hole-Punching] ... Ok(...)`、`Type=DIRECT` 以及 `[Ping]` 延迟日志。
+> 完整四节点联调步骤见 [`docs/M2-四节点分片传输调试文档.md`](docs/M2-四节点分片传输调试文档.md)（其中命令行示例为 v0.2.0-alpha 旧版参数式用法，改 config 后仅需把对应值写入 `config.toml` 并调用 `run/upload/download`）。
 
-> 完整的四节点联调拓扑、预期日志与踩坑排查见 [`docs/M1-四节点联调调试文档.md`](docs/M1-四节点联调调试文档.md)。
+## 命令行与配置
 
-### 4. 分片上传与下载（M2）
+| 命令 | 说明 |
+| --- | --- |
+| `arcanet-node config init [--force]` | 生成默认配置文件 |
+| `arcanet-node config path` / `show` | 打印配置路径 / 当前配置 |
+| `arcanet-node config get <key>` / `set <key> <value>` | 读写配置项 |
+| `arcanet-node run` | 启动节点守护进程（读取 `network.mode`：`peer` / `relay`） |
+| `arcanet-node upload <FILE> [--title T] [--author A] [--manifest-out P] [--target PEER]...` | 编码并分发文件，结束后退出 |
+| `arcanet-node download <MANIFEST> --output <FILE>` | 拉取分片并还原，结束后退出 |
+| `arcanet-node lookup <md5:...\|aacid:...\|book:...>` | 在本地 manifest 库精确查询 |
 
-在 peer 模式上追加 `--upload` / `--download` 任务（以 PC-A 上传到 4 个节点为例）：
+常用配置项（完整见 `config show`）：
 
-```powershell
-# PC-A：编码并分发到 本机 + 3 个 --target 节点
-.\arcanet-node.exe --mode peer --port 4001 --data-dir D:\arcanet-data `
-  --bootstrap /ip4/<RELAY1_IP>/udp/4001/quic-v1/p2p/<RELAY1_PEER_ID> `
-  --bootstrap /ip4/<RELAY2_IP>/udp/4001/quic-v1/p2p/<RELAY2_PEER_ID> `
-  --dial-peer <PC_B_PEER_ID> `
-  --upload D:\test\sample.bin --manifest-out D:\test\sample.manifest.json `
-  --target <RELAY1_PEER_ID> --target <RELAY2_PEER_ID> --target <PC_B_PEER_ID>
+| 配置项 | 说明 |
+| --- | --- |
+| `identity.data_dir` | 数据目录（`identity.key`、`vault/`、`manifests/`） |
+| `network.mode` | `peer` 或 `relay` |
+| `network.port` / `network.quota_bytes` | 监听端口 / Vault 配额（默认 5 GiB） |
+| `network.public_ip` | relay 模式公网 IPv4/IPv6/域名 |
+| `network.bootstraps` | peer 模式引导/中继 Multiaddr 列表 |
+| `network.dial_peer` | peer 模式经中继主动拨号目标 |
+| `tasks.upload_targets` | 默认上传存储节点 PeerId 列表 |
+| `tasks.manifest_dir` | 相对 `data_dir` 的 manifest 目录（默认 `manifests`） |
+| `api.bind` / `ui.language` / `ui.theme` | 本地 API（未来 WebUI）与界面设置 |
+| `log.level` | 日志级别 |
 
-# PC-B（已复制 manifest）：拉取分片并还原
-.\arcanet-node.exe --mode peer --port 4001 --data-dir D:\arcanet-data `
-  --bootstrap /ip4/<RELAY1_IP>/udp/4001/quic-v1/p2p/<RELAY1_PEER_ID> `
-  --bootstrap /ip4/<RELAY2_IP>/udp/4001/quic-v1/p2p/<RELAY2_PEER_ID> `
-  --dial-peer <PC_A_PEER_ID> `
-  --download D:\test\sample.manifest.json --output D:\test\restored.bin --exit-after-task
-```
-
-> ⚠️ manifest 包含解密密钥，请通过可信方式从上传方复制到下载方。
-> 完整的四节点分片联调、分片分布核对、停 2 节点恢复验证与排查见
-> [`docs/M2-四节点分片传输调试文档.md`](docs/M2-四节点分片传输调试文档.md)。
-
-## 命令行参数
-
-| 参数 | 取值 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `--mode` | `relay` \| `peer` | `peer` | 运行模式：公网中继/引导节点或家用对等节点 |
-| `--port` | `u16` | `4001` | 同时监听 UDP/QUIC 与 TCP 端口 |
-| `--data-dir` | 路径 | `./arcanet-data` | 数据目录（保存 `identity.key` 与 `vault/`），建议使用绝对路径 |
-| `--quota-bytes` | `u64` | `5368709120` | 本地分片仓库配额（字节），默认 5 GiB |
-| `--public-ip` | IPv4 / IPv6 / 域名 | 无 | 仅 relay 模式：声明公网地址并打印引导地址（域名通告为 `/dns4/<域名>`） |
-| `--bootstrap` | Multiaddr | 无 | 仅 peer 模式：引导/中继节点地址（支持 `/dns4/<域名>/udp/4001/quic-v1/p2p/<PeerId>`），可重复传入 |
-| `--dial-peer` | PeerId | 无 | 仅 peer 模式：经首个中继主动拨号的目标节点 |
-| `--upload` | 文件路径 | 无 | 仅 peer 模式：启动后执行一次上传分发任务 |
-| `--title` / `--author` | 字符串 | 文件名 / 空 | 写入 manifest 的标题与作者 |
-| `--manifest-out` | 路径 | `<FILE>.manifest.json` | 上传完成后 manifest 输出路径 |
-| `--target` | PeerId | 无 | 上传目标存储节点，可重复；本机始终作为存储节点之一 |
-| `--download` | manifest 路径 | 无 | 仅 peer 模式：下载并还原文件 |
-| `--output` | 文件路径 | 无 | 配合 `--download` 的输出文件路径 |
-| `--exit-after-task` | 开关 | 关 | 上传/下载任务结束（成功或失败）后退出进程 |
-| `-V`, `--version` | — | — | 打印版本号 |
-| `-h`, `--help` | — | — | 打印帮助 |
-
-日志级别可通过 `RUST_LOG` 环境变量调整，例如：
-
-```bash
-RUST_LOG=info,arcanet_p2p=debug ./arcanet-node --mode peer --bootstrap <ADDR>
-```
+`run/upload/download/lookup` 支持 `--data-dir`、`--port`、`--quota-bytes`、`--public-ip`、`--bootstrap`、`--dial-peer` 临时覆盖配置；`RUST_LOG` 可覆盖日志过滤。
 
 ## 从源码构建
 
@@ -155,58 +137,48 @@ cargo build --release
 仓库提供本地打包脚本，生成带目标平台三元组命名的压缩包与校验和（输出到 `dist/`）：
 
 ```powershell
-# Windows PowerShell
 .\scripts\package-windows.ps1          # 可加 -SkipBuild 跳过编译
 ```
 
 ```bash
-# Linux / WSL
-./scripts/package.sh                   # 可加 SKIP_BUILD=1 跳过编译
-```
-
-发布步骤：
-
-```bash
-git tag v0.2.0-alpha
-git push origin master --tags
-# 在 GitHub Releases 页面上传 dist/ 下的压缩包与 SHA256SUMS.txt
+./scripts/package.sh                   # Linux / WSL，可加 SKIP_BUILD=1
 ```
 
 ## 路线图
 
-| 阶段 | 名称 | 验收标准 | 状态 |
+| 阶段 | 名称 | 内容 | 状态 |
 | --- | --- | --- | --- |
-| **M1** | 多点在线与内网穿透 | 四节点测试网：两台 VPS 固定 PeerId 启动中继；两台 PC 经中继互相发现并触发 DCUtR 打洞；支持 Ping 测速 | ✅ 已完成 |
-| **M2** | 分片存储与 P2P 传输 | `encode_book` / `decode_book`（AES-256-GCM + RS(2,2)）与 5 GiB 本地分片仓库；跨节点分片推送与拉取校验 | ✅ 已完成 |
-| M3 | FTS5 检索与整书闭环 | 导入三册《资治通鉴》PDF；关键词检索并一键还原；任意关闭 2 个节点仍可完整下载 | 计划中 |
-| M4 | 托盘与 VS Code WebUI | 系统托盘、`rust-embed` 内嵌前端、i18n 多语言切换，完成 v0.1-alpha 完整体 | 计划中 |
+| **M1** | 多点在线与内网穿透 | 中继、DCUtR、四节点联调 | ✅ 已发布 `v0.1.0-alpha` |
+| **M2** | 分片存储与 P2P 传输 | 加密、RS 纠删码、Vault、分片上传下载 | ✅ 已发布 `v0.2.0-alpha` |
+| **M3** | 统一配置 + 规范编码 v1 + 迁移导入 | `config.toml`、Canonical Profile v1、ATor 数据包 `import`、md5/aacid 精确查询下载 | 🚧 开发中 |
+| **M4** | 托盘与 WebUI（先于索引） | Axum API/SSE、`rust-embed` 前端、托盘、设置页共用 config、精确查询下载、多语言 | 计划中 |
+| **M5** | SQLite FTS5 索引与检索 | AAC 元数据导入、全文/别名检索、接入 UI/CLI | 计划中 |
 
 ## 项目结构
 
 ```text
 ArcaNet/
 ├── apps/
-│   └── arcanet-node/          # 统一二进制入口（relay / peer 模式）
+│   └── arcanet-node/          # 统一二进制入口（run/upload/download/lookup/config）
 ├── crates/
-│   ├── arcanet-core/          # AES-256-GCM 加密、RS(2,2) 纠删码、Manifest、PaymentProvider
+│   ├── arcanet-config/        # CLI / daemon / WebUI 共用的 config.toml schema
+│   ├── arcanet-core/          # 确定性加密、自适应 RS 纠删码、Canonical Manifest、PaymentProvider
 │   ├── arcanet-storage/       # 本地分片仓库（5 GiB 配额、LRU、哈希分桶）
 │   └── arcanet-p2p/           # libp2p 网络层（QUIC/TCP/Kademlia/Relay/DCUtR/分片协议）
 ├── docs/
-│   ├── M1-四节点联调调试文档.md       # 四节点联调与排查指南
-│   └── M2-四节点分片传输调试文档.md   # 分片上传/下载、容错验证与排查指南
-├── scripts/
-│   ├── package-windows.ps1    # Windows 打包脚本
-│   └── package.sh             # Linux / WSL 打包脚本
-├── 设计文档.md                 # 软件设计文档（SDD v0.1）
+│   ├── 后续策划-统一配置与迁移检索.md   # M3/M4/M5 策划
+│   ├── M1-四节点联调调试文档.md
+│   └── M2-四节点分片传输调试文档.md
+├── scripts/                   # 打包脚本
+├── 设计文档.md
 ├── CHANGELOG.md
-└── Cargo.toml                 # Cargo Workspace 配置
+└── Cargo.toml
 ```
-
-后续里程碑将新增 `arcanet-index`、`arcanet-api`、`arcanet-ledger`（v1.0）等 crate。
 
 ## 文档
 
 - [设计文档（SDD v0.1）](设计文档.md)
+- [后续策划：统一配置、规范编码、迁移导入与检索](docs/后续策划-统一配置与迁移检索.md)
 - [M1 四节点联调调试文档](docs/M1-四节点联调调试文档.md)
 - [M2 四节点分片传输调试文档](docs/M2-四节点分片传输调试文档.md)
 - [更新日志](CHANGELOG.md)

@@ -1,0 +1,502 @@
+//! Shared configuration for the ArcaNet CLI, node daemon and (future) WebUI.
+//!
+//! CLI flags override only the current invocation; WebUI settings and CLI
+//! `config set` read/write the same `config.toml` file through this crate.
+
+use std::{
+    fmt, fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
+
+use serde::{Deserialize, Serialize};
+
+pub const CONFIG_VERSION: u32 = 1;
+pub const DEFAULT_QUOTA_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub const DEFAULT_PORT: u16 = 4001;
+pub const DEFAULT_DATA_DIR: &str = "./arcanet-data";
+pub const DEFAULT_MANIFEST_DIR: &str = "manifests";
+pub const DEFAULT_API_BIND: &str = "127.0.0.1:17420";
+pub const DEFAULT_UI_LANGUAGE: &str = "zh-CN";
+pub const DEFAULT_UI_THEME: &str = "dark";
+pub const DEFAULT_LOG_LEVEL: &str = "info";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("toml parse error: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("toml serialize error: {0}")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("invalid config: {0}")]
+    Invalid(String),
+    #[error("unknown config key: {0}")]
+    UnknownKey(String),
+    #[error("invalid value for {key}: {reason}")]
+    InvalidValue { key: String, reason: String },
+}
+
+pub type Result<T> = std::result::Result<T, ConfigError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeMode {
+    #[default]
+    Peer,
+    Relay,
+}
+
+impl fmt::Display for NodeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NodeMode::Peer => write!(f, "peer"),
+            NodeMode::Relay => write!(f, "relay"),
+        }
+    }
+}
+
+impl FromStr for NodeMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "peer" => Ok(NodeMode::Peer),
+            "relay" => Ok(NodeMode::Relay),
+            other => Err(format!("expected 'peer' or 'relay', got '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub version: u32,
+    pub identity: IdentityConfig,
+    pub network: NetworkConfig,
+    pub tasks: TasksConfig,
+    pub api: ApiConfig,
+    pub ui: UiConfig,
+    pub log: LogConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            identity: IdentityConfig::default(),
+            network: NetworkConfig::default(),
+            tasks: TasksConfig::default(),
+            api: ApiConfig::default(),
+            ui: UiConfig::default(),
+            log: LogConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdentityConfig {
+    pub data_dir: PathBuf,
+}
+
+impl Default for IdentityConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::from(DEFAULT_DATA_DIR),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    pub mode: NodeMode,
+    pub port: u16,
+    pub quota_bytes: u64,
+    /// relay mode: public IPv4/IPv6 or domain name; empty means unset.
+    pub public_ip: String,
+    /// peer mode: bootstrap/relay multiaddrs (IP or /dns4/...).
+    pub bootstraps: Vec<String>,
+    /// peer mode: optional target PeerId to dial through the first relay.
+    pub dial_peer: String,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            mode: NodeMode::Peer,
+            port: DEFAULT_PORT,
+            quota_bytes: DEFAULT_QUOTA_BYTES,
+            public_ip: String::new(),
+            bootstraps: Vec::new(),
+            dial_peer: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TasksConfig {
+    /// Default storage-node targets for `upload`.
+    pub upload_targets: Vec<String>,
+    /// Directory (relative to data_dir unless absolute) for canonical manifests.
+    pub manifest_dir: PathBuf,
+}
+
+impl Default for TasksConfig {
+    fn default() -> Self {
+        Self {
+            upload_targets: Vec::new(),
+            manifest_dir: PathBuf::from(DEFAULT_MANIFEST_DIR),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiConfig {
+    pub bind: String,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            bind: DEFAULT_API_BIND.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub language: String,
+    pub theme: String,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            language: DEFAULT_UI_LANGUAGE.to_string(),
+            theme: DEFAULT_UI_THEME.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogConfig {
+    pub level: String,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            level: DEFAULT_LOG_LEVEL.to_string(),
+        }
+    }
+}
+
+/// Default config file path: `%APPDATA%\ArcaNet\config.toml` on Windows,
+/// `$XDG_CONFIG_HOME/arcanet/config.toml` or `~/.config/arcanet/config.toml` elsewhere.
+pub fn default_config_path() -> PathBuf {
+    if cfg!(windows) {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("ArcaNet").join("config.toml");
+        }
+    } else {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("arcanet").join("config.toml");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join(".config")
+                    .join("arcanet")
+                    .join("config.toml");
+            }
+        }
+    }
+    PathBuf::from("arcanet-config.toml")
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        if self.version != CONFIG_VERSION {
+            return Err(ConfigError::Invalid(format!(
+                "unsupported config version {}, expected {CONFIG_VERSION}",
+                self.version
+            )));
+        }
+        if self.network.port == 0 {
+            return Err(ConfigError::Invalid("network.port must be non-zero".into()));
+        }
+        if self.api.bind.parse::<SocketAddr>().is_err() {
+            return Err(ConfigError::Invalid(format!(
+                "network.api.bind '{}' is not a valid socket address",
+                self.api.bind
+            )));
+        }
+        if self.identity.data_dir.as_os_str().is_empty() {
+            return Err(ConfigError::Invalid(
+                "identity.data_dir must not be empty".into(),
+            ));
+        }
+        if self.tasks.manifest_dir.as_os_str().is_empty() {
+            return Err(ConfigError::Invalid(
+                "tasks.manifest_dir must not be empty".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Loads config from `path` or the default location. Returns defaults when
+    /// the file does not exist yet.
+    pub fn load(path: Option<&Path>) -> Result<(Self, PathBuf)> {
+        let config_path = path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_config_path);
+        if !config_path.exists() {
+            return Ok((Config::default(), config_path));
+        }
+        let text = fs::read_to_string(&config_path)?;
+        let config: Config = toml::from_str(&text)?;
+        config.validate()?;
+        Ok((config, config_path))
+    }
+
+    /// Atomically writes the config file (create parent dirs, write tmp, rename).
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let text = toml::to_string_pretty(self)?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, text)?;
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Resolve the canonical manifest directory relative to `data_dir`.
+    pub fn manifest_dir(&self) -> PathBuf {
+        if self.tasks.manifest_dir.is_absolute() {
+            self.tasks.manifest_dir.clone()
+        } else {
+            self.identity.data_dir.join(&self.tasks.manifest_dir)
+        }
+    }
+
+    /// Set a dotted config key from a CLI string value.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        match key {
+            "identity.data_dir" => self.identity.data_dir = PathBuf::from(value),
+            "network.mode" => {
+                self.network.mode =
+                    value
+                        .parse::<NodeMode>()
+                        .map_err(|reason| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason,
+                        })?;
+            }
+            "network.port" => {
+                self.network.port =
+                    value
+                        .parse::<u16>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "network.quota_bytes" => {
+                self.network.quota_bytes =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "network.public_ip" => self.network.public_ip = value.to_string(),
+            "network.bootstraps" => self.network.bootstraps = parse_string_list(key, value)?,
+            "network.dial_peer" => self.network.dial_peer = value.to_string(),
+            "tasks.upload_targets" => self.tasks.upload_targets = parse_string_list(key, value)?,
+            "tasks.manifest_dir" => self.tasks.manifest_dir = PathBuf::from(value),
+            "api.bind" => self.api.bind = value.to_string(),
+            "ui.language" => self.ui.language = value.to_string(),
+            "ui.theme" => self.ui.theme = value.to_string(),
+            "log.level" => self.log.level = value.to_string(),
+            other => return Err(ConfigError::UnknownKey(other.to_string())),
+        }
+        self.validate()
+    }
+
+    /// Get a dotted config key as a display string.
+    pub fn get(&self, key: &str) -> Result<String> {
+        let value = match key {
+            "version" => self.version.to_string(),
+            "identity.data_dir" => self.identity.data_dir.display().to_string(),
+            "network.mode" => self.network.mode.to_string(),
+            "network.port" => self.network.port.to_string(),
+            "network.quota_bytes" => self.network.quota_bytes.to_string(),
+            "network.public_ip" => self.network.public_ip.clone(),
+            "network.bootstraps" => format_string_list(&self.network.bootstraps),
+            "network.dial_peer" => self.network.dial_peer.clone(),
+            "tasks.upload_targets" => format_string_list(&self.tasks.upload_targets),
+            "tasks.manifest_dir" => self.tasks.manifest_dir.display().to_string(),
+            "api.bind" => self.api.bind.clone(),
+            "ui.language" => self.ui.language.clone(),
+            "ui.theme" => self.ui.theme.clone(),
+            "log.level" => self.log.level.clone(),
+            other => return Err(ConfigError::UnknownKey(other.to_string())),
+        };
+        Ok(value)
+    }
+}
+
+fn parse_string_list(key: &str, value: &str) -> Result<Vec<String>> {
+    // Accept a TOML/JSON array such as ["a", "b"], or a single plain string.
+    let trimmed = value.trim();
+    if trimmed.starts_with('[') {
+        let wrapped = format!("v = {trimmed}\n");
+        let parsed: toml::Value =
+            toml::from_str(&wrapped).map_err(|e| ConfigError::InvalidValue {
+                key: key.to_string(),
+                reason: e.to_string(),
+            })?;
+        let array = parsed.get("v").and_then(|v| v.as_array()).ok_or_else(|| {
+            ConfigError::InvalidValue {
+                key: key.to_string(),
+                reason: "expected an array of strings".into(),
+            }
+        })?;
+        let mut out = Vec::with_capacity(array.len());
+        for item in array {
+            let s = item.as_str().ok_or_else(|| ConfigError::InvalidValue {
+                key: key.to_string(),
+                reason: "array elements must be strings".into(),
+            })?;
+            out.push(s.to_string());
+        }
+        Ok(out)
+    } else if trimmed.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Ok(vec![value.to_string()])
+    }
+}
+
+fn format_string_list(values: &[String]) -> String {
+    let mut out = String::from("[");
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push('"');
+        for c in v.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_valid_and_roundtrips_toml() {
+        let config = Config::default();
+        config.validate().unwrap();
+        let text = toml::to_string_pretty(&config).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, config);
+        assert_eq!(config.network.port, 4001);
+        assert_eq!(config.network.quota_bytes, DEFAULT_QUOTA_BYTES);
+        assert_eq!(config.api.bind, "127.0.0.1:17420");
+    }
+
+    #[test]
+    fn set_and_get_dotted_keys() {
+        let mut config = Config::default();
+        config.set("identity.data_dir", "D:/arcanet-data").unwrap();
+        config.set("network.mode", "relay").unwrap();
+        config
+            .set(
+                "network.bootstraps",
+                r#"["/ip4/127.0.0.1/udp/4001/quic-v1/p2p/abc"]"#,
+            )
+            .unwrap();
+        config
+            .set(
+                "tasks.upload_targets",
+                r#"["12D3KooWExample1", "12D3KooWExample2"]"#,
+            )
+            .unwrap();
+        assert_eq!(config.get("identity.data_dir").unwrap(), "D:/arcanet-data");
+        assert_eq!(config.get("network.mode").unwrap(), "relay");
+        assert_eq!(
+            config.get("network.bootstraps").unwrap(),
+            r#"["/ip4/127.0.0.1/udp/4001/quic-v1/p2p/abc"]"#
+        );
+        assert_eq!(config.tasks.upload_targets.len(), 2);
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_invalid_values() {
+        let mut config = Config::default();
+        assert!(matches!(
+            config.set("nope.key", "x"),
+            Err(ConfigError::UnknownKey(_))
+        ));
+        assert!(matches!(
+            config.set("network.port", "not-a-port"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            config.set("network.mode", "bogus"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            config.set("api.bind", "nonsense"),
+            Err(ConfigError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn save_and_load_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("config.toml");
+        let mut config = Config::default();
+        config.identity.data_dir = dir.path().join("data");
+        config.network.port = 4101;
+        config.save(&path).unwrap();
+
+        let (loaded, loaded_path) = Config::load(Some(&path)).unwrap();
+        assert_eq!(loaded, config);
+        assert_eq!(loaded_path, path);
+    }
+
+    #[test]
+    fn missing_file_returns_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("does-not-exist.toml");
+        let (config, _) = Config::load(Some(&path)).unwrap();
+        assert_eq!(config, Config::default());
+    }
+}

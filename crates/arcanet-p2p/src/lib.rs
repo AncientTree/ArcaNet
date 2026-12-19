@@ -2,8 +2,8 @@ pub mod chunk;
 
 use anyhow::{bail, Context, Result};
 use arcanet_core::{
-    chunk_id_of, decode_book, encode_book, Chunk, ChunkRequest, Manifest, PaymentProvider,
-    ZeroCostPaymentProvider,
+    chunk_id_of, decode_book, encode_book, BookMetadata, Chunk, ChunkRequest, CoreManifest,
+    ManifestEnvelope, PaymentProvider, ZeroCostPaymentProvider,
 };
 use arcanet_storage::Vault;
 use futures::StreamExt;
@@ -55,6 +55,9 @@ pub struct UploadOptions {
     pub title: String,
     pub author: String,
     pub manifest_out: Option<PathBuf>,
+    /// Canonical manifest store directory (e.g. `<data-dir>/manifests`).
+    /// The envelope is always saved as `<dir>/<book_id>.json` for local lookup.
+    pub manifest_store_dir: Option<PathBuf>,
     pub targets: Vec<PeerId>,
 }
 
@@ -343,7 +346,8 @@ struct PendingPut {
 
 struct UploadSending {
     opts: UploadOptions,
-    manifest: Manifest,
+    manifest: CoreManifest,
+    metadata: BookMetadata,
     chunks: Vec<Chunk>,
     pending: HashMap<usize, PendingPut>,
     in_flight: HashMap<OutboundRequestId, usize>,
@@ -358,7 +362,8 @@ struct PendingFetch {
 
 struct DownloadRun {
     opts: DownloadOptions,
-    manifest: Manifest,
+    manifest_id: String,
+    manifest: CoreManifest,
     collected: HashMap<String, Vec<u8>>,
     pending: HashMap<String, PendingFetch>,
     in_flight: HashMap<OutboundRequestId, String>,
@@ -606,7 +611,14 @@ fn drive_task(
 
             let file_data = fs::read(&opts.file)
                 .with_context(|| format!("读取待上传文件失败: {}", opts.file.display()))?;
-            let encoded = encode_book(&file_data, opts.title.clone(), opts.author.clone())?;
+            let encoded = encode_book(&file_data)?;
+            let metadata = BookMetadata {
+                title: opts.title.clone(),
+                author: opts.author.clone(),
+                md5: Some(encoded.md5.clone()),
+                sha256: Some(encoded.sha256.clone()),
+                sources: Vec::new(),
+            };
             drop(file_data);
 
             let total = encoded.chunks.len();
@@ -650,6 +662,7 @@ fn drive_task(
             *state = PeerTaskState::Uploading(UploadSending {
                 opts: opts.clone(),
                 manifest: encoded.manifest,
+                metadata,
                 chunks: encoded.chunks,
                 pending,
                 in_flight: HashMap::new(),
@@ -664,17 +677,26 @@ fn drive_task(
                     .manifest_out
                     .clone()
                     .unwrap_or_else(|| default_manifest_path(&up.opts.file));
-                let json = up.manifest.to_json()?;
-                if let Some(parent) = manifest_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
+                let envelope = ManifestEnvelope::new(up.manifest.clone(), up.metadata.clone())?;
+                let json = envelope.to_json()?;
+                let write_manifest = |path: &Path| -> Result<()> {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
                     }
+                    fs::write(path, &json)
+                        .with_context(|| format!("写入 manifest 失败: {}", path.display()))
+                };
+                write_manifest(&manifest_path)?;
+                if let Some(store_dir) = &up.opts.manifest_store_dir {
+                    let store_path = store_dir.join(format!("{}.json", up.manifest.book_id));
+                    write_manifest(&store_path)?;
                 }
-                fs::write(&manifest_path, json)
-                    .with_context(|| format!("写入 manifest 失败: {}", manifest_path.display()))?;
                 info!(
-                    "[Upload] 完成: book_id={} chunks={} manifest={}",
+                    "[Upload] 完成: book_id={} manifest_id={} chunks={} manifest={}",
                     up.manifest.book_id,
+                    envelope.manifest_id,
                     up.total,
                     manifest_path.display()
                 );
@@ -785,8 +807,9 @@ fn drive_task(
                 fs::rename(&tmp, output)
                     .with_context(|| format!("写入输出文件失败: {}", output.display()))?;
                 info!(
-                    "[Download] 完成: book_id={} size={} chunks={} output={}",
+                    "[Download] 完成: book_id={} manifest_id={} size={} chunks={} output={}",
                     dl.manifest.book_id,
+                    dl.manifest_id,
                     plaintext.len(),
                     dl.total,
                     output.display()
@@ -923,7 +946,13 @@ pub async fn run_peer_node(
         Some(PeerTask::Download(opts)) => {
             let json = fs::read_to_string(&opts.manifest)
                 .with_context(|| format!("读取 manifest 文件失败: {}", opts.manifest.display()))?;
-            let manifest = Manifest::from_json(&json)?;
+            let envelope = ManifestEnvelope::from_json(&json)?;
+            let manifest_id = envelope.manifest_id.clone();
+            let manifest = envelope.core;
+            info!(
+                "[Download] manifest 已校验: book_id={} manifest_id={}",
+                manifest.book_id, manifest_id
+            );
             let mut pending = HashMap::new();
             let mut seen = HashSet::new();
             for stripe in &manifest.stripes {
@@ -943,6 +972,7 @@ pub async fn run_peer_node(
             let total = pending.len();
             Some(PeerTaskState::Downloading(DownloadRun {
                 opts,
+                manifest_id,
                 manifest,
                 collected: HashMap::new(),
                 pending,
