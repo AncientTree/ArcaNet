@@ -175,6 +175,7 @@ fn run_node_cli(args: Vec<String>) -> Result<String, String> {
     let mut log = format!("$ arcanet-node {}\n", args.join(" "));
     let output = Command::new(&bin)
         .args(&args)
+        .env("NO_COLOR", "1")
         .output()
         .map_err(|e| format!("启动 {} 失败: {e}", bin.display()))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -198,6 +199,19 @@ fn run_node_cli(args: Vec<String>) -> Result<String, String> {
         ));
     }
     Ok(log)
+}
+
+fn normalize_download_alias(input: &str) -> String {
+    let trimmed = input.trim();
+    let hex = trimmed
+        .strip_prefix("md5:")
+        .or_else(|| trimmed.strip_prefix("MD5:"))
+        .unwrap_or(trimmed);
+    if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("md5:{}", hex.to_ascii_lowercase())
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn default_download_path(config: &Config, alias: &str) -> PathBuf {
@@ -259,6 +273,29 @@ fn redact_path(path: &Path) -> String {
     redact_text(&path.display().to_string())
 }
 
+/// Remove ANSI escape sequences (e.g. tracing color codes) before showing logs in the UI.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                while let Some(&next) = chars.peek() {
+                    chars.next();
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 struct DesktopApp {
     config: Config,
     config_path: PathBuf,
@@ -307,7 +344,8 @@ impl DesktopApp {
             InputState::new(window, cx).placeholder("搜索书名 / 作者 / md5 / duxiu / book_id")
         });
         let download_alias = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("md5:<32位hex> 或 manifest.json 路径")
+            InputState::new(window, cx)
+                .placeholder("32 位 MD5 / md5:<32位hex> 或 manifest.json 路径")
         });
         let download_output = cx.new(|cx| {
             InputState::new(window, cx)
@@ -402,7 +440,7 @@ impl DesktopApp {
     }
 
     fn append_log(&mut self, text: &str) {
-        let cleaned = redact_text(text);
+        let cleaned = strip_ansi(&redact_text(text));
         if !self.log.is_empty() {
             self.log.push('\n');
         }
@@ -464,12 +502,13 @@ impl DesktopApp {
     }
 
     fn start_download(&mut self, cx: &mut Context<Self>) {
-        let alias = self.download_alias.read(cx).value().trim().to_string();
-        if alias.is_empty() {
-            self.append_log("请输入 md5:<32位hex> 或 manifest.json 路径。");
+        let raw = self.download_alias.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.append_log("请输入 32 位 MD5、md5:<32位hex> 或 manifest.json 路径。");
             cx.notify();
             return;
         }
+        let alias = normalize_download_alias(&raw);
         let output = self.download_output.read(cx).value().trim().to_string();
         let output_path = if output.is_empty() {
             default_download_path(&self.config, &alias)
@@ -798,7 +837,7 @@ impl DesktopApp {
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child("输入外部检索工具（如 Swarmholler）给出的 md5:<32位hex>，或本地 manifest.json 路径；文件需已在 ArcaNet 网络中发布且分片在线。"),
+                    .child("输入外部检索工具（如 Swarmholler）给出的 32 位 MD5（可带 md5: 前缀）或本地 manifest.json 路径；文件需已在 ArcaNet 网络中发布且分片在线。"),
             )
             .child(div().text_sm().child("MD5 / Manifest 路径"))
             .child(Input::new(&self.download_alias))
@@ -1182,7 +1221,8 @@ impl Render for DesktopApp {
                                 div()
                                     .id("task-log")
                                     .flex_1()
-                                    .overflow_hidden()
+                                    .min_h_0()
+                                    .overflow_y_scrollbar()
                                     .text_xs()
                                     .text_color(log_color)
                                     .child(log_text),

@@ -847,8 +847,19 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                 manifests_dir: net.manifest_dir.clone(),
             };
             let raw = args.manifest.to_string_lossy().trim().to_string();
-            let task = if let Some(rest) = raw.strip_prefix("md5:") {
-                let md5 = arcanet_core::normalize_md5(rest)
+            let alias_hex = raw
+                .strip_prefix("md5:")
+                .or_else(|| raw.strip_prefix("MD5:"))
+                .map(str::to_string)
+                .or_else(|| {
+                    if raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        Some(raw.clone())
+                    } else {
+                        None
+                    }
+                });
+            let task = if let Some(hex) = alias_hex {
+                let md5 = arcanet_core::normalize_md5(&hex)
                     .with_context(|| format!("非法 md5 别名: {raw}"))?;
                 PeerTask::DownloadByMd5(DownloadByMd5Options {
                     md5,

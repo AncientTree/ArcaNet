@@ -55,7 +55,7 @@ const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(180);
 /// Retry manifest requests to a peer after this long.
 const MANIFEST_REQUEST_RETRY: Duration = Duration::from_secs(5);
 /// Abort MD5 manifest resolution when no provider answers in this window.
-const MANIFEST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(60);
+const MANIFEST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Repeat DHT provider lookup while resolving a manifest.
 const MANIFEST_PROVIDER_RETRY: Duration = Duration::from_secs(10);
 /// One-shot upload/rebalance tasks give up waiting for peers after this long.
@@ -1457,6 +1457,17 @@ fn drive_task(
             if mr.started.elapsed() > MANIFEST_RESOLVE_TIMEOUT {
                 bail!(
                     "未找到持有 MD5 {} 的加密 Manifest 的节点（该书可能未被导入/发布，或提供方均离线）",
+                    mr.opts.md5
+                );
+            }
+
+            if bootstraps.is_empty()
+                && swarm.connected_peers().next().is_none()
+                && mr.providers.is_empty()
+                && mr.in_flight.is_empty()
+            {
+                bail!(
+                    "未找到 MD5 {} 对应的 Manifest：本地没有该 manifest，且未配置引导节点 network.bootstraps（也没有可连接节点）；请先在设置中配置引导节点并确认该文件已发布到网络",
                     mr.opts.md5
                 );
             }
