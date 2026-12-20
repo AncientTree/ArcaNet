@@ -11,6 +11,7 @@ categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
 anyhow.workspace = true
+arcanet-api = { path = "../../crates/arcanet-api" }
 arcanet-config = { path = "../../crates/arcanet-config" }
 arcanet-core = { path = "../../crates/arcanet-core" }
 arcanet-p2p = { path = "../../crates/arcanet-p2p" }

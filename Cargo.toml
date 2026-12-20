@@ -7,8 +7,10 @@ members = [
     "crates/arcanet-p2p",
     "apps/arcanet-node",
     "apps/arcanet-gpui-spike",
+    "crates/arcanet-api",
 ]
 default-members = [
+    "crates/arcanet-api",
     "crates/arcanet-config",
     "crates/arcanet-core",
     "crates/arcanet-storage",
@@ -26,6 +28,7 @@ repository = "https://github.com/AncientTree/ArcaNet"
 [workspace.dependencies]
 aes-gcm = "0.10"
 anyhow = "1.0"
+axum = "0.8"
 async-trait = "0.1"
 base64 = "0.22"
 blake3 = "1.5"

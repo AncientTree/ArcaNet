@@ -26,6 +26,7 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
   - 无 AA 元数据时的本地嵌入式提取：GBK/GB18030/UTF-16 文本识别（不再把 GBK txt 标为 bin）、文本 `《书名》`/`书名：`/`作者：` 解析、PDF Info/XMP 标题作者解析；已存在 manifest 回填时不重新编码
   - 支持 `aacid__duxiu_files_` 元数据：按 md5 / original_md5 / original_pdf_md5 匹配目标文件并在 manifest 中追加 `annas_archive/duxiu_files` 来源
   - `arcanet-config` 新增 `volunteer.display_name` / `volunteer.consent_attribution` 志愿者署名配置；`arcanet-node diagnostics` 输出不含私钥的诊断 JSON（版本/PeerId/Vault 用量/书目数/署名配置）
+  - 新增 `arcanet-api` 本地 HTTP/SSE API（默认 `127.0.0.1:17420`）：`/api/v1/status`、`/api/v1/library`、`/api/v1/lookup`、`/api/v1/config`、`/api/v1/diagnostics`、`/api/v1/events`；`run` 自动启动，`api` 子命令可单独启动
   - `rebalance` 子命令：扫描本地 manifests/vault，按 4 节点确定性放置推送分片并删除多余的本地副本（本地只保留约 1/4，dry-run 可预览）；`import --share` 导入后自动执行
   - 分片放置 `placement`：`BLAKE3(book_id || stripe_index || peer_id)` 排名选 4 个不同节点，每节点每条纹带最多 1 片；在线节点不足 4 个时拒绝分散
   - Kademlia Provider：分片写入/启动时 `start_providing`，删除时 `stop_providing`；下载在所有已连接节点都未命中时通过 `get_providers` 查找并拨号持有者

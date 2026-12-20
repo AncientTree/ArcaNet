@@ -113,6 +113,7 @@ CLI 临时参数 > 环境变量 > `config.toml` > 内置默认值。
 | `arcanet-node import <PACK_DIR\|FILE> [--metadata <FILE_OR_DIR>]... [--max-file-size N] [--dry-run] [--share]` | 导入 ATor/AA `upload_files` 数据包到本地规范存储；`--metadata` 自动识别 `upload_files`/`upload_records`/`duxiu_records`（恢复标题/作者/原始路径并校验 md5）；`--share` 导入后立即联网按节点分散分片 |
 | `arcanet-node rebalance [--dry-run] [--limit N]` | 将本地已有分片按 4 节点分散放置重新分配：推送不属于本机的分片并在确认后删除本地副本（本地只留约 1/4） |
 | `arcanet-node diagnostics [--output <FILE>]` | 输出本机诊断 JSON（版本、PeerId、Vault/书目统计、志愿者署名配置；不含私钥），用于测试报告/日志导出 |
+| `arcanet-node api` | 仅启动本地 HTTP/SSE API（`run` 模式也会自动启动；默认 `127.0.0.1:17420`，见 `api.bind`） |
 
 常用配置项（完整见 `config show`）：
 

@@ -42,6 +42,8 @@ enum Command {
     Rebalance(RebalanceArgs),
     /// 输出本机诊断信息（不含私钥），供测试报告/导出日志使用
     Diagnostics(DiagnosticsArgs),
+    /// 仅启动本地 HTTP/SSE API（供 GUI 使用；run 模式也会自动启动）
+    Api(ApiArgs),
     /// 导入 ATor / Anna's Archive 数据包到本地规范存储（确定性去重）
     Import(ImportArgs),
     /// 查看或修改 config.toml
@@ -147,6 +149,12 @@ struct DiagnosticsArgs {
     /// 将 JSON 写入文件（默认打印到 stdout）
     #[arg(long)]
     output: Option<PathBuf>,
+    #[command(flatten)]
+    overrides: Overrides,
+}
+
+#[derive(Args)]
+struct ApiArgs {
     #[command(flatten)]
     overrides: Overrides,
 }
@@ -664,6 +672,9 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                 true,
             )
             .await?;
+        }
+        Command::Api(_) => {
+            arcanet_api::serve(config_path.to_path_buf()).await?;
         }
         Command::Import(args) => {
             let net = resolve_network(config, &args.overrides)?;
