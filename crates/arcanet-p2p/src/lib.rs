@@ -201,18 +201,13 @@ fn stop_announce_chunk(kad: &mut kad::Behaviour<kad::store::MemoryStore>, chunk_
     kad.stop_providing(&key);
 }
 
-fn announce_vault_chunks(
-    kad: &mut kad::Behaviour<kad::store::MemoryStore>,
-    vault: &Vault,
-) -> usize {
+fn enqueue_vault_chunks(vault: &Vault, queue: &mut std::collections::VecDeque<String>) -> usize {
     let Ok(ids) = vault.list_chunk_ids() else {
         return 0;
     };
-    for id in &ids {
-        let key = kad::RecordKey::new(&id.as_bytes());
-        let _ = kad.start_providing(key);
-    }
-    ids.len()
+    let len = ids.len();
+    queue.extend(ids);
+    len
 }
 
 fn announce_manifest(kad: &mut kad::Behaviour<kad::store::MemoryStore>, lookup_key: &str) {
@@ -222,12 +217,12 @@ fn announce_manifest(kad: &mut kad::Behaviour<kad::store::MemoryStore>, lookup_k
     }
 }
 
-/// Scan local manifests and make sure each MD5 manifest has a locally stored
-/// encrypted blob and a DHT provider announcement.
-fn publish_local_manifests(
+/// Scan local manifests, make sure each MD5 manifest has a locally stored
+/// encrypted blob, and queue its lookup key for throttled provider announcement.
+fn prepare_local_manifest_providers(
     manifest_dir: &Path,
     store: &ManifestStore,
-    kad: &mut kad::Behaviour<kad::store::MemoryStore>,
+    queue: &mut std::collections::VecDeque<String>,
 ) -> usize {
     let Ok(rd) = fs::read_dir(manifest_dir) else {
         return 0;
@@ -261,7 +256,7 @@ fn publish_local_manifests(
                 continue;
             }
         }
-        announce_manifest(kad, &sealed.lookup_key);
+        queue.push_back(sealed.lookup_key);
         published += 1;
     }
     published
@@ -511,6 +506,7 @@ pub async fn run_relay_node(
 
     let seen_peers_path = data_dir.join("seen_peers.json");
     let mut seen_peers = load_seen_peers(&seen_peers_path);
+    let mut peer_addrs: HashMap<PeerId, Multiaddr> = HashMap::new();
     info!(
         "[Relay] 仅中继/发现模式，不存储书籍分片或 Manifest；已记录 {} 个见过 PeerId",
         seen_peers.len()
@@ -528,10 +524,12 @@ pub async fn run_relay_node(
                     peer_id,
                     endpoint.get_remote_address()
                 );
+                peer_addrs.insert(peer_id, endpoint.get_remote_address().clone());
                 mark_seen_peer(&mut seen_peers, peer_id, None, &[]);
                 save_seen_peers(&seen_peers_path, &seen_peers);
             }
             SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
+                peer_addrs.remove(&peer_id);
                 info!("[Disconnected] Peer={} cause={:?}", peer_id, cause);
             }
             SwarmEvent::Behaviour(RelayBehaviourEvent::Identify(identify::Event::Received {
@@ -546,7 +544,13 @@ pub async fn run_relay_node(
                     &info.listen_addrs,
                 );
                 save_seen_peers(&seen_peers_path, &seen_peers);
-                for addr in info.listen_addrs {
+                let remote = peer_addrs.get(&peer_id);
+                let valid_addrs: Vec<Multiaddr> = info
+                    .listen_addrs
+                    .into_iter()
+                    .filter(|addr| allow_listen_addr(remote, addr))
+                    .collect();
+                for addr in valid_addrs {
                     swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
                 }
             }
@@ -681,6 +685,42 @@ fn relay_agent_version() -> String {
 
 fn peer_agent_version() -> String {
     format!("arcanet-peer/{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn multiaddr_is_unspecified(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| match p {
+        Protocol::Ip4(ip) => ip.is_unspecified(),
+        Protocol::Ip6(ip) => ip.is_unspecified(),
+        _ => false,
+    })
+}
+
+fn multiaddr_is_private_or_loopback(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| match p {
+        Protocol::Ip4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Protocol::Ip6(ip) => {
+            let segs = ip.segments();
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+        }
+        _ => false,
+    })
+}
+
+/// Do not advertise loopback/LAN addresses to WAN peers; allow them only when
+/// the peer itself was reached through a local address (e.g. LAN/local tests).
+fn allow_listen_addr(remote: Option<&Multiaddr>, listen_addr: &Multiaddr) -> bool {
+    if multiaddr_is_unspecified(listen_addr) {
+        return false;
+    }
+    if multiaddr_is_private_or_loopback(listen_addr) {
+        return remote
+            .map(multiaddr_is_private_or_loopback)
+            .unwrap_or(false);
+    }
+    true
 }
 
 /// 2. 家庭宽带 PC 节点行为（支持中继回落 + DCUtR 打洞）
@@ -1990,10 +2030,6 @@ fn drive_task(
                             Ok(sealed) => {
                                 if !manifest_blobs.contains_key(&sealed.lookup_key) {
                                     manifest_store.put(&sealed.lookup_key, &sealed.blob)?;
-                                    announce_manifest(
-                                        &mut swarm.behaviour_mut().kademlia,
-                                        &sealed.lookup_key,
-                                    );
                                     for target in &nodes {
                                         if *target == local {
                                             continue;
@@ -2600,6 +2636,11 @@ pub async fn run_peer_node(
     let mut reserved_relays: HashSet<PeerId> = HashSet::new();
     let mut peer_rtts: HashMap<PeerId, Duration> = HashMap::new();
     let mut relay_peers: HashSet<PeerId> = HashSet::new();
+    let mut peer_addrs: HashMap<PeerId, Multiaddr> = HashMap::new();
+    let mut pending_providers: std::collections::VecDeque<String> =
+        std::collections::VecDeque::new();
+    let mut provider_queries: HashSet<kad::QueryId> = HashSet::new();
+    let mut provider_tick = tokio::time::interval(Duration::from_millis(250));
     let mut announced_existing = false;
 
     // 周期重试（首次 tick 立即触发）：保证拨号失败 / 中继预约丢失后能自动恢复
@@ -2651,6 +2692,7 @@ pub async fn run_peer_node(
                             if is_relayed { "RELAY" } else { "DIRECT" },
                             endpoint.get_remote_address()
                         );
+                        peer_addrs.insert(peer_id, endpoint.get_remote_address().clone());
                         // 与中继直连建立后立即申请预约，避免在同一 tick 内 dial + listen_on 的竞态
                         if let Some(relay_addr) = bootstrap_relays.get(&peer_id).cloned() {
                             let pending = circuit_listeners.values().any(|p| *p == peer_id);
@@ -2666,21 +2708,24 @@ pub async fn run_peer_node(
                             }
                         }
                         if !announced_existing && swarm.connected_peers().next().is_some() {
-                            let count =
-                                announce_vault_chunks(&mut swarm.behaviour_mut().kademlia, &vault);
-                            let manifest_count = publish_local_manifests(
+                            let count = enqueue_vault_chunks(&vault, &mut pending_providers);
+                            let manifest_count = prepare_local_manifest_providers(
                                 &manifest_dir,
                                 &manifest_store,
-                                &mut swarm.behaviour_mut().kademlia,
+                                &mut pending_providers,
                             );
                             announced_existing = true;
-                            if count > 0 {
-                                info!("[Provider] 已公告本地 {} 个分片", count);
-                            }
-                            if manifest_count > 0 {
-                                info!("[Provider] 已公告本地 {} 个加密 Manifest", manifest_count);
+                            if count > 0 || manifest_count > 0 {
+                                info!(
+                                    "[Provider] 已排队公告本地 {} 个分片与 {} 个加密 Manifest（限速发布）",
+                                    count, manifest_count
+                                );
                             }
                         }
+                    }
+                    SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
+                        peer_addrs.remove(&peer_id);
+                        info!("[Disconnected] Peer={} cause={:?}", peer_id, cause);
                     }
                     SwarmEvent::Behaviour(PeerBehaviourEvent::Identify(identify::Event::Received {
                         peer_id,
@@ -2692,7 +2737,13 @@ pub async fn run_peer_node(
                         } else {
                             relay_peers.remove(&peer_id);
                         }
-                        for addr in info.listen_addrs {
+                        let remote = peer_addrs.get(&peer_id);
+                        let valid_addrs: Vec<Multiaddr> = info
+                            .listen_addrs
+                            .into_iter()
+                            .filter(|addr| allow_listen_addr(remote, addr))
+                            .collect();
+                        for addr in valid_addrs {
                             swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
                         }
                     }
@@ -2735,12 +2786,12 @@ pub async fn run_peer_node(
                                     }
                                     if stored_ok {
                                         if let Some(chunk_id) = stored_chunk {
-                                            announce_chunk(&mut swarm.behaviour_mut().kademlia, &chunk_id);
+                                            pending_providers.push_back(chunk_id);
                                         }
                                     }
                                     if manifest_ok {
                                         if let Some(lookup_key) = stored_manifest {
-                                            announce_manifest(&mut swarm.behaviour_mut().kademlia, &lookup_key);
+                                            pending_providers.push_back(lookup_key);
                                         }
                                     }
                                 }
@@ -2760,6 +2811,7 @@ pub async fn run_peer_node(
                     SwarmEvent::Behaviour(PeerBehaviourEvent::Kademlia(
                         kad::Event::OutboundQueryProgressed { id, result, .. },
                     )) => {
+                            provider_queries.remove(&id);
                             let chunk_id = match task_state.as_mut() {
                                 Some(PeerTaskState::Downloading(dl)) => {
                                     dl.provider_queries.get(&id).cloned()
@@ -2905,6 +2957,27 @@ pub async fn run_peer_node(
                             }
                     }
                     _ => {}
+                }
+            }
+            _ = provider_tick.tick() => {
+                let mut slots = 8usize.saturating_sub(provider_queries.len());
+                while slots > 0 {
+                    let Some(key) = pending_providers.pop_front() else {
+                        break;
+                    };
+                    match swarm
+                        .behaviour_mut()
+                        .kademlia
+                        .start_providing(kad::RecordKey::new(&key.as_bytes()))
+                    {
+                        Ok(query_id) => {
+                            provider_queries.insert(query_id);
+                            slots -= 1;
+                        }
+                        Err(e) => {
+                            warn!("[Provider] 公告 {} 失败: {}", short_id(&key), e);
+                        }
+                    }
                 }
             }
             _ = retry.tick() => {
@@ -3054,5 +3127,28 @@ pub async fn run_peer_node(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod listen_addr_tests {
+    use super::*;
+
+    #[test]
+    fn filters_private_addresses_for_wan_peers_but_allows_local() {
+        let public: Multiaddr = "/ip4/198.44.104.4/udp/4001/quic-v1".parse().unwrap();
+        let private: Multiaddr = "/ip4/192.168.1.5/udp/4001/quic-v1".parse().unwrap();
+        let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let unspecified: Multiaddr = "/ip4/0.0.0.0/tcp/4001".parse().unwrap();
+        let remote_public: Multiaddr = "/ip4/119.98.224.186/udp/5000/quic-v1".parse().unwrap();
+        let remote_local: Multiaddr = "/ip4/127.0.0.1/udp/5301/quic-v1".parse().unwrap();
+
+        assert!(allow_listen_addr(Some(&remote_public), &public));
+        assert!(!allow_listen_addr(Some(&remote_public), &private));
+        assert!(!allow_listen_addr(Some(&remote_public), &loopback));
+        assert!(!allow_listen_addr(Some(&remote_public), &unspecified));
+        assert!(allow_listen_addr(Some(&remote_local), &private));
+        assert!(allow_listen_addr(Some(&remote_local), &loopback));
+        assert!(!allow_listen_addr(Some(&remote_local), &unspecified));
     }
 }
