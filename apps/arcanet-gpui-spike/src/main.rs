@@ -2,14 +2,13 @@ extern crate gpui_kit as gpui;
 
 use std::{ops::Range, rc::Rc};
 
-use gpui_kit::TaskExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, StyledExt as _, VirtualListScrollHandle,
     h_flex,
     input::{Input, InputState},
     scroll::{ScrollableElement, ScrollbarAxis},
-    v_flex, v_virtual_list,
+    v_flex, v_virtual_list, ActiveTheme as _, StyledExt as _, VirtualListScrollHandle,
 };
+use gpui_kit::TaskExt as _;
 use gpui_kit::*;
 
 const ROW_SIZE: Size<Pixels> = size(px(900.), px(30.));
@@ -24,9 +23,8 @@ struct SpikeView {
 
 impl SpikeView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input_state = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入中文 / English / العربية")
-        });
+        let input_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入中文 / English / العربية"));
         let item_sizes = Rc::new(vec![ROW_SIZE; ROW_COUNT]);
         Self {
             input_state,
@@ -107,12 +105,7 @@ impl Render for SpikeView {
                                 .track_scroll(&scroll_handle)
                                 .size_full(),
                             )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .size_full()
-                                    .scrollbar(&scroll_handle, ScrollbarAxis::Vertical),
-                            ),
+                            .scrollbar(&scroll_handle, ScrollbarAxis::Vertical),
                     ),
             )
     }
