@@ -424,6 +424,8 @@ dependencies = [
  "arcanet-config",
  "arcanet-core",
  "gpui-kit",
+ "libp2p-identity",
+ "serde_json",
 ]
 
 [[package]]
@@ -470,6 +472,7 @@ dependencies = [
  "libp2p",
  "serde",
  "serde_bytes",
+ "serde_json",
  "tokio",
  "tracing",
 ]

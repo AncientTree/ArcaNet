@@ -5,7 +5,8 @@ use arcanet_config::{Config, NodeMode};
 use arcanet_core::ManifestEnvelope;
 use arcanet_p2p::manifest_store::ManifestStore;
 use arcanet_p2p::{
-    DownloadByMd5Options, DownloadOptions, ManifestPaths, PeerTask, RebalanceOptions, UploadOptions,
+    DownloadByMd5Options, DownloadOptions, ManifestPaths, PeerTask, ProbeOptions, RebalanceOptions,
+    UploadOptions,
 };
 use arcanet_storage::Vault;
 use clap::{Args, Parser, Subcommand};
@@ -43,6 +44,8 @@ enum Command {
     List(ListArgs),
     /// 将本地分片按 4 节点分散放置重新分配到网络（本地只保留 1/4）
     Rebalance(RebalanceArgs),
+    /// 连接引导/中继节点并输出在线状态 JSON（供 Dashboard 使用），完成后退出
+    Probe(ProbeArgs),
     /// 输出本机诊断信息（不含私钥），供测试报告/导出日志使用
     Diagnostics(DiagnosticsArgs),
     /// 仅启动本地 HTTP/SSE API（供 GUI 使用；run 模式也会自动启动）
@@ -143,6 +146,15 @@ struct RebalanceArgs {
     /// 最多处理多少个 manifest（便于测试）
     #[arg(long)]
     limit: Option<usize>,
+    #[command(flatten)]
+    overrides: Overrides,
+}
+
+#[derive(Args)]
+struct ProbeArgs {
+    /// 等待/观察引导与中继连接的时间（秒）
+    #[arg(long, default_value_t = 5)]
+    wait: u64,
     #[command(flatten)]
     overrides: Overrides,
 }
@@ -696,6 +708,37 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
         }
         Command::Api(_) => {
             arcanet_api::serve(config_path.to_path_buf()).await?;
+        }
+        Command::Probe(args) => {
+            let net = resolve_network(config, &args.overrides)?;
+            if net.mode != NodeMode::Peer {
+                bail!("probe 仅支持 peer 模式（请在 config 中设置 network.mode = \"peer\"）");
+            }
+            // Probe uses an ephemeral identity and a free port so it can run while
+            // the user's normal node is already listening and never disturbs it.
+            let probe_dir =
+                std::env::temp_dir().join(format!("arcanet-probe-{}", std::process::id()));
+            let vault = Arc::new(Vault::open(probe_dir.join("vault"), 1024 * 1024)?);
+            let manifest_paths = ManifestPaths {
+                store_dir: probe_dir.join("manifest_blobs"),
+                manifests_dir: probe_dir.join("manifests"),
+            };
+            let keypair = libp2p::identity::Keypair::generate_ed25519();
+            let task = PeerTask::Probe(ProbeOptions {
+                wait_secs: args.wait,
+            });
+            let result = arcanet_p2p::run_peer_node(
+                keypair,
+                0,
+                net.bootstraps,
+                None,
+                vault,
+                manifest_paths,
+                Some(task),
+            )
+            .await;
+            let _ = std::fs::remove_dir_all(&probe_dir);
+            result?;
         }
         Command::Import(args) => {
             let net = resolve_network(config, &args.overrides)?;

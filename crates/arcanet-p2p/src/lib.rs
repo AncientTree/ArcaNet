@@ -101,11 +101,18 @@ pub struct RebalanceOptions {
 }
 
 #[derive(Debug, Clone)]
+pub struct ProbeOptions {
+    /// How long to wait for bootstrap/relay connections before reporting.
+    pub wait_secs: u64,
+}
+
+#[derive(Debug, Clone)]
 pub enum PeerTask {
     Upload(UploadOptions),
     Download(DownloadOptions),
     DownloadByMd5(DownloadByMd5Options),
     Rebalance(RebalanceOptions),
+    Probe(ProbeOptions),
 }
 
 /// 加载或生成持久化节点密钥，保证重启后 PeerId 不变
@@ -631,6 +638,11 @@ struct RebalanceRun {
     wait_since: Option<Instant>,
 }
 
+struct ProbeRun {
+    started: Instant,
+    wait: Duration,
+}
+
 struct ManifestResolveRun {
     opts: DownloadByMd5Options,
     lookup_key: String,
@@ -781,6 +793,7 @@ enum PeerTaskState {
     ResolvingManifest(ManifestResolveRun),
     Downloading(DownloadRun),
     Rebalancing(RebalanceRun),
+    Probing(ProbeRun),
 }
 
 enum TaskDrive {
@@ -1022,6 +1035,7 @@ fn handle_chunk_response(
             }
         }
         PeerTaskState::UploadWait { .. } => {}
+        PeerTaskState::Probing(_) => {}
     }
 }
 
@@ -1116,6 +1130,7 @@ fn handle_outbound_failure(
             }
         }
         PeerTaskState::UploadWait { .. } => {}
+        PeerTaskState::Probing(_) => {}
     }
 }
 
@@ -2125,6 +2140,57 @@ fn drive_task(
             }
             Ok(TaskDrive::Continue)
         }
+        PeerTaskState::Probing(probe) => {
+            let boot_ids: HashSet<PeerId> = bootstraps
+                .iter()
+                .filter_map(|addr| match addr.iter().last() {
+                    Some(Protocol::P2p(id)) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            let has_connected = swarm.connected_peers().next().is_some();
+            if probe.started.elapsed() < probe.wait && !(boot_ids.is_empty() && !has_connected) {
+                return Ok(TaskDrive::Continue);
+            }
+            let local = *swarm.local_peer_id();
+            let mut boot_list: Vec<PeerId> = boot_ids.iter().copied().collect();
+            boot_list.sort_by_key(|p| p.to_string());
+            let bootstraps_json: Vec<serde_json::Value> = boot_list
+                .iter()
+                .map(|peer| {
+                    serde_json::json!({
+                        "peer_id": peer.to_string(),
+                        "connected": swarm.is_connected(peer),
+                        "rtt_ms": peer_rtts.get(peer).map(|d| d.as_millis() as u64),
+                    })
+                })
+                .collect();
+            let mut connected: Vec<PeerId> = swarm
+                .connected_peers()
+                .copied()
+                .filter(|p| *p != local)
+                .collect();
+            connected.sort_by_key(|p| p.to_string());
+            let connected_json: Vec<serde_json::Value> = connected
+                .iter()
+                .map(|peer| {
+                    serde_json::json!({
+                        "peer_id": peer.to_string(),
+                        "is_bootstrap": boot_ids.contains(peer),
+                        "rtt_ms": peer_rtts.get(peer).map(|d| d.as_millis() as u64),
+                    })
+                })
+                .collect();
+            let output = serde_json::json!({
+                "bootstraps": bootstraps_json,
+                "connected_peers": connected_json,
+            });
+            println!(
+                "{}",
+                serde_json::to_string(&output).unwrap_or_else(|_| "{}".into())
+            );
+            Ok(TaskDrive::Finished)
+        }
     }
 }
 
@@ -2229,6 +2295,10 @@ pub async fn run_peer_node(
                 expected_md5: None,
             }))
         }
+        Some(PeerTask::Probe(opts)) => Some(PeerTaskState::Probing(ProbeRun {
+            started: Instant::now(),
+            wait: Duration::from_secs(opts.wait_secs.min(60)),
+        })),
         Some(PeerTask::Rebalance(opts)) => Some(PeerTaskState::Rebalancing(RebalanceRun {
             opts,
             initialized: false,

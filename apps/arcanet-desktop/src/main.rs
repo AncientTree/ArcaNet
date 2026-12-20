@@ -37,6 +37,7 @@ struct BookRow {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Dashboard,
     Library,
     Download,
     Upload,
@@ -46,7 +47,8 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 6] = [
+    const ALL: [Page; 7] = [
+        Page::Dashboard,
         Page::Library,
         Page::Download,
         Page::Upload,
@@ -57,6 +59,7 @@ impl Page {
 
     fn title(self) -> &'static str {
         match self {
+            Page::Dashboard => "Dashboard",
             Page::Library => "本地书目",
             Page::Download => "获取 / 下载",
             Page::Upload => "上传 / 分享",
@@ -68,6 +71,7 @@ impl Page {
 
     fn icon(self) -> &'static str {
         match self {
+            Page::Dashboard => "◉",
             Page::Library => "▤",
             Page::Download => "↓",
             Page::Upload => "↑",
@@ -170,7 +174,7 @@ fn node_binary() -> Result<PathBuf, String> {
     ))
 }
 
-fn run_node_cli(args: Vec<String>) -> Result<String, String> {
+fn run_node_cli_capture(args: Vec<String>) -> Result<(String, String), String> {
     let bin = node_binary()?;
     let mut log = format!("$ arcanet-node {}\n", args.join(" "));
     let output = Command::new(&bin)
@@ -178,7 +182,7 @@ fn run_node_cli(args: Vec<String>) -> Result<String, String> {
         .env("NO_COLOR", "1")
         .output()
         .map_err(|e| format!("启动 {} 失败: {e}", bin.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !stdout.trim().is_empty() {
         log.push_str(stdout.trim_end());
@@ -198,6 +202,11 @@ fn run_node_cli(args: Vec<String>) -> Result<String, String> {
                 .unwrap_or_else(|| "?".into())
         ));
     }
+    Ok((stdout, log))
+}
+
+fn run_node_cli(args: Vec<String>) -> Result<String, String> {
+    let (_, log) = run_node_cli_capture(args)?;
     Ok(log)
 }
 
@@ -273,6 +282,186 @@ fn redact_path(path: &Path) -> String {
     redact_text(&path.display().to_string())
 }
 
+fn read_peer_id(data_dir: &Path) -> Option<String> {
+    let bytes = std::fs::read(data_dir.join("identity.key")).ok()?;
+    let keypair = libp2p_identity::Keypair::from_protobuf_encoding(&bytes).ok()?;
+    Some(libp2p_identity::PeerId::from(keypair.public()).to_string())
+}
+
+fn is_hex64(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn scan_vault(data_dir: &Path) -> (usize, u64) {
+    let root = data_dir.join("vault");
+    let Ok(buckets) = std::fs::read_dir(&root) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for bucket in buckets.filter_map(|e| e.ok()) {
+        let path = bucket.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = bucket.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.len() != 2 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for file in files.filter_map(|e| e.ok()) {
+            let path = file.path();
+            let Some(name) = file.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if is_hex64(&name) && path.is_file() {
+                if let Ok(meta) = path.metadata() {
+                    count += 1;
+                    bytes += meta.len();
+                }
+            }
+        }
+    }
+    (count, bytes)
+}
+
+fn count_manifest_blobs(data_dir: &Path) -> usize {
+    let root = data_dir.join("manifest_blobs");
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return 0;
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_str().map(is_hex64).unwrap_or(false))
+        .count()
+}
+
+#[derive(Clone, Default)]
+struct DashboardStats {
+    books: usize,
+    total_size: u64,
+    missing_titles: usize,
+    duxiu_count: usize,
+    md5_count: usize,
+    vault_chunks: usize,
+    vault_bytes: u64,
+    quota_bytes: u64,
+    manifest_blobs: usize,
+    peer_id: Option<String>,
+}
+
+fn compute_dashboard(config: &Config, books: &[BookRow]) -> DashboardStats {
+    let (vault_chunks, vault_bytes) = scan_vault(&config.identity.data_dir);
+    DashboardStats {
+        books: books.len(),
+        total_size: books.iter().map(|b| b.size).sum(),
+        missing_titles: books
+            .iter()
+            .filter(|b| b.title.trim().is_empty() || b.title.starts_with("aacid__"))
+            .count(),
+        duxiu_count: books.iter().filter(|b| !b.duxiu_ssid.is_empty()).count(),
+        md5_count: books.iter().filter(|b| !b.md5.is_empty()).count(),
+        vault_chunks,
+        vault_bytes,
+        quota_bytes: config.network.quota_bytes,
+        manifest_blobs: count_manifest_blobs(&config.identity.data_dir),
+        peer_id: read_peer_id(&config.identity.data_dir),
+    }
+}
+
+#[derive(Clone, Default)]
+struct ProbeBootstrap {
+    peer_id: String,
+    connected: bool,
+    rtt_ms: Option<u64>,
+}
+
+#[derive(Clone, Default)]
+struct ProbePeer {
+    peer_id: String,
+    is_bootstrap: bool,
+    rtt_ms: Option<u64>,
+}
+
+fn short_peer_id(id: &str) -> String {
+    if id.len() <= 16 {
+        return id.to_string();
+    }
+    format!("{}…{}", &id[..10], &id[id.len() - 4..])
+}
+
+fn bootstrap_host(addr: &str) -> String {
+    let parts: Vec<&str> = addr.split('/').collect();
+    for i in 0..parts.len().saturating_sub(1) {
+        if matches!(parts[i], "ip4" | "ip6" | "dns4" | "dns6" | "dns") {
+            let port = parts
+                .iter()
+                .position(|p| *p == "udp" || *p == "tcp")
+                .and_then(|idx| parts.get(idx + 1))
+                .copied()
+                .unwrap_or("");
+            return if port.is_empty() {
+                parts[i + 1].to_string()
+            } else {
+                format!("{}:{port}", parts[i + 1])
+            };
+        }
+    }
+    addr.to_string()
+}
+
+fn parse_probe_output(stdout: &str) -> Option<(Vec<ProbeBootstrap>, Vec<ProbePeer>)> {
+    for line in stdout.lines().rev() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        let Some(bootstraps) = value.get("bootstraps").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let bootstraps = bootstraps
+            .iter()
+            .filter_map(|item| {
+                Some(ProbeBootstrap {
+                    peer_id: item.get("peer_id")?.as_str()?.to_string(),
+                    connected: item
+                        .get("connected")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    rtt_ms: item.get("rtt_ms").and_then(|v| v.as_u64()),
+                })
+            })
+            .collect::<Vec<_>>();
+        let connected = value
+            .get("connected_peers")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some(ProbePeer {
+                            peer_id: item.get("peer_id")?.as_str()?.to_string(),
+                            is_bootstrap: item
+                                .get("is_bootstrap")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            rtt_ms: item.get("rtt_ms").and_then(|v| v.as_u64()),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        return Some((bootstraps, connected));
+    }
+    None
+}
+
 /// Remove ANSI escape sequences (e.g. tracing color codes) before showing logs in the UI.
 fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -328,6 +517,10 @@ struct DesktopApp {
     cfg_log_level: Entity<InputState>,
     cfg_consent: bool,
     // Runtime state
+    dashboard: DashboardStats,
+    probe_bootstraps: Vec<ProbeBootstrap>,
+    probe_peers: Vec<ProbePeer>,
+    probe_running: bool,
     busy: bool,
     task_label: String,
     log: String,
@@ -404,11 +597,12 @@ impl DesktopApp {
             }
         })];
 
-        Self {
+        let dashboard = compute_dashboard(&config, &all_books);
+        let mut app = Self {
             cfg_consent: config.volunteer.consent_attribution,
             config,
             config_path,
-            page: Page::Library,
+            page: Page::Dashboard,
             input_state,
             all_books,
             rows,
@@ -432,11 +626,17 @@ impl DesktopApp {
             cfg_volunteer_name,
             cfg_language,
             cfg_log_level,
+            dashboard,
+            probe_bootstraps: Vec::new(),
+            probe_peers: Vec::new(),
+            probe_running: false,
             busy: false,
             task_label: String::new(),
             log: String::new(),
             _subscriptions: subscriptions,
-        }
+        };
+        app.start_probe(cx);
+        app
     }
 
     fn append_log(&mut self, text: &str) {
@@ -456,11 +656,62 @@ impl DesktopApp {
 
     fn reload_books(&mut self, cx: &mut Context<Self>) {
         self.all_books = Rc::new(load_books(&self.config));
+        self.dashboard = compute_dashboard(&self.config, &self.all_books);
         let query = self.input_state.read(cx).value();
         self.rows = Rc::new(filter_books(&self.all_books, query.as_str()));
         self.item_sizes = Rc::new(vec![size(px(1000.), ROW_HEIGHT); self.rows.len()]);
         self.visible_range = 0..0;
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn start_probe(&mut self, cx: &mut Context<Self>) {
+        if self.probe_running {
+            return;
+        }
+        self.probe_running = true;
+        cx.notify();
+        let args = vec![
+            "probe".to_string(),
+            "--wait".to_string(),
+            "5".to_string(),
+            "--config".to_string(),
+            self.config_arg(),
+        ];
+        let task = cx.background_spawn(async move { run_node_cli_capture(args) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.probe_running = false;
+                match result {
+                    Ok((stdout, _log)) => {
+                        if let Some((bootstraps, peers)) = parse_probe_output(&stdout) {
+                            let online = bootstraps.iter().filter(|b| b.connected).count();
+                            app.probe_bootstraps = bootstraps;
+                            app.probe_peers = peers;
+                            app.append_log(&format!(
+                                "中继检测完成：{online}/{} 个引导节点已连接",
+                                app.probe_bootstraps.len()
+                            ));
+                        } else {
+                            app.append_log("中继检测失败：无法解析 probe 输出");
+                        }
+                    }
+                    Err(err) => {
+                        app.probe_bootstraps.clear();
+                        app.probe_peers.clear();
+                        app.append_log(&format!("中继检测失败：\n{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_dashboard(&mut self, cx: &mut Context<Self>) {
+        self.dashboard = compute_dashboard(&self.config, &self.all_books);
+        self.start_probe(cx);
+        cx.notify();
     }
 
     fn spawn_cli(&mut self, label: &str, args: Vec<String>, refresh: bool, cx: &mut Context<Self>) {
@@ -657,6 +908,330 @@ impl DesktopApp {
                 this.page = page;
                 cx.notify();
             }))
+    }
+
+    fn render_dashboard(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let card_bg = cx.theme().secondary;
+        let radius = cx.theme().radius_lg;
+        let stats = self.dashboard.clone();
+        let mode = self.config.network.mode.to_string();
+        let port = self.config.network.port;
+        let data_dir = redact_path(&self.config.identity.data_dir);
+        let peer_id = stats.peer_id.clone().unwrap_or_default();
+        let quota_pct = if stats.quota_bytes > 0 {
+            stats.vault_bytes as f64 * 100.0 / stats.quota_bytes as f64
+        } else {
+            0.0
+        };
+        let with_title = stats.books.saturating_sub(stats.missing_titles);
+        let card = move |title: &'static str, value: String, sub: String| -> AnyElement {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .p_3()
+                .gap_1()
+                .rounded(radius)
+                .border_1()
+                .border_color(border)
+                .bg(card_bg)
+                .child(div().text_sm().text_color(muted).child(title))
+                .child(div().text_xl().font_semibold().child(value))
+                .child(div().text_xs().text_color(muted).child(sub))
+                .into_any_element()
+        };
+
+        let mut relay_rows: Vec<AnyElement> = Vec::new();
+        if self.probe_bootstraps.is_empty() {
+            if self.config.network.bootstraps.is_empty() {
+                relay_rows.push(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("未配置引导节点（请在设置中填写 network.bootstraps）")
+                        .into_any_element(),
+                );
+            } else {
+                for addr in &self.config.network.bootstraps {
+                    relay_rows.push(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!(
+                                "{}  —  {}",
+                                bootstrap_host(addr),
+                                if self.probe_running {
+                                    "检测中…"
+                                } else {
+                                    "未检测"
+                                }
+                            ))
+                            .into_any_element(),
+                    );
+                }
+            }
+        } else {
+            for item in &self.probe_bootstraps {
+                let addr = self
+                    .config
+                    .network
+                    .bootstraps
+                    .iter()
+                    .find(|a| a.contains(&item.peer_id))
+                    .map(|a| bootstrap_host(a))
+                    .unwrap_or_else(|| short_peer_id(&item.peer_id));
+                let rtt = item
+                    .rtt_ms
+                    .map(|ms| format!(" · {ms} ms"))
+                    .unwrap_or_default();
+                let status = if item.connected {
+                    "● 在线"
+                } else {
+                    "○ 未连接"
+                };
+                let status_color = if item.connected {
+                    cx.theme().success
+                } else {
+                    cx.theme().danger
+                };
+                relay_rows.push(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_sm().text_color(status_color).child(status))
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("{addr} · {}{rtt}", short_peer_id(&item.peer_id))),
+                        )
+                        .into_any_element(),
+                );
+            }
+            for peer in &self.probe_peers {
+                if !peer.is_bootstrap {
+                    let rtt = peer
+                        .rtt_ms
+                        .map(|ms| format!(" · {ms} ms"))
+                        .unwrap_or_default();
+                    relay_rows.push(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!(
+                                "其他已连接节点：{}{rtt}",
+                                short_peer_id(&peer.peer_id)
+                            ))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        if self.probe_running && !self.probe_bootstraps.is_empty() {
+            relay_rows.push(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("正在检测中继连接…")
+                    .into_any_element(),
+            );
+        }
+
+        v_flex()
+            .flex_1()
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xl().font_semibold().child("Dashboard"))
+                    .child(
+                        Button::new("dashboard-refresh")
+                            .label(if self.probe_running {
+                                "检测中…"
+                            } else {
+                                "刷新状态"
+                            })
+                            .small()
+                            .outline()
+                            .disabled(self.probe_running)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_dashboard(cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_stretch()
+                    .child(card(
+                        "本地书目",
+                        format!("{} 本", stats.books),
+                        format!("原始总大小 {}", format_size(stats.total_size)),
+                    ))
+                    .child(card(
+                        "Vault 存储",
+                        format!("{} 分片", stats.vault_chunks),
+                        format!(
+                            "{} / {} ({:.1}%)",
+                            format_size(stats.vault_bytes),
+                            format_size(stats.quota_bytes),
+                            quota_pct
+                        ),
+                    ))
+                    .child(card(
+                        "元数据完整度",
+                        format!("{with_title} / {} 有书名", stats.books),
+                        format!(
+                            "读秀 SS {} · 有 MD5 {} · 缺书名 {}",
+                            stats.duxiu_count, stats.md5_count, stats.missing_titles
+                        ),
+                    ))
+                    .child(card(
+                        "加密 Manifest",
+                        format!("{} 个", stats.manifest_blobs),
+                        "本地 manifest_blobs 缓存".to_string(),
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .p_3()
+                            .gap_2()
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(div().text_sm().text_color(muted).child("节点身份"))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div().text_sm().child(format!("模式 {mode} · 端口 {port}")),
+                                    )
+                                    .child(div().text_xs().text_color(muted).truncate().child(
+                                        if peer_id.is_empty() {
+                                            "PeerId 未生成（尚无 identity.key）".to_string()
+                                        } else {
+                                            format!("PeerId {peer_id}")
+                                        },
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("copy-peer-id")
+                                            .label("复制 PeerId")
+                                            .small()
+                                            .ghost()
+                                            .disabled(peer_id.is_empty())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(id) = this.dashboard.peer_id.clone() {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(id.clone()),
+                                                    );
+                                                    this.append_log(&format!(
+                                                        "已复制 PeerId: {id}"
+                                                    ));
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("数据目录 {data_dir}")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .p_3()
+                            .gap_2()
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div().text_sm().text_color(muted).child("引导 / 中继节点"),
+                                    )
+                                    .child(div().text_xs().text_color(muted).child(format!(
+                                        "已配置 {} 个",
+                                        self.config.network.bootstraps.len()
+                                    ))),
+                            )
+                            .children(relay_rows),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("dash-download")
+                            .label("获取 / 下载")
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page = Page::Download;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("dash-upload")
+                            .label("上传 / 分享")
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page = Page::Upload;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("dash-library")
+                            .label("本地书目")
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page = Page::Library;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("dash-settings")
+                            .label("设置")
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page = Page::Settings;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("dash-diagnostics")
+                            .label("诊断")
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page = Page::Diagnostics;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_library(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1158,6 +1733,7 @@ impl Render for DesktopApp {
             .map(|p| self.nav_button(p, cx))
             .collect();
         let content = match page {
+            Page::Dashboard => self.render_dashboard(cx),
             Page::Library => self.render_library(cx),
             Page::Download => self.render_download(cx),
             Page::Upload => self.render_upload(cx),

@@ -11,3 +11,5 @@ publish = false
 arcanet-config = { path = "../../crates/arcanet-config" }
 arcanet-core = { path = "../../crates/arcanet-core" }
 gpui-kit.workspace = true
+libp2p-identity.workspace = true
+serde_json.workspace = true

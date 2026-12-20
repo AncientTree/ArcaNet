@@ -135,6 +135,7 @@ cargo build --release -p arcanet-desktop
 
 当前页面：
 
+- **Dashboard**：本地书目/Vault 用量/元数据完整度/加密 Manifest 统计；节点模式与 PeerId（可复制）；引导/中继节点在线状态与 RTT（通过短暂 `probe` 检测，不影响已运行节点）；快捷入口
 - **本地书目**：展示书名、作者、读秀 SS 号、大小、MD5，支持按书名/作者/MD5/duxiu_ssid/book_id 实时过滤
 - **获取 / 下载**：输入 `md5:<32hex>` 或 manifest 路径，输出路径可留空（默认 `<data_dir>/downloads/`）
 - **上传 / 分享**：上传本地文件（目标节点来自 `tasks.upload_targets`），以及导入 ATor/Anna's Archive 数据包（可选 metadata 与 `--share`）
@@ -155,6 +156,7 @@ cargo build --release -p arcanet-desktop
 | `arcanet-node lookup <md5:...\|aacid:...\|duxiu:...\|book:...>` | 在本地 manifest 库精确查询（`duxiu:<ssid>` 查询可选读秀 SS 号） |
 | `arcanet-node list [--missing-title] [--filter 文本] [--json]` | 列出本地 manifest 库中的书名/作者/size/md5/book_id/duxiu_ssid（按标题排序；`--json` 输出 JSON Lines） |
 | `arcanet-node import <PACK_DIR\|FILE> [--metadata <FILE_OR_DIR>]... [--max-file-size N] [--dry-run] [--share]` | 导入 ATor/AA `upload_files` 数据包到本地规范存储；`--metadata` 自动识别 `upload_files`/`upload_records`/`duxiu_records`（恢复标题/作者/原始路径并校验 md5）；`--share` 导入后立即联网按节点分散分片 |
+| `arcanet-node probe [--wait 5]` | 使用临时身份与随机端口连接引导/中继节点，输出在线状态与 RTT JSON 后退出（供 Dashboard 使用，不影响已运行节点） |
 | `arcanet-node rebalance [--dry-run] [--limit N]` | 将本地已有分片按 4 节点分散放置重新分配：推送不属于本机的分片并在确认后删除本地副本（本地只留约 1/4） |
 | `arcanet-node diagnostics [--output <FILE>]` | 输出本机诊断 JSON（版本、PeerId、Vault/书目统计、志愿者署名配置；不含私钥），用于测试报告/日志导出 |
 | `arcanet-node api` | 仅启动本地 HTTP/SSE API（`run` 模式也会自动启动；默认 `127.0.0.1:17420`，见 `api.bind`） |
