@@ -417,11 +417,22 @@ fn bootstrap_host(addr: &str) -> String {
     addr.to_string()
 }
 
-fn parse_probe_output(stdout: &str) -> Option<(Vec<ProbeBootstrap>, Vec<ProbePeer>)> {
+enum ProbeOutcome {
+    Report {
+        bootstraps: Vec<ProbeBootstrap>,
+        peers: Vec<ProbePeer>,
+    },
+    Skipped,
+}
+
+fn parse_probe_output(stdout: &str) -> Option<ProbeOutcome> {
     for line in stdout.lines().rev() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
             continue;
         };
+        if value.get("skipped").is_some() {
+            return Some(ProbeOutcome::Skipped);
+        }
         let Some(bootstraps) = value.get("bootstraps").and_then(|v| v.as_array()) else {
             continue;
         };
@@ -457,7 +468,10 @@ fn parse_probe_output(stdout: &str) -> Option<(Vec<ProbeBootstrap>, Vec<ProbePee
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        return Some((bootstraps, connected));
+        return Some(ProbeOutcome::Report {
+            bootstraps,
+            peers: connected,
+        });
     }
     None
 }
@@ -520,6 +534,7 @@ struct DesktopApp {
     dashboard: DashboardStats,
     probe_bootstraps: Vec<ProbeBootstrap>,
     probe_peers: Vec<ProbePeer>,
+    probe_note: Option<String>,
     probe_running: bool,
     busy: bool,
     task_label: String,
@@ -629,6 +644,7 @@ impl DesktopApp {
             dashboard,
             probe_bootstraps: Vec::new(),
             probe_peers: Vec::new(),
+            probe_note: None,
             probe_running: false,
             busy: false,
             task_label: String::new(),
@@ -669,6 +685,7 @@ impl DesktopApp {
             return;
         }
         self.probe_running = true;
+        self.probe_note = None;
         cx.notify();
         let args = vec![
             "probe".to_string(),
@@ -677,6 +694,7 @@ impl DesktopApp {
             "--config".to_string(),
             self.config_arg(),
         ];
+        let port = self.config.network.port;
         let task = cx.background_spawn(async move { run_node_cli_capture(args) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -684,21 +702,37 @@ impl DesktopApp {
                 app.probe_running = false;
                 match result {
                     Ok((stdout, _log)) => {
-                        if let Some((bootstraps, peers)) = parse_probe_output(&stdout) {
-                            let online = bootstraps.iter().filter(|b| b.connected).count();
-                            app.probe_bootstraps = bootstraps;
-                            app.probe_peers = peers;
-                            app.append_log(&format!(
-                                "中继检测完成：{online}/{} 个引导节点已连接",
-                                app.probe_bootstraps.len()
-                            ));
-                        } else {
-                            app.append_log("中继检测失败：无法解析 probe 输出");
+                        match parse_probe_output(&stdout) {
+                            Some(ProbeOutcome::Report { bootstraps, peers }) => {
+                                let online = bootstraps.iter().filter(|b| b.connected).count();
+                                app.probe_bootstraps = bootstraps;
+                                app.probe_peers = peers;
+                                app.probe_note = None;
+                                app.append_log(&format!(
+                                    "中继检测完成：{online}/{} 个引导节点已连接",
+                                    app.probe_bootstraps.len()
+                                ));
+                            }
+                            Some(ProbeOutcome::Skipped) => {
+                                app.probe_bootstraps.clear();
+                                app.probe_peers.clear();
+                                app.probe_note = Some(format!(
+                                    "本机节点正在监听端口 {port}（已使用同一 identity.key，PeerId 与左侧一致）；为避免同一 PeerId 重复连接，跳过探测，中继连接由运行中的节点维护。"
+                                ));
+                                app.append_log("本机节点运行中，跳过中继探测（不会产生新 PeerId）");
+                            }
+                            None => {
+                                app.probe_bootstraps.clear();
+                                app.probe_peers.clear();
+                                app.probe_note = Some("中继检测失败：无法解析 probe 输出".to_string());
+                                app.append_log("中继检测失败：无法解析 probe 输出");
+                            }
                         }
                     }
                     Err(err) => {
                         app.probe_bootstraps.clear();
                         app.probe_peers.clear();
+                        app.probe_note = Some("中继检测失败，详情见日志".to_string());
                         app.append_log(&format!("中继检测失败：\n{err}"));
                     }
                 }
@@ -943,7 +977,27 @@ impl DesktopApp {
         };
 
         let mut relay_rows: Vec<AnyElement> = Vec::new();
-        if self.probe_bootstraps.is_empty() {
+        if let Some(note) = &self.probe_note {
+            relay_rows.push(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(note.clone())
+                    .into_any_element(),
+            );
+            for addr in &self.config.network.bootstraps {
+                relay_rows.push(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!(
+                            "{} · 已配置（由本机节点使用）",
+                            bootstrap_host(addr)
+                        ))
+                        .into_any_element(),
+                );
+            }
+        } else if self.probe_bootstraps.is_empty() {
             if self.config.network.bootstraps.is_empty() {
                 relay_rows.push(
                     div()
