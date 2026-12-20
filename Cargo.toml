@@ -6,6 +6,14 @@ members = [
     "crates/arcanet-storage",
     "crates/arcanet-p2p",
     "apps/arcanet-node",
+    "apps/arcanet-gpui-spike",
+]
+default-members = [
+    "crates/arcanet-config",
+    "crates/arcanet-core",
+    "crates/arcanet-storage",
+    "crates/arcanet-p2p",
+    "apps/arcanet-node",
 ]
 
 [workspace.package]
@@ -25,6 +33,7 @@ cbor4ii = { version = "0.3", features = ["serde1"] }
 clap = { version = "4.5", features = ["derive"] }
 encoding_rs = "0.8"
 futures = "0.3"
+gpui-kit = "1.0.0"
 libp2p = { version = "0.54", features = [
     "tokio",
     "quic",
