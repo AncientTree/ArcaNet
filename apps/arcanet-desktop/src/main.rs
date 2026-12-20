@@ -232,6 +232,33 @@ fn join_list(value: SharedString) -> Vec<String> {
         .collect()
 }
 
+/// Hide the local account name from UI text and logs (e.g. C:\Users\Alice -> HOME).
+fn redact_text(text: &str) -> String {
+    let mut out = text.to_string();
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.is_empty())
+    {
+        let normalized = home.replace('\\', "/");
+        out = out.replace(&home, "HOME").replace(&normalized, "HOME");
+    }
+    if let Some(user) = std::env::var_os("USERNAME")
+        .or_else(|| std::env::var_os("USER"))
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.is_empty())
+    {
+        out = out
+            .replace(&format!("C:\\Users\\{user}"), "HOME")
+            .replace(&format!("C:/Users/{user}"), "HOME");
+    }
+    out
+}
+
+fn redact_path(path: &Path) -> String {
+    redact_text(&path.display().to_string())
+}
+
 struct DesktopApp {
     config: Config,
     config_path: PathBuf,
@@ -375,10 +402,11 @@ impl DesktopApp {
     }
 
     fn append_log(&mut self, text: &str) {
+        let cleaned = redact_text(text);
         if !self.log.is_empty() {
             self.log.push('\n');
         }
-        self.log.push_str(text.trim_end());
+        self.log.push_str(cleaned.trim_end());
         while self.log.len() > 12000 {
             let mut cut = self.log.len() - 12000;
             while cut < self.log.len() && !self.log.is_char_boundary(cut) {
@@ -658,11 +686,12 @@ impl DesktopApp {
                                 cx.entity(),
                                 "library-rows",
                                 self.item_sizes.clone(),
-                                move |view, visible_range, _, _cx| {
+                                move |view, visible_range, _, cx| {
                                     view.visible_range = visible_range.clone();
                                     visible_range
                                         .filter_map(|ix| {
                                             let row = view.rows.get(ix)?.clone();
+                                            let md5_to_copy = row.md5.clone();
                                             Some(
                                                 h_flex()
                                                     .w_full()
@@ -704,13 +733,44 @@ impl DesktopApp {
                                                             .child(format_size(row.size)),
                                                     )
                                                     .child(
-                                                        div()
+                                                        h_flex()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .truncate()
-                                                            .text_xs()
-                                                            .text_color(muted_color)
-                                                            .child(row.md5),
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_xs()
+                                                                    .text_color(muted_color)
+                                                                    .child(row.md5),
+                                                            )
+                                                            .child(
+                                                                Button::new(("copy-md5", ix))
+                                                                    .label("复制")
+                                                                    .xsmall()
+                                                                    .ghost()
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if md5_to_copy.is_empty() {
+                                                                                this.append_log("该条目没有 MD5");
+                                                                            } else {
+                                                                                cx.write_to_clipboard(
+                                                                                    ClipboardItem::new_string(
+                                                                                        md5_to_copy.clone(),
+                                                                                    ),
+                                                                                );
+                                                                                this.append_log(&format!(
+                                                                                    "已复制 MD5: {}",
+                                                                                    md5_to_copy
+                                                                                ));
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                            ),
                                                     ),
                                             )
                                         })
@@ -903,7 +963,7 @@ impl DesktopApp {
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let config_path = self.config_path.display().to_string();
+        let config_path = redact_path(&self.config_path);
         let consent_label = if self.cfg_consent {
             "测试署名同意：开（点击切换）"
         } else {
@@ -998,9 +1058,9 @@ impl DesktopApp {
     fn render_diagnostics(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let busy = self.busy;
-        let config_path = self.config_path.display().to_string();
-        let data_dir = self.config.identity.data_dir.display().to_string();
-        let manifest_dir = self.config.manifest_dir().display().to_string();
+        let config_path = redact_path(&self.config_path);
+        let data_dir = redact_path(&self.config.identity.data_dir);
+        let manifest_dir = redact_path(&self.config.manifest_dir());
         let mode = self.config.network.mode.to_string();
         v_flex()
             .flex_1()
@@ -1047,8 +1107,6 @@ impl Render for DesktopApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted_color = cx.theme().muted_foreground;
         let border_color = cx.theme().border;
-        let data_dir = self.config.identity.data_dir.display().to_string();
-        let config_path = self.config_path.display().to_string();
         let book_count = self.all_books.len();
         let busy_text = if self.busy {
             format!("任务执行中：{}", self.task_label)
@@ -1102,19 +1160,7 @@ impl Render for DesktopApp {
                     .child(div().h(px(6.)))
                     .children(nav_buttons)
                     .child(div().flex_1())
-                    .child(div().text_xs().text_color(muted_color).child(busy_text))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_color)
-                            .child(format!("数据：{data_dir}")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_color)
-                            .child(format!("配置：{config_path}")),
-                    ),
+                    .child(div().text_xs().text_color(muted_color).child(busy_text)),
             )
             .child(
                 v_flex()

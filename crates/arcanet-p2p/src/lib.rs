@@ -58,6 +58,8 @@ const MANIFEST_REQUEST_RETRY: Duration = Duration::from_secs(5);
 const MANIFEST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Repeat DHT provider lookup while resolving a manifest.
 const MANIFEST_PROVIDER_RETRY: Duration = Duration::from_secs(10);
+/// One-shot upload/rebalance tasks give up waiting for peers after this long.
+const ONE_SHOT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct UploadOptions {
@@ -626,6 +628,7 @@ struct RebalanceRun {
     failed: usize,
     freed_bytes: u64,
     wait_logged: Option<usize>,
+    wait_since: Option<Instant>,
 }
 
 struct ManifestResolveRun {
@@ -771,6 +774,7 @@ fn write_manifest_file(manifest_dir: &Path, envelope: &ManifestEnvelope) -> Resu
 enum PeerTaskState {
     UploadWait {
         opts: UploadOptions,
+        started: Instant,
     },
     Uploading(UploadSending),
     /// Resolve an encrypted manifest from `md5:` using connected peers/DHT.
@@ -1125,7 +1129,7 @@ fn drive_task(
     peer_rtts: &HashMap<PeerId, Duration>,
 ) -> Result<TaskDrive> {
     match state {
-        PeerTaskState::UploadWait { opts } => {
+        PeerTaskState::UploadWait { opts, started } => {
             // Wait until explicit targets (or at least one bootstrap relay) are connected.
             if !opts.targets.is_empty() {
                 let not_ready: Vec<String> = opts
@@ -1135,6 +1139,13 @@ fn drive_task(
                     .map(|p| p.to_string())
                     .collect();
                 if !not_ready.is_empty() {
+                    if started.elapsed() > ONE_SHOT_WAIT_TIMEOUT {
+                        bail!(
+                            "等待上传目标节点连接超时（{} 秒），未连接: {}；请检查对方节点与引导节点是否在线",
+                            ONE_SHOT_WAIT_TIMEOUT.as_secs(),
+                            not_ready.join(", ")
+                        );
+                    }
                     return Ok(TaskDrive::Continue);
                 }
             } else {
@@ -1148,6 +1159,12 @@ fn drive_task(
                 if !bootstrap_ids.is_empty()
                     && !bootstrap_ids.iter().any(|id| swarm.is_connected(id))
                 {
+                    if started.elapsed() > ONE_SHOT_WAIT_TIMEOUT {
+                        bail!(
+                            "等待引导/中继节点连接超时（{} 秒）；请检查 network.bootstraps 配置与网络",
+                            ONE_SHOT_WAIT_TIMEOUT.as_secs()
+                        );
+                    }
                     return Ok(TaskDrive::Continue);
                 }
             }
@@ -1740,6 +1757,27 @@ fn drive_task(
                 }
                 let min_nodes = placement::min_storage_nodes(4);
                 if nodes.len() < min_nodes {
+                    if bootstraps.is_empty() && nodes.len() == 1 {
+                        bail!(
+                            "在线存储节点不足（当前 1 个，至少需要 {} 个），且未配置引导节点 network.bootstraps；请先在设置中配置引导节点或启动其他节点",
+                            min_nodes
+                        );
+                    }
+                    if rb.wait_since.is_none() {
+                        rb.wait_since = Some(Instant::now());
+                    }
+                    if rb
+                        .wait_since
+                        .is_some_and(|t| t.elapsed() > ONE_SHOT_WAIT_TIMEOUT)
+                    {
+                        bail!(
+                            "等待在线存储节点超时（{} 秒）：当前 {} 个，至少需要 {} 个（本机 + {} 个在线节点）",
+                            ONE_SHOT_WAIT_TIMEOUT.as_secs(),
+                            nodes.len(),
+                            min_nodes,
+                            min_nodes.saturating_sub(1)
+                        );
+                    }
                     if rb.wait_logged != Some(nodes.len()) {
                         info!(
                             "[Rebalance] 等待在线存储节点：当前 {} 个，至少需要 {} 个（本机 + {} 个在线节点）",
@@ -1752,6 +1790,7 @@ fn drive_task(
                     return Ok(TaskDrive::Continue);
                 }
                 rb.wait_logged = None;
+                rb.wait_since = None;
 
                 let mut manifest_files: Vec<PathBuf> = fs::read_dir(&rb.opts.manifests_dir)
                     .with_context(|| {
@@ -2095,7 +2134,10 @@ pub async fn run_peer_node(
     let manifest_dir = manifest_paths.manifests_dir;
 
     let mut task_state: Option<PeerTaskState> = match task {
-        Some(PeerTask::Upload(opts)) => Some(PeerTaskState::UploadWait { opts }),
+        Some(PeerTask::Upload(opts)) => Some(PeerTaskState::UploadWait {
+            opts,
+            started: Instant::now(),
+        }),
         Some(PeerTask::DownloadByMd5(opts)) => {
             let md5 = normalize_md5(&opts.md5)?;
             let lookup_key = lookup_key_hex_for_md5(&md5)?;
@@ -2189,6 +2231,7 @@ pub async fn run_peer_node(
             failed: 0,
             freed_bytes: 0,
             wait_logged: None,
+            wait_since: None,
         })),
         None => None,
     };
