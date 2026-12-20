@@ -714,8 +714,9 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
             if net.mode != NodeMode::Peer {
                 bail!("probe 仅支持 peer 模式（请在 config 中设置 network.mode = \"peer\"）");
             }
-            // Probe uses an ephemeral identity and a free port so it can run while
-            // the user's normal node is already listening and never disturbs it.
+            // Probe uses a persistent probe-only identity and a free port so it can
+            // run while the user's normal node is already listening, never disturbs
+            // it, and keeps the same PeerId across repeated Dashboard refreshes.
             let probe_dir =
                 std::env::temp_dir().join(format!("arcanet-probe-{}", std::process::id()));
             let vault = Arc::new(Vault::open(probe_dir.join("vault"), 1024 * 1024)?);
@@ -723,7 +724,8 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                 store_dir: probe_dir.join("manifest_blobs"),
                 manifests_dir: probe_dir.join("manifests"),
             };
-            let keypair = libp2p::identity::Keypair::generate_ed25519();
+            let keypair =
+                arcanet_p2p::load_or_generate_keypair(&net.data_dir.join("probe_identity.key"))?;
             let task = PeerTask::Probe(ProbeOptions {
                 wait_secs: args.wait,
             });

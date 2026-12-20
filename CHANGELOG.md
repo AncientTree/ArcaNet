@@ -42,7 +42,7 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
   - 一次性 upload/rebalance 在连接不到足够节点时不再无限等待：未配置 `network.bootstraps` 且只有本机时立即报错；配置了引导节点/上传目标但未连上时 30 秒超时失败，避免 GUI 任务卡在“执行中”
   - 修复下载输入裸 MD5 被当作 manifest 路径的问题：GUI 与 CLI `download` 都接受 32 位裸 MD5 / `md5:<hex>` / manifest 路径；桌面日志去除 ANSI 转义码并支持滚动；本地无 manifest 且无 bootstraps 时立即给出清晰错误（不再等 60 秒）
   - **Dashboard 概览页**：桌面端新增首页 Dashboard——本地书目数/原始总大小、Vault 分片数/用量与配额占比、元数据完整度（有书名/读秀 SS/MD5）、加密 Manifest 数量、节点模式/端口/PeerId（支持复制）、引导/中继节点在线状态与 RTT、快捷入口；启动与点击“刷新状态”时自动探测中继（`arcanet-node probe`，临时身份 + 随机端口，5 秒退出，不影响已运行节点）
-  - 新增 CLI `arcanet-node probe [--wait N]`：输出 bootstraps 与已连接节点的 JSON（含 connected、rtt_ms、is_bootstrap）
+  - 新增 CLI `arcanet-node probe [--wait N]`：输出 bootstraps 与已连接节点的 JSON（含 connected、rtt_ms、is_bootstrap）；probe 使用持久化的 `probe_identity.key`（独立于节点 `identity.key`），随机端口，反复刷新 Dashboard 不再产生新的临时 PeerId
 - `crates/arcanet-node/src/import.rs`：AAC 数据包解包/导入协议与魔数类型提示
 - 文档：新增 `docs/开发日志.md`（数据包格式、解包方式、实测结果）
 
