@@ -21,12 +21,13 @@ use libp2p::{
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
 };
 use manifest_store::ManifestStore;
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tracing::{error, info, warn};
 
@@ -169,19 +170,6 @@ fn announce_manifest(kad: &mut kad::Behaviour<kad::store::MemoryStore>, lookup_k
     if let Err(e) = kad.start_providing(key) {
         warn!("[Manifest] 公告 {} 失败: {}", short_id(lookup_key), e);
     }
-}
-
-fn announce_stored_manifests(
-    kad: &mut kad::Behaviour<kad::store::MemoryStore>,
-    store: &ManifestStore,
-) -> usize {
-    let Ok(keys) = store.lookup_keys() else {
-        return 0;
-    };
-    for key in &keys {
-        announce_manifest(kad, key);
-    }
-    keys.len()
 }
 
 /// Scan local manifests and make sure each MD5 manifest has a locally stored
@@ -397,8 +385,7 @@ pub async fn run_relay_node(
     keypair: Keypair,
     port: u16,
     public_ip: Option<String>,
-    vault: Arc<Vault>,
-    manifest_store: ManifestStore,
+    data_dir: PathBuf,
 ) -> Result<()> {
     let local_peer_id = PeerId::from(keypair.public());
     info!("=== ArcaNet Relay/Bootstrap Node ===");
@@ -428,10 +415,10 @@ pub async fn run_relay_node(
 
             RelayBehaviour {
                 relay: relay::Behaviour::new(pid, relay_cfg),
-                identify: identify::Behaviour::new(identify::Config::new(
-                    PROTO_ID.into(),
-                    kp.public(),
-                )),
+                identify: identify::Behaviour::new(
+                    identify::Config::new(PROTO_ID.into(), kp.public())
+                        .with_agent_version(relay_agent_version()),
+                ),
                 ping: ping::Behaviour::new(
                     ping::Config::new().with_interval(Duration::from_secs(15)),
                 ),
@@ -472,7 +459,12 @@ pub async fn run_relay_node(
         info!("Bootstrap Addr (TCP):  {}/p2p/{}", tcp_ext, local_peer_id);
     }
 
-    let mut announced_existing = false;
+    let seen_peers_path = data_dir.join("seen_peers.json");
+    let mut seen_peers = load_seen_peers(&seen_peers_path);
+    info!(
+        "[Relay] 仅中继/发现模式，不存储书籍分片或 Manifest；已记录 {} 个见过 PeerId",
+        seen_peers.len()
+    );
     loop {
         match swarm.select_next_some().await {
             SwarmEvent::NewListenAddr { address, .. } => {
@@ -486,20 +478,8 @@ pub async fn run_relay_node(
                     peer_id,
                     endpoint.get_remote_address()
                 );
-                if !announced_existing && swarm.connected_peers().next().is_some() {
-                    let count = announce_vault_chunks(&mut swarm.behaviour_mut().kademlia, &vault);
-                    let manifest_count = announce_stored_manifests(
-                        &mut swarm.behaviour_mut().kademlia,
-                        &manifest_store,
-                    );
-                    announced_existing = true;
-                    if count > 0 {
-                        info!("[Provider] 已公告本地 {} 个分片", count);
-                    }
-                    if manifest_count > 0 {
-                        info!("[Provider] 已公告本地 {} 个加密 Manifest", manifest_count);
-                    }
-                }
+                mark_seen_peer(&mut seen_peers, peer_id, None, &[]);
+                save_seen_peers(&seen_peers_path, &seen_peers);
             }
             SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
                 info!("[Disconnected] Peer={} cause={:?}", peer_id, cause);
@@ -509,6 +489,13 @@ pub async fn run_relay_node(
                 info,
                 ..
             })) => {
+                mark_seen_peer(
+                    &mut seen_peers,
+                    peer_id,
+                    Some(&info.agent_version),
+                    &info.listen_addrs,
+                );
+                save_seen_peers(&seen_peers_path, &seen_peers);
                 for addr in info.listen_addrs {
                     swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
                 }
@@ -522,20 +509,7 @@ pub async fn run_relay_node(
                         request, channel, ..
                     } = message
                     {
-                        let stored_chunk = match &request {
-                            ChunkProtocolRequest::Put { chunk_id, .. } => Some(chunk_id.clone()),
-                            _ => None,
-                        };
-                        let stored_manifest = match &request {
-                            ChunkProtocolRequest::PutManifest { lookup_key, .. } => {
-                                Some(lookup_key.clone())
-                            }
-                            _ => None,
-                        };
-                        let response = handle_chunk_request(&vault, &manifest_store, peer, request);
-                        let stored_ok = matches!(response, ChunkProtocolResponse::Stored { .. });
-                        let manifest_ok =
-                            matches!(response, ChunkProtocolResponse::ManifestStored { .. });
+                        let response = handle_relay_chunk_request(peer, request);
                         if let Err(e) = swarm.behaviour_mut().chunk.send_response(channel, response)
                         {
                             warn!(
@@ -543,16 +517,6 @@ pub async fn run_relay_node(
                                 peer,
                                 response_summary(&e)
                             );
-                        }
-                        if stored_ok {
-                            if let Some(chunk_id) = stored_chunk {
-                                announce_chunk(&mut swarm.behaviour_mut().kademlia, &chunk_id);
-                            }
-                        }
-                        if manifest_ok {
-                            if let Some(lookup_key) = stored_manifest {
-                                announce_manifest(&mut swarm.behaviour_mut().kademlia, &lookup_key);
-                            }
                         }
                     }
                 }
@@ -567,6 +531,106 @@ pub async fn run_relay_node(
             _ => {}
         }
     }
+}
+
+/// Relay-only peer bookkeeping: relays never store book data. Their disk is used
+/// solely for `identity.key` and this bounded list of peer IDs seen on the relay.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct SeenPeerRecord {
+    last_seen_unix: u64,
+    agent_version: String,
+    listen_addrs: Vec<String>,
+}
+
+type SeenPeerMap = BTreeMap<String, SeenPeerRecord>;
+
+fn load_seen_peers(path: &Path) -> SeenPeerMap {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_seen_peers(path: &Path, map: &SeenPeerMap) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(map) {
+        let _ = fs::write(path, bytes);
+    }
+}
+
+fn mark_seen_peer(
+    map: &mut SeenPeerMap,
+    peer_id: PeerId,
+    agent_version: Option<&str>,
+    listen_addrs: &[Multiaddr],
+) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let entry = map.entry(peer_id.to_string()).or_default();
+    entry.last_seen_unix = now;
+    if let Some(agent) = agent_version.filter(|a| !a.is_empty()) {
+        entry.agent_version = agent.to_string();
+    }
+    if !listen_addrs.is_empty() {
+        entry.listen_addrs = listen_addrs.iter().map(ToString::to_string).collect();
+    }
+    // Bound disk usage on small VPS disks: keep the most recently seen peers.
+    while map.len() > 4096 {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, v)| v.last_seen_unix)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
+fn handle_relay_chunk_request(
+    peer: PeerId,
+    request: ChunkProtocolRequest,
+) -> ChunkProtocolResponse {
+    match request {
+        ChunkProtocolRequest::Get(req) => ChunkProtocolResponse::NotFound {
+            chunk_id: req.chunk_id,
+        },
+        ChunkProtocolRequest::Put { chunk_id, .. } => {
+            warn!(
+                "[Relay] 拒绝存储分片 {}（中继节点不存储书籍数据，请求方 {}）",
+                short_id(&chunk_id),
+                peer
+            );
+            ChunkProtocolResponse::Error {
+                message: "relay nodes do not store book chunks; use peer storage nodes".into(),
+            }
+        }
+        ChunkProtocolRequest::GetManifest { lookup_key, .. } => {
+            ChunkProtocolResponse::ManifestNotFound { lookup_key }
+        }
+        ChunkProtocolRequest::PutManifest { lookup_key, .. } => {
+            warn!(
+                "[Relay] 拒绝存储 Manifest {}（中继节点不存储书籍数据，请求方 {}）",
+                short_id(&lookup_key),
+                peer
+            );
+            ChunkProtocolResponse::Error {
+                message: "relay nodes do not store manifests; use peer storage nodes".into(),
+            }
+        }
+    }
+}
+
+fn relay_agent_version() -> String {
+    format!("arcanet-relay/{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn peer_agent_version() -> String {
+    format!("arcanet-peer/{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// 2. 家庭宽带 PC 节点行为（支持中继回落 + DCUtR 打洞）
@@ -1134,6 +1198,11 @@ fn handle_outbound_failure(
     }
 }
 
+struct PeerObservations<'a> {
+    rtts: &'a HashMap<PeerId, Duration>,
+    relays: &'a HashSet<PeerId>,
+}
+
 fn drive_task(
     swarm: &mut Swarm<PeerBehaviour>,
     vault: &Vault,
@@ -1141,14 +1210,24 @@ fn drive_task(
     manifest_dir: &Path,
     state: &mut PeerTaskState,
     bootstraps: &[Multiaddr],
-    peer_rtts: &HashMap<PeerId, Duration>,
+    obs: &PeerObservations<'_>,
 ) -> Result<TaskDrive> {
     match state {
         PeerTaskState::UploadWait { opts, started } => {
+            let explicit_targets: Vec<PeerId> = opts
+                .targets
+                .iter()
+                .copied()
+                .filter(|p| !obs.relays.contains(p))
+                .collect();
+            if !opts.targets.is_empty() && explicit_targets.is_empty() {
+                bail!(
+                    "tasks.upload_targets 只包含中继节点；中继节点不存储书籍分片，请配置普通 peer 存储节点或留空自动选择在线 peer"
+                );
+            }
             // Wait until explicit targets (or at least one bootstrap relay) are connected.
             if !opts.targets.is_empty() {
-                let not_ready: Vec<String> = opts
-                    .targets
+                let not_ready: Vec<String> = explicit_targets
                     .iter()
                     .filter(|p| *p != swarm.local_peer_id() && !swarm.is_connected(p))
                     .map(|p| p.to_string())
@@ -1189,13 +1268,13 @@ fn drive_task(
                 let mut peers: Vec<PeerId> = swarm
                     .connected_peers()
                     .copied()
-                    .filter(|p| *p != local)
+                    .filter(|p| *p != local && !obs.relays.contains(p))
                     .collect();
                 peers.sort_by_key(|p| p.to_string());
                 peers
             } else {
                 let mut seen = HashSet::new();
-                opts.targets
+                explicit_targets
                     .iter()
                     .copied()
                     .filter(|p| *p != local && seen.insert(*p))
@@ -1224,7 +1303,7 @@ fn drive_task(
             let min_nodes = placement::min_storage_nodes(shards_per_stripe);
             if nodes.len() < min_nodes {
                 bail!(
-                    "在线存储节点不足（当前 {} 个，至少需要 {} 个：本机 + {} 个在线节点），无法分散整书；请等待更多节点连接",
+                    "在线存储节点不足（当前 {} 个，至少需要 {} 个：本机 + {} 个普通 peer 节点；中继节点不存储书籍数据），无法分散整书；请等待更多普通 peer 节点连接",
                     nodes.len(),
                     min_nodes,
                     min_nodes.saturating_sub(1)
@@ -1649,12 +1728,16 @@ fn drive_task(
                 );
             }
 
-            let mut connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+            let mut connected: Vec<PeerId> = swarm
+                .connected_peers()
+                .copied()
+                .filter(|p| !obs.relays.contains(p))
+                .collect();
             // Prefer peers with the lowest measured ping RTT so a slow/lossy relay
             // or far-away node does not block fast direct peers.
             connected.sort_by_key(|p| {
                 (
-                    peer_rtts
+                    obs.rtts
                         .get(p)
                         .copied()
                         .unwrap_or_else(|| Duration::from_secs(3600)),
@@ -1777,12 +1860,18 @@ fn drive_task(
             if !rb.initialized {
                 let mut nodes: Vec<PeerId> = vec![local];
                 for peer in swarm.connected_peers().copied() {
-                    if !nodes.contains(&peer) {
+                    if !obs.relays.contains(&peer) && !nodes.contains(&peer) {
                         nodes.push(peer);
                     }
                 }
                 let min_nodes = placement::min_storage_nodes(4);
                 if nodes.len() < min_nodes {
+                    if swarm.connected_peers().next().is_some() && nodes.len() == 1 {
+                        bail!(
+                            "当前连接节点均为中继节点（或识别中）；中继节点不存储书籍数据，请连接至少 {} 个普通 peer 存储节点后再执行 Rebalance",
+                            min_nodes.saturating_sub(1)
+                        );
+                    }
                     if bootstraps.is_empty() && nodes.len() == 1 {
                         bail!(
                             "在线存储节点不足（当前 1 个，至少需要 {} 个），且未配置引导节点 network.bootstraps；请先在设置中配置引导节点或启动其他节点",
@@ -2161,7 +2250,7 @@ fn drive_task(
                     serde_json::json!({
                         "peer_id": peer.to_string(),
                         "connected": swarm.is_connected(peer),
-                        "rtt_ms": peer_rtts.get(peer).map(|d| d.as_millis() as u64),
+                        "rtt_ms": obs.rtts.get(peer).map(|d| d.as_millis() as u64),
                     })
                 })
                 .collect();
@@ -2177,7 +2266,7 @@ fn drive_task(
                     serde_json::json!({
                         "peer_id": peer.to_string(),
                         "is_bootstrap": boot_ids.contains(peer),
-                        "rtt_ms": peer_rtts.get(peer).map(|d| d.as_millis() as u64),
+                        "rtt_ms": obs.rtts.get(peer).map(|d| d.as_millis() as u64),
                     })
                 })
                 .collect();
@@ -2336,10 +2425,10 @@ pub async fn run_peer_node(
             PeerBehaviour {
                 relay_client,
                 dcutr: dcutr::Behaviour::new(pid),
-                identify: identify::Behaviour::new(identify::Config::new(
-                    PROTO_ID.into(),
-                    kp.public(),
-                )),
+                identify: identify::Behaviour::new(
+                    identify::Config::new(PROTO_ID.into(), kp.public())
+                        .with_agent_version(peer_agent_version()),
+                ),
                 ping: ping::Behaviour::new(
                     ping::Config::new().with_interval(Duration::from_secs(15)),
                 ),
@@ -2380,6 +2469,7 @@ pub async fn run_peer_node(
         HashMap::new();
     let mut reserved_relays: HashSet<PeerId> = HashSet::new();
     let mut peer_rtts: HashMap<PeerId, Duration> = HashMap::new();
+    let mut relay_peers: HashSet<PeerId> = HashSet::new();
     let mut announced_existing = false;
 
     // 周期重试（首次 tick 立即触发）：保证拨号失败 / 中继预约丢失后能自动恢复
@@ -2452,6 +2542,20 @@ pub async fn run_peer_node(
                             if manifest_count > 0 {
                                 info!("[Provider] 已公告本地 {} 个加密 Manifest", manifest_count);
                             }
+                        }
+                    }
+                    SwarmEvent::Behaviour(PeerBehaviourEvent::Identify(identify::Event::Received {
+                        peer_id,
+                        info,
+                        ..
+                    })) => {
+                        if info.agent_version.starts_with("arcanet-relay/") {
+                            relay_peers.insert(peer_id);
+                        } else {
+                            relay_peers.remove(&peer_id);
+                        }
+                        for addr in info.listen_addrs {
+                            swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
                         }
                     }
                     SwarmEvent::Behaviour(PeerBehaviourEvent::Dcutr(event)) => {
@@ -2719,7 +2823,10 @@ pub async fn run_peer_node(
                         &manifest_dir,
                         state,
                         &bootstraps,
-                        &peer_rtts,
+                        &PeerObservations {
+                            rtts: &peer_rtts,
+                            relays: &relay_peers,
+                        },
                     );
                     match outcome {
                         Ok(TaskDrive::Continue) => {}

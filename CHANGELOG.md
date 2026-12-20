@@ -41,7 +41,11 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
   - **GPUI 桌面端完善**：左侧导航 6 个页面——本地书目（真实书目 673 本、实时过滤、书名/作者/读秀 SS/大小/MD5）、获取/下载（md5 或 manifest 路径，输出默认 `<data_dir>/downloads/`）、上传/分享（上传文件 + 导入 ATor/AA 数据包，可选 metadata 与 `--share`）、网络维护（Rebalance 预览/执行）、设置（读写共享 config.toml：数据目录/模式/端口/引导地址/上传目标/署名/语言/日志级别）、诊断/日志（运行 diagnostics 并展示命令输出）；耗时任务后台调用同目录 `arcanet-node` 一次性 CLI，并在界面显示忙碌状态与日志；标题/作者/SS/MD5 列截断防换行；MD5 列提供“复制”按钮（点击写入剪贴板并在日志提示）；侧栏不再常驻显示数据目录/配置路径，设置/诊断中的路径与任务日志中的 `C:\Users\<用户名>` 统一脱敏为 `HOME`；Windows release 隐藏控制台窗口；`scripts/package-windows.ps1` 同时产出桌面端 zip（内含 node + desktop）
   - 一次性 upload/rebalance 在连接不到足够节点时不再无限等待：未配置 `network.bootstraps` 且只有本机时立即报错；配置了引导节点/上传目标但未连上时 30 秒超时失败，避免 GUI 任务卡在“执行中”
   - 修复下载输入裸 MD5 被当作 manifest 路径的问题：GUI 与 CLI `download` 都接受 32 位裸 MD5 / `md5:<hex>` / manifest 路径；桌面日志去除 ANSI 转义码并支持滚动；本地无 manifest 且无 bootstraps 时立即给出清晰错误（不再等 60 秒）
-  - **Dashboard 概览页**：桌面端新增首页 Dashboard——本地书目数/原始总大小、Vault 分片数/用量与配额占比、元数据完整度（有书名/读秀 SS/MD5）、加密 Manifest 数量、节点模式/端口/PeerId（支持复制）、引导/中继节点在线状态与 RTT、快捷入口；启动与点击“刷新状态”时自动探测中继（`arcanet-node probe`，临时身份 + 随机端口，5 秒退出，不影响已运行节点）
+  - **Dashboard 概览页**：桌面端新增首页 Dashboard——本地书目数/原始总大小、Vault 分片数/用量与配额占比、元数据完整度（有书名/读秀 SS/MD5）、加密 Manifest 数量、节点模式/端口/PeerId（支持复制）、引导/中继节点在线状态与 RTT、快捷入口；启动与点击“刷新状态”时自动探测中继（`arcanet-node probe` 共用节点 `identity.key`/同一 PeerId，5 秒退出；端口被运行中节点占用时跳过探测）
+  - **中继节点不再存储书籍数据**：relay 启动时不创建/不打开 Vault 与 manifest_blobs，只保留 `identity.key` 和上限 4096 条的 `seen_peers.json`（记录见过的 PeerId/agent/listen_addrs）；relay 拒绝 Put/PutManifest；peer 通过 Identify agent version（`arcanet-relay/`）识别中继，并在上传/下载/Rebalance 中排除中继节点
+  - 存储配额 `network.quota_bytes` 最小 1 GiB；桌面设置新增 quota GiB 编辑项
+  - 桌面端调用 CLI 子进程时 Windows 使用 `CREATE_NO_WINDOW`，刷新状态不再弹出 cmd 窗口，按钮显示“刷新中…”
+  - 设置页署名同意改为标准 Switch 开关，并在旁边明确显示“当前：已开启 / 已关闭”
   - 新增 CLI `arcanet-node probe [--wait N]`：输出 bootstraps 与已连接节点的 JSON（含 connected、rtt_ms、is_bootstrap）；probe 使用与节点相同的 `identity.key`（同一 PeerId），若配置端口已被运行中的节点占用则返回 `{"skipped":"port_in_use"}` 并跳过探测，避免同一 PeerId 重复连接；Dashboard 显示与操作始终基于 `<data_dir>/identity.key`
 - `crates/arcanet-node/src/import.rs`：AAC 数据包解包/导入协议与魔数类型提示
 - 文档：新增 `docs/开发日志.md`（数据包格式、解包方式、实测结果）

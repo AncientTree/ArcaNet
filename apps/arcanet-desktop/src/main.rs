@@ -3,6 +3,7 @@
 extern crate gpui_kit as gpui;
 
 use std::{
+    cell::Cell,
     ops::Range,
     path::{Path, PathBuf},
     process::Command,
@@ -16,6 +17,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     scroll::{ScrollableElement, ScrollbarAxis},
+    switch::Switch,
     v_flex, v_virtual_list, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     VirtualListScrollHandle,
 };
@@ -148,6 +150,15 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+fn format_gib(bytes: u64) -> String {
+    let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if (gib - gib.round()).abs() < 0.001 {
+        format!("{gib:.0}")
+    } else {
+        format!("{gib:.2}")
+    }
+}
+
 fn node_binary() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("ARCANET_NODE_BIN") {
         let path = PathBuf::from(path);
@@ -177,9 +188,15 @@ fn node_binary() -> Result<PathBuf, String> {
 fn run_node_cli_capture(args: Vec<String>) -> Result<(String, String), String> {
     let bin = node_binary()?;
     let mut log = format!("$ arcanet-node {}\n", args.join(" "));
-    let output = Command::new(&bin)
-        .args(&args)
-        .env("NO_COLOR", "1")
+    let mut command = Command::new(&bin);
+    command.args(&args).env("NO_COLOR", "1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command
         .output()
         .map_err(|e| format!("启动 {} 失败: {e}", bin.display()))?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -521,6 +538,7 @@ struct DesktopApp {
     import_share: bool,
     // Settings form
     cfg_data_dir: Entity<InputState>,
+    cfg_quota_gb: Entity<InputState>,
     cfg_mode: Entity<InputState>,
     cfg_port: Entity<InputState>,
     cfg_public_ip: Entity<InputState>,
@@ -529,7 +547,7 @@ struct DesktopApp {
     cfg_volunteer_name: Entity<InputState>,
     cfg_language: Entity<InputState>,
     cfg_log_level: Entity<InputState>,
-    cfg_consent: bool,
+    consent: Rc<Cell<bool>>,
     // Runtime state
     dashboard: DashboardStats,
     probe_bootstraps: Vec<ProbeBootstrap>,
@@ -577,6 +595,9 @@ impl DesktopApp {
             InputState::new(window, cx)
                 .default_value(config.identity.data_dir.display().to_string())
         });
+        let cfg_quota_gb = cx.new(|cx| {
+            InputState::new(window, cx).default_value(format_gib(config.network.quota_bytes))
+        });
         let cfg_mode =
             cx.new(|cx| InputState::new(window, cx).default_value(config.network.mode.to_string()));
         let cfg_port =
@@ -614,7 +635,7 @@ impl DesktopApp {
 
         let dashboard = compute_dashboard(&config, &all_books);
         let mut app = Self {
-            cfg_consent: config.volunteer.consent_attribution,
+            consent: Rc::new(Cell::new(config.volunteer.consent_attribution)),
             config,
             config_path,
             page: Page::Dashboard,
@@ -633,6 +654,7 @@ impl DesktopApp {
             import_metadata,
             import_share: false,
             cfg_data_dir,
+            cfg_quota_gb,
             cfg_mode,
             cfg_port,
             cfg_public_ip,
@@ -876,6 +898,7 @@ impl DesktopApp {
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         let data_dir = self.cfg_data_dir.read(cx).value().trim().to_string();
+        let quota_raw = self.cfg_quota_gb.read(cx).value().trim().to_string();
         let mode_raw = self.cfg_mode.read(cx).value().trim().to_lowercase();
         let port_raw = self.cfg_port.read(cx).value().trim().to_string();
         let public_ip = self.cfg_public_ip.read(cx).value().trim().to_string();
@@ -904,15 +927,26 @@ impl DesktopApp {
                 return;
             }
         };
+        let quota_gb: f64 = match quota_raw.parse() {
+            Ok(value) if value >= 1.0 => value,
+            _ => {
+                self.append_log(&format!(
+                    "设置失败：存储配额必须是 ≥1 的数字（GiB），收到 {quota_raw:?}"
+                ));
+                cx.notify();
+                return;
+            }
+        };
         let mut next = self.config.clone();
         next.identity.data_dir = PathBuf::from(data_dir);
+        next.network.quota_bytes = (quota_gb * 1024.0 * 1024.0 * 1024.0).round() as u64;
         next.network.mode = mode;
         next.network.port = port;
         next.network.public_ip = public_ip;
         next.network.bootstraps = bootstraps;
         next.tasks.upload_targets = upload_targets;
         next.volunteer.display_name = volunteer_name;
-        next.volunteer.consent_attribution = self.cfg_consent;
+        next.volunteer.consent_attribution = self.consent.get();
         next.ui.language = language;
         next.log.level = log_level;
         match next.save(&self.config_path) {
@@ -1012,15 +1046,7 @@ impl DesktopApp {
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child(format!(
-                                "{}  —  {}",
-                                bootstrap_host(addr),
-                                if self.probe_running {
-                                    "检测中…"
-                                } else {
-                                    "未检测"
-                                }
-                            ))
+                            .child(bootstrap_host(addr))
                             .into_any_element(),
                     );
                 }
@@ -1081,16 +1107,6 @@ impl DesktopApp {
                 }
             }
         }
-        if self.probe_running && !self.probe_bootstraps.is_empty() {
-            relay_rows.push(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("正在检测中继连接…")
-                    .into_any_element(),
-            );
-        }
-
         v_flex()
             .flex_1()
             .p_4()
@@ -1103,7 +1119,7 @@ impl DesktopApp {
                     .child(
                         Button::new("dashboard-refresh")
                             .label(if self.probe_running {
-                                "检测中…"
+                                "刷新中…"
                             } else {
                                 "刷新状态"
                             })
@@ -1632,11 +1648,7 @@ impl DesktopApp {
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let config_path = redact_path(&self.config_path);
-        let consent_label = if self.cfg_consent {
-            "测试署名同意：开（点击切换）"
-        } else {
-            "测试署名同意：关（点击切换）"
-        };
+        let consent_on = self.consent.get();
         v_flex()
             .flex_1()
             .p_4()
@@ -1656,6 +1668,11 @@ impl DesktopApp {
                             .child(Self::settings_field(
                                 "数据目录 identity.data_dir",
                                 &self.cfg_data_dir,
+                                muted,
+                            ))
+                            .child(Self::settings_field(
+                                "存储配额 network.quota_bytes（GiB，至少 1；relay 不存书）",
+                                &self.cfg_quota_gb,
                                 muted,
                             ))
                             .child(Self::settings_field(
@@ -1704,13 +1721,33 @@ impl DesktopApp {
                                 muted,
                             ))
                             .child(
-                                Button::new("toggle-consent")
-                                    .label(consent_label)
-                                    .outline()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cfg_consent = !this.cfg_consent;
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child({
+                                        let consent_state = self.consent.clone();
+                                        Switch::new("volunteer-consent")
+                                            .checked(consent_on)
+                                            .label("同意在测试历史中署名（显示名 + PeerId）")
+                                            .on_change(move |checked, _window, cx| {
+                                                consent_state.set(*checked);
+                                                cx.refresh_windows();
+                                            })
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if consent_on {
+                                                cx.theme().success
+                                            } else {
+                                                muted
+                                            })
+                                            .child(if consent_on {
+                                                "当前：已开启"
+                                            } else {
+                                                "当前：已关闭"
+                                            }),
+                                    ),
                             ),
                     ),
             )

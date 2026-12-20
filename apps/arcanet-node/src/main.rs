@@ -3,7 +3,6 @@ mod import;
 use anyhow::{bail, Context, Result};
 use arcanet_config::{Config, NodeMode};
 use arcanet_core::ManifestEnvelope;
-use arcanet_p2p::manifest_store::ManifestStore;
 use arcanet_p2p::{
     DownloadByMd5Options, DownloadOptions, ManifestPaths, PeerTask, ProbeOptions, RebalanceOptions,
     UploadOptions,
@@ -801,28 +800,27 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
             tracing::info!("配置: {}", config_path.display());
             let keypair =
                 arcanet_p2p::load_or_generate_keypair(&net.data_dir.join("identity.key"))?;
-            let vault = Arc::new(
-                Vault::open(net.data_dir.join("vault"), net.quota_bytes).with_context(|| {
-                    format!("初始化本地分片仓库失败: {}", net.data_dir.display())
-                })?,
-            );
-            let manifest_store = ManifestStore::new(net.data_dir.join("manifest_blobs"));
-            let manifest_dir = net.manifest_dir.clone();
             match net.mode {
                 NodeMode::Relay => {
+                    // Relay mode never opens Vault/manifest storage; its disk only
+                    // holds identity.key and seen_peers.json.
                     arcanet_p2p::run_relay_node(
                         keypair,
                         net.port,
                         net.public_ip,
-                        vault,
-                        manifest_store,
+                        net.data_dir.clone(),
                     )
                     .await?;
                 }
                 NodeMode::Peer => {
+                    let vault = Arc::new(
+                        Vault::open(net.data_dir.join("vault"), net.quota_bytes).with_context(
+                            || format!("初始化本地分片仓库失败: {}", net.data_dir.display()),
+                        )?,
+                    );
                     let manifest_paths = ManifestPaths {
                         store_dir: net.data_dir.join("manifest_blobs"),
-                        manifests_dir: manifest_dir,
+                        manifests_dir: net.manifest_dir.clone(),
                     };
                     arcanet_p2p::run_peer_node(
                         keypair,

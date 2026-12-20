@@ -85,8 +85,8 @@ CLI 临时参数 > 环境变量 > `config.toml` > 内置默认值。
 ### 4. 上传 / 查询 / 下载（M3 CLI）
 
 ```powershell
-# 配置上传目标节点（存储节点 = 本机 + 这些 targets）
-.\arcanet-node.exe config set tasks.upload_targets '["<RELAY1_PEER_ID>", "<RELAY2_PEER_ID>", "<PC_B_PEER_ID>"]'
+# 配置上传目标节点（存储节点 = 本机 + 这些 targets；只能填普通 peer，不能填中继 VPS）
+.\arcanet-node.exe config set tasks.upload_targets '["<PC_B_PEER_ID>", "<PC_C_PEER_ID>", "<PC_D_PEER_ID>"]'
 
 # 上传（一次性任务，完成后退出；manifest 自动保存到 <data_dir>/manifests/<book_id>.json，可另加 --manifest-out）
 .\arcanet-node.exe upload D:\test\sample.bin --title "Sample" --author "ArcaNet"
@@ -140,7 +140,7 @@ cargo build --release -p arcanet-desktop
 - **获取 / 下载**：输入 `md5:<32hex>` 或 manifest 路径，输出路径可留空（默认 `<data_dir>/downloads/`）
 - **上传 / 分享**：上传本地文件（目标节点来自 `tasks.upload_targets`），以及导入 ATor/Anna's Archive 数据包（可选 metadata 与 `--share`）
 - **网络维护**：Rebalance 预览 / 执行（配合 Rebalance 复制加密 Manifest）
-- **设置**：编辑并保存 `config.toml` 中的数据目录、网络模式/端口/引导地址、上传目标、志愿者署名、界面语言与日志级别
+- **设置**：编辑并保存 `config.toml` 中的数据目录、存储配额（≥1 GiB）、网络模式/端口/引导地址、上传目标、志愿者署名（开关 + 当前状态文字）、界面语言与日志级别
 - **诊断 / 日志**：显示配置与数据目录，运行 `diagnostics` 导出诊断 JSON 到日志区
 
 ## 命令行与配置
@@ -167,11 +167,11 @@ cargo build --release -p arcanet-desktop
 | --- | --- |
 | `identity.data_dir` | 数据目录（`identity.key`、`vault/`、`manifests/`） |
 | `network.mode` | `peer` 或 `relay` |
-| `network.port` / `network.quota_bytes` | 监听端口 / Vault 配额（默认 5 GiB） |
+| `network.port` / `network.quota_bytes` | 监听端口 / Vault 配额（默认 5 GiB，最小 1 GiB；relay 模式不存书，磁盘只放 identity.key 与 seen_peers.json） |
 | `network.public_ip` | relay 模式公网 IPv4/IPv6/域名 |
 | `network.bootstraps` | peer 模式引导/中继 Multiaddr 列表 |
 | `network.dial_peer` | peer 模式经中继主动拨号目标 |
-| `tasks.upload_targets` | 默认上传存储节点 PeerId 列表 |
+| `tasks.upload_targets` | 默认上传存储节点 PeerId 列表（仅普通 peer；中继节点会被自动排除并拒绝存储请求） |
 | `tasks.manifest_dir` | 相对 `data_dir` 的 manifest 目录（默认 `manifests`） |
 | `api.bind` / `ui.language` / `ui.theme` | 本地 API（未来 WebUI）与界面设置 |
 | `volunteer.display_name` / `volunteer.consent_attribution` | 志愿者测试署名显示名（可化名）与署名同意开关 |

@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 
 pub const CONFIG_VERSION: u32 = 1;
 pub const DEFAULT_QUOTA_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Minimum allowed storage quota (relay nodes store no book data; disk cap
+/// may be as small as 1 GiB on small VPS instances).
+pub const MIN_QUOTA_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_PORT: u16 = 4001;
 pub const DEFAULT_DATA_DIR: &str = "./arcanet-data";
 pub const DEFAULT_MANIFEST_DIR: &str = "manifests";
@@ -245,6 +248,11 @@ impl Config {
         }
         if self.network.port == 0 {
             return Err(ConfigError::Invalid("network.port must be non-zero".into()));
+        }
+        if self.network.quota_bytes < MIN_QUOTA_BYTES {
+            return Err(ConfigError::Invalid(format!(
+                "network.quota_bytes must be at least 1 GiB ({MIN_QUOTA_BYTES} bytes)"
+            )));
         }
         if self.api.bind.parse::<SocketAddr>().is_err() {
             return Err(ConfigError::Invalid(format!(
