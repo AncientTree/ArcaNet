@@ -13,7 +13,7 @@
 
 ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。它以一个纯守护进程二进制运行，同时支持公网 VPS 中继节点与家用宽带对等节点，通过 Circuit Relay v2 + DCUtR 实现跨 NAT 的节点互联。
 
-> **当前状态**：已发布 `v0.2.0-alpha`（M1 多点在线 + M2 分片存储与 P2P 传输）；当前 `master` 正在开发 M3（统一配置、Canonical 编码 v1、迁移导入基础），随后进行 M4（托盘与 WebUI）与 M5（FTS5 索引与检索）。详见[路线图](#路线图)与 [`docs/后续策划-统一配置与迁移检索.md`](docs/后续策划-统一配置与迁移检索.md)。
+> **当前状态**：已发布 `v0.2.0-alpha`（M1 多点在线 + M2 分片存储与 P2P 传输）；当前 `master` 正在开发 M3（统一配置、Canonical 编码 v1、迁移导入、**MD5 能力寻址下载**），随后进行 M4（桌面 UI 与设置）。原 M5 内置全局检索已**取消**，改为外部检索工具（如 Swarmholler）桥接。详见[路线图](#路线图)与 [`docs/后续策划-统一配置与迁移检索.md`](docs/后续策划-统一配置与迁移检索.md)。
 
 ## 特性
 
@@ -29,6 +29,7 @@ ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。�
 - **分片 P2P 传输**：`/arcanet/chunk/0.1.0`（CBOR，16 MiB 帧上限）；按条带 K 片重组，容忍任意 2 节点离线
 - **Canonical 编码 v1（M3，开发中）**：确定性加密（key/nonce 由 `book_id` 派生）、`4 KiB~256 KiB` 自适应分片、`ManifestEnvelope`（`manifest_id = BLAKE3(canonical core)`）
 - **统一配置（M3，开发中）**：CLI 与 WebUI 共用 `config.toml`，`run/upload/download/lookup/config` 子命令，不再重复输入大量参数
+- **MD5 能力寻址（M3，开发中）**：上传/导入时生成并复制加密 Manifest（`AMF1` blob，密钥由 MD5 离线派生），存储节点只见 lookup_key 与密文；`download md5:<32hex>` 通过 peers/DHT provider 取回并解密 Manifest 后拉取分片，最后校验文件 MD5
 
 ## 下载安装
 
@@ -92,9 +93,31 @@ CLI 临时参数 > 环境变量 > `config.toml` > 内置默认值。
 # 按 md5 / aacid / book_id 在本地 manifest 库精确查询
 .\arcanet-node.exe lookup md5:<32位md5>
 
-# 下载并还原（manifest 路径可取自本地 manifests 目录或从上传方复制）
+# 只凭 MD5 从网络自动获取加密 Manifest 并下载（无需手工传 manifest 文件）
+.\arcanet-node.exe download md5:<32位md5> --output D:\test\restored.bin
+
+# 也可以继续直接按 manifest 文件下载
 .\arcanet-node.exe download D:\arcanet-data\manifests\<book_id>.json --output D:\test\restored.bin
 ```
+
+### 配合 Swarmholler 等外部检索工具
+
+ArcaNet 不再内置书名/作者全局检索。使用 [Swarmholler](https://github.com/emberian/swarmholler) 等外部目录搜索后，
+只需要结果 JSON 中的 `md5` 字段（32 位十六进制）：
+
+```powershell
+# 在 Swarmholler 中搜索并拿到带 md5 的结果（没有 md5 的结果无法直接走此路径）
+.\swarmholler --json --title "..."   # 取结果里的 "md5"
+
+# 交给 ArcaNet；仅当该确切文件已被导入 ArcaNet 且节点在线时才能成功
+.\arcanet-node.exe download md5:<结果中的 md5> --output D:\test\book.pdf
+```
+
+注意：
+
+- MD5 标识**具体文件字节**，不是跨库书号；同书不同扫描/格式/打包方式的 MD5 不同。没有通用书号能同时覆盖国外库与读秀库。
+- Swarmholler 的 `md5_reported`、`md5_candidates` / `sha*_candidates`、`source_id`、`btih` 等不是 ArcaNet 的 Manifest 键，桥接时只取确认的 `md5`。
+- 上传/导入后的节点会自动发布并复制加密 Manifest；已有本地库的节点升级后重启会自动生成并公告本地 Manifest，运行一次 `rebalance` 可把 Manifest 一并复制到其他存储节点。
 
 > 完整四节点联调步骤见 [`docs/M2-四节点分片传输调试文档.md`](docs/M2-四节点分片传输调试文档.md)（其中命令行示例为 v0.2.0-alpha 旧版参数式用法，改 config 后仅需把对应值写入 `config.toml` 并调用 `run/upload/download`）。
 
@@ -107,7 +130,7 @@ CLI 临时参数 > 环境变量 > `config.toml` > 内置默认值。
 | `arcanet-node config get <key>` / `set <key> <value>` | 读写配置项 |
 | `arcanet-node run` | 启动节点守护进程（读取 `network.mode`：`peer` / `relay`） |
 | `arcanet-node upload <FILE> [--title T] [--author A] [--manifest-out P] [--target PEER]...` | 编码并分发文件，结束后退出 |
-| `arcanet-node download <MANIFEST> --output <FILE>` | 拉取分片并还原，结束后退出 |
+| `arcanet-node download <MANIFEST\|md5:HEX> --output <FILE>` | 按 manifest 文件或 `md5:<32hex>`（经网络解析加密 Manifest）拉取分片并还原，结束后退出 |
 | `arcanet-node lookup <md5:...\|aacid:...\|book:...>` | 在本地 manifest 库精确查询 |
 | `arcanet-node list [--missing-title] [--filter 文本] [--json]` | 列出本地 manifest 库中的书名/作者/size/md5/book_id（按标题排序；`--json` 输出 JSON Lines） |
 | `arcanet-node import <PACK_DIR\|FILE> [--metadata <FILE_OR_DIR>]... [--max-file-size N] [--dry-run] [--share]` | 导入 ATor/AA `upload_files` 数据包到本地规范存储；`--metadata` 自动识别 `upload_files`/`upload_records`/`duxiu_records`（恢复标题/作者/原始路径并校验 md5）；`--share` 导入后立即联网按节点分散分片 |
@@ -163,9 +186,9 @@ cargo build --release
 | --- | --- | --- | --- |
 | **M1** | 多点在线与内网穿透 | 中继、DCUtR、四节点联调 | ✅ 已发布 `v0.1.0-alpha` |
 | **M2** | 分片存储与 P2P 传输 | 加密、RS 纠删码、Vault、分片上传下载 | ✅ 已发布 `v0.2.0-alpha` |
-| **M3** | 统一配置 + 规范编码 v1 + 迁移导入 | `config.toml`、Canonical Profile v1、ATor 数据包 `import`、md5/aacid 精确查询下载 | 🚧 开发中 |
-| **M4** | 托盘与 WebUI（先于索引） | Axum API/SSE、`rust-embed` 前端、托盘、设置页共用 config、精确查询下载、多语言 | 计划中 |
-| **M5** | SQLite FTS5 索引与检索 | AAC 元数据导入、全文/别名检索、接入 UI/CLI | 计划中 |
+| **M3** | 统一配置 + 规范编码 v1 + 迁移导入 | `config.toml`、Canonical Profile v1、ATor 数据包 `import`、md5 能力寻址下载与加密 Manifest 复制 | 🚧 开发中 |
+| **M4** | 桌面 UI（GPUI Kit） | 设置页共用 config、本地书目、粘贴 md5 下载、托盘/单实例、志愿者引导 | 开发中 |
+| **M5** | 外部检索桥接（原内置 FTS5 索引已取消） | 使用 Swarmholler 等外部工具检索，取其确认的 `md5` 调用 `download md5:<hex>`；ArcaNet 专注哈希寻址的 P2P 存储与分发；本地 `list`/Library 仅管理本机书目 | 调整后方案 |
 
 ## 项目结构
 

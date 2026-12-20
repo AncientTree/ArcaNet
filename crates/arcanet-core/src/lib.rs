@@ -1,12 +1,19 @@
 //! ArcaNet core primitives: deterministic encryption, adaptive Reed-Solomon
 //! erasure coding, canonical manifests and the payment provider interface.
 
+pub mod alias;
 pub mod crypto;
 pub mod erasure;
 pub mod manifest;
 pub mod payment;
 pub mod protocol;
 
+pub use alias::{
+    derive_md5_keys, hex_lower, lookup_key_hex_for_md5, manifest_has_md5, md5_hex, normalize_md5,
+    open_manifest_blob, parse_md5, seal_manifest_blob, Md5LookupKeys, SealedManifestBlob,
+    MANIFEST_BLOB_MAGIC, MANIFEST_BLOB_NONCE_LEN, MAX_MANIFEST_BLOB_BYTES, MD5_LOOKUP_CONTEXT,
+    MD5_MANIFEST_KEY_CONTEXT,
+};
 pub use erasure::{decode_book, encode_book, Chunk, EncodedBook};
 pub use manifest::{
     canonical_shard_size, canonical_stripe_size, chunk_id_of, is_valid_chunk_id, BookMetadata,
@@ -22,6 +29,10 @@ pub use protocol::ChunkRequest;
 pub enum CoreError {
     #[error("invalid manifest: {0}")]
     InvalidManifest(String),
+    #[error("invalid hash alias: {0}")]
+    InvalidAlias(String),
+    #[error("random source error: {0}")]
+    Random(String),
     #[error("manifest JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("encryption failed")]

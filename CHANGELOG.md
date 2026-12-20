@@ -31,6 +31,12 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
   - 分片放置 `placement`：`BLAKE3(book_id || stripe_index || peer_id)` 排名选 4 个不同节点，每节点每条纹带最多 1 片；在线节点不足 4 个时拒绝分散
   - Kademlia Provider：分片写入/启动时 `start_providing`，删除时 `stop_providing`；下载在所有已连接节点都未命中时通过 `get_providers` 查找并拨号持有者
   - `upload` 改用确定性放置并要求 ≥4 个存储节点（本机 + 3 个在线节点），只把本机份额写入 Vault
+  - **MD5 能力寻址（可取消内置全局检索）**：
+    - `arcanet-core`：MD5 归一化与离线派生 `lookup_key`/`manifest_key`；`AMF1` 加密 Manifest blob（每次随机 nonce；AEAD 认证）
+    - `/arcanet/chunk/0.1.0` 新增 `GetManifest` / `PutManifest` 及对应响应，Manifest blob 存独立 `manifest_blobs/<lookup_key>`（上限 8 MiB，不占用 Vault 哈希校验与 DHT Record 体积）
+    - `download md5:<32hex> --output <FILE>`：本地 Manifest 命中则直接下载；否则向已连接节点与 Kademlia provider 查询并取回加密 Manifest，解密校验 `metadata.md5` 后复用现有分片下载；最终校验 `md5(plaintext)`；恶意/损坏 Manifest 自动拉黑该节点换源；无节点/离线给出明确提示
+    - 上传完成后生成加密 Manifest 并复制到全部存储节点；`rebalance` 在分散分片时同步复制 Manifest；节点启动连接后自动为本地已有 Manifest 生成缺失 blob 并公告 provider
+    - `duxiu_records` 元数据仅作可选本地导入信息，不参与 MD5 寻址；MD5 以导入文件实际字节为准（区分 ZIP 容器 md5 与单文件 md5）
 - `crates/arcanet-node/src/import.rs`：AAC 数据包解包/导入协议与魔数类型提示
 - 文档：新增 `docs/开发日志.md`（数据包格式、解包方式、实测结果）
 
@@ -39,12 +45,19 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
 - 上传/下载使用 v2 `ManifestEnvelope`（`core` + `manifest_id` + `metadata`），下载时校验 `manifest_id`
 - `encode_book` 改为确定性编码并返回 md5/sha256；移除随机 key/nonce 与旧 `Manifest` 结构
 - 文档：新增 `docs/后续策划-统一配置与迁移检索.md`；README 改为 config 驱动 CLI
+- 路线图调整：取消内置全局 FTS5/AAC 检索索引（原 M5），改用 Swarmholler 等外部检索工具；ArcaNet 仅接收其确认的 `md5` 并通过能力寻址下载
 
 ### Remaining for M3
 
 - 大文件流式编码（当前整文件内存编码，`import` 默认跳过 >32 MiB 文件）
 - 下载缓存/断点续传与更完善的传输可靠性
 - `import` 结果向网络推送/播种（`import --upload`）与 PackIndex 索引表
+- 本地 API `POST /api/v1/fetch` 与 daemon 任务通道整合（需 GUI/API 进程内任务队列）
+
+### Tests
+
+- `arcanet-core` 29 项、`arcanet-p2p` 9 项单元测试通过（含 MD5 派生、Manifest blob 加解密/篡改/错 md5、chunk 协议 Manifest 消息、ManifestStore）
+- 本地 4 节点端到端：上传 120 KiB 文件 → 4 分片分布于 A/B/两个 relay → 停止 B → 新节点 C 仅凭 `md5:<hex>` 经网络取回并解密 Manifest、从 relay 拉取 2 片还原 → 文件字节与 MD5 完全一致；A/B/r1/r2/C 均持有本地加密 Manifest blob
 
 ## [0.2.0-alpha] - 2026-12-19
 

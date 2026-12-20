@@ -32,6 +32,21 @@ pub enum ChunkProtocolRequest {
         #[serde(with = "serde_bytes")]
         voucher: Vec<u8>,
     },
+    /// Fetch the encrypted manifest blob for a hash alias lookup key.
+    GetManifest {
+        /// 64-char lowercase hex of the derived lookup key.
+        lookup_key: String,
+        #[serde(with = "serde_bytes")]
+        voucher: Vec<u8>,
+    },
+    /// Replicate an encrypted manifest blob to a remote peer.
+    PutManifest {
+        lookup_key: String,
+        #[serde(with = "serde_bytes")]
+        blob: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        voucher: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +61,17 @@ pub enum ChunkProtocolResponse {
     },
     NotFound {
         chunk_id: String,
+    },
+    ManifestBlob {
+        lookup_key: String,
+        #[serde(with = "serde_bytes")]
+        blob: Vec<u8>,
+    },
+    ManifestStored {
+        lookup_key: String,
+    },
+    ManifestNotFound {
+        lookup_key: String,
     },
     Error {
         message: String,
@@ -262,6 +288,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(decoded, response);
+    }
+
+    #[tokio::test]
+    async fn manifest_requests_and_responses_roundtrip() {
+        let mut codec = ChunkCodec::new();
+        let protocol = StreamProtocol::new(CHUNK_PROTOCOL);
+        let lookup_key = "a".repeat(64);
+        let request = ChunkProtocolRequest::GetManifest {
+            lookup_key: lookup_key.clone(),
+            voucher: Vec::new(),
+        };
+        let mut writer = Cursor::new(Vec::new());
+        codec
+            .write_request(&protocol, &mut writer, request.clone())
+            .await
+            .unwrap();
+        let decoded = codec
+            .read_request(&protocol, &mut Cursor::new(writer.into_inner()))
+            .await
+            .unwrap();
+        assert_eq!(decoded, request);
+
+        let blob = pseudo_random(4096);
+        let response = ChunkProtocolResponse::ManifestBlob {
+            lookup_key: lookup_key.clone(),
+            blob: blob.clone(),
+        };
+        let mut writer = Cursor::new(Vec::new());
+        codec
+            .write_response(&protocol, &mut writer, response.clone())
+            .await
+            .unwrap();
+        let decoded = codec
+            .read_response(&protocol, &mut Cursor::new(writer.into_inner()))
+            .await
+            .unwrap();
+        assert_eq!(decoded, response);
+
+        let put = ChunkProtocolRequest::PutManifest {
+            lookup_key,
+            blob,
+            voucher: vec![1, 2, 3],
+        };
+        let mut writer = Cursor::new(Vec::new());
+        codec
+            .write_request(&protocol, &mut writer, put.clone())
+            .await
+            .unwrap();
+        let decoded = codec
+            .read_request(&protocol, &mut Cursor::new(writer.into_inner()))
+            .await
+            .unwrap();
+        assert_eq!(decoded, put);
     }
 
     #[tokio::test]

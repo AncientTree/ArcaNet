@@ -1,9 +1,11 @@
 pub mod chunk;
+pub mod manifest_store;
 pub mod placement;
 
 use anyhow::{bail, Context, Result};
 use arcanet_core::{
-    chunk_id_of, decode_book, encode_book, BookMetadata, Chunk, ChunkRequest, CoreManifest,
+    chunk_id_of, decode_book, encode_book, lookup_key_hex_for_md5, md5_hex, normalize_md5,
+    open_manifest_blob, seal_manifest_blob, BookMetadata, Chunk, ChunkRequest, CoreManifest,
     ManifestEnvelope, PaymentProvider, ZeroCostPaymentProvider,
 };
 use arcanet_storage::Vault;
@@ -18,6 +20,7 @@ use libp2p::{
     swarm::{dial_opts::DialOpts, NetworkBehaviour, Swarm, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
 };
+use manifest_store::ManifestStore;
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -49,6 +52,12 @@ const MAX_ATTEMPTS: u32 = 30;
 const MAX_INFLIGHT_FETCH: usize = 16;
 /// Abort a download if no new chunk has been collected for this long.
 const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// Retry manifest requests to a peer after this long.
+const MANIFEST_REQUEST_RETRY: Duration = Duration::from_secs(5);
+/// Abort MD5 manifest resolution when no provider answers in this window.
+const MANIFEST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Repeat DHT provider lookup while resolving a manifest.
+const MANIFEST_PROVIDER_RETRY: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct UploadOptions {
@@ -68,6 +77,20 @@ pub struct DownloadOptions {
     pub output: PathBuf,
 }
 
+/// Resolve a manifest from its MD5 alias via the network, then download.
+#[derive(Debug, Clone)]
+pub struct DownloadByMd5Options {
+    pub md5: String,
+    pub output: PathBuf,
+}
+
+/// Local directories used for encrypted manifest blobs and plain manifests.
+#[derive(Debug, Clone)]
+pub struct ManifestPaths {
+    pub store_dir: PathBuf,
+    pub manifests_dir: PathBuf,
+}
+
 #[derive(Debug, Clone)]
 pub struct RebalanceOptions {
     pub manifests_dir: PathBuf,
@@ -79,6 +102,7 @@ pub struct RebalanceOptions {
 pub enum PeerTask {
     Upload(UploadOptions),
     Download(DownloadOptions),
+    DownloadByMd5(DownloadByMd5Options),
     Rebalance(RebalanceOptions),
 }
 
@@ -131,6 +155,71 @@ fn announce_vault_chunks(
     ids.len()
 }
 
+fn announce_manifest(kad: &mut kad::Behaviour<kad::store::MemoryStore>, lookup_key: &str) {
+    let key = kad::RecordKey::new(&lookup_key.as_bytes());
+    if let Err(e) = kad.start_providing(key) {
+        warn!("[Manifest] 公告 {} 失败: {}", short_id(lookup_key), e);
+    }
+}
+
+fn announce_stored_manifests(
+    kad: &mut kad::Behaviour<kad::store::MemoryStore>,
+    store: &ManifestStore,
+) -> usize {
+    let Ok(keys) = store.lookup_keys() else {
+        return 0;
+    };
+    for key in &keys {
+        announce_manifest(kad, key);
+    }
+    keys.len()
+}
+
+/// Scan local manifests and make sure each MD5 manifest has a locally stored
+/// encrypted blob and a DHT provider announcement.
+fn publish_local_manifests(
+    manifest_dir: &Path,
+    store: &ManifestStore,
+    kad: &mut kad::Behaviour<kad::store::MemoryStore>,
+) -> usize {
+    let Ok(rd) = fs::read_dir(manifest_dir) else {
+        return 0;
+    };
+    let mut published = 0usize;
+    for entry in rd.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(json) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(envelope) = ManifestEnvelope::from_json(&json) else {
+            continue;
+        };
+        if envelope.metadata.md5.is_none() {
+            continue;
+        }
+        let Ok(sealed) = seal_manifest_blob(&envelope) else {
+            warn!("[Manifest] 加密 {} 的 Manifest 失败", path.display());
+            continue;
+        };
+        if !store.contains(&sealed.lookup_key).unwrap_or(false) {
+            if let Err(e) = store.put(&sealed.lookup_key, &sealed.blob) {
+                warn!(
+                    "[Manifest] 存储 {} 的加密 Manifest 失败: {}",
+                    short_id(&sealed.lookup_key),
+                    e
+                );
+                continue;
+            }
+        }
+        announce_manifest(kad, &sealed.lookup_key);
+        published += 1;
+    }
+    published
+}
+
 /// 1. 公网 VPS 引导 + 中继节点行为
 #[derive(NetworkBehaviour)]
 pub struct RelayBehaviour {
@@ -142,9 +231,10 @@ pub struct RelayBehaviour {
     pub chunk: ChunkBehaviour,
 }
 
-/// Serves a chunk protocol request from the local vault.
+/// Serves a chunk protocol request from the local vault and manifest blob store.
 fn handle_chunk_request(
     vault: &Vault,
+    manifests: &ManifestStore,
     peer: PeerId,
     request: ChunkProtocolRequest,
 ) -> ChunkProtocolResponse {
@@ -210,6 +300,65 @@ fn handle_chunk_request(
                 }
             }
         },
+        ChunkProtocolRequest::GetManifest {
+            lookup_key,
+            voucher: _,
+        } => match manifests.get(&lookup_key) {
+            Ok(Some(blob)) => {
+                info!(
+                    "[Manifest] 发送加密 Manifest {} ({} 字节) -> {}",
+                    short_id(&lookup_key),
+                    blob.len(),
+                    peer
+                );
+                ChunkProtocolResponse::ManifestBlob { lookup_key, blob }
+            }
+            Ok(None) => {
+                info!(
+                    "[Manifest] 未找到加密 Manifest {} (请求方 {})",
+                    short_id(&lookup_key),
+                    peer
+                );
+                ChunkProtocolResponse::ManifestNotFound { lookup_key }
+            }
+            Err(e) => {
+                warn!(
+                    "[Manifest] 读取加密 Manifest {} 失败 (请求方 {}): {}",
+                    short_id(&lookup_key),
+                    peer,
+                    e
+                );
+                ChunkProtocolResponse::Error {
+                    message: e.to_string(),
+                }
+            }
+        },
+        ChunkProtocolRequest::PutManifest {
+            lookup_key,
+            blob,
+            voucher: _,
+        } => match manifests.put(&lookup_key, &blob) {
+            Ok(()) => {
+                info!(
+                    "[Manifest] 已存储加密 Manifest {} ({} 字节) <- {}",
+                    short_id(&lookup_key),
+                    blob.len(),
+                    peer
+                );
+                ChunkProtocolResponse::ManifestStored { lookup_key }
+            }
+            Err(e) => {
+                warn!(
+                    "[Manifest] 存储加密 Manifest {} 失败 (来自 {}): {}",
+                    short_id(&lookup_key),
+                    peer,
+                    e
+                );
+                ChunkProtocolResponse::Error {
+                    message: e.to_string(),
+                }
+            }
+        },
     }
 }
 
@@ -220,6 +369,17 @@ fn response_summary(response: &ChunkProtocolResponse) -> String {
         }
         ChunkProtocolResponse::Stored { chunk_id } => format!("Stored({})", short_id(chunk_id)),
         ChunkProtocolResponse::NotFound { chunk_id } => format!("NotFound({})", short_id(chunk_id)),
+        ChunkProtocolResponse::ManifestBlob { lookup_key, blob } => format!(
+            "ManifestBlob({}, {} bytes)",
+            short_id(lookup_key),
+            blob.len()
+        ),
+        ChunkProtocolResponse::ManifestStored { lookup_key } => {
+            format!("ManifestStored({})", short_id(lookup_key))
+        }
+        ChunkProtocolResponse::ManifestNotFound { lookup_key } => {
+            format!("ManifestNotFound({})", short_id(lookup_key))
+        }
         ChunkProtocolResponse::Error { message } => format!("Error({message})"),
     }
 }
@@ -229,6 +389,7 @@ pub async fn run_relay_node(
     port: u16,
     public_ip: Option<String>,
     vault: Arc<Vault>,
+    manifest_store: ManifestStore,
 ) -> Result<()> {
     let local_peer_id = PeerId::from(keypair.public());
     info!("=== ArcaNet Relay/Bootstrap Node ===");
@@ -318,9 +479,16 @@ pub async fn run_relay_node(
                 );
                 if !announced_existing && swarm.connected_peers().next().is_some() {
                     let count = announce_vault_chunks(&mut swarm.behaviour_mut().kademlia, &vault);
+                    let manifest_count = announce_stored_manifests(
+                        &mut swarm.behaviour_mut().kademlia,
+                        &manifest_store,
+                    );
                     announced_existing = true;
                     if count > 0 {
                         info!("[Provider] 已公告本地 {} 个分片", count);
+                    }
+                    if manifest_count > 0 {
+                        info!("[Provider] 已公告本地 {} 个加密 Manifest", manifest_count);
                     }
                 }
             }
@@ -349,8 +517,16 @@ pub async fn run_relay_node(
                             ChunkProtocolRequest::Put { chunk_id, .. } => Some(chunk_id.clone()),
                             _ => None,
                         };
-                        let response = handle_chunk_request(&vault, peer, request);
+                        let stored_manifest = match &request {
+                            ChunkProtocolRequest::PutManifest { lookup_key, .. } => {
+                                Some(lookup_key.clone())
+                            }
+                            _ => None,
+                        };
+                        let response = handle_chunk_request(&vault, &manifest_store, peer, request);
                         let stored_ok = matches!(response, ChunkProtocolResponse::Stored { .. });
+                        let manifest_ok =
+                            matches!(response, ChunkProtocolResponse::ManifestStored { .. });
                         if let Err(e) = swarm.behaviour_mut().chunk.send_response(channel, response)
                         {
                             warn!(
@@ -362,6 +538,11 @@ pub async fn run_relay_node(
                         if stored_ok {
                             if let Some(chunk_id) = stored_chunk {
                                 announce_chunk(&mut swarm.behaviour_mut().kademlia, &chunk_id);
+                            }
+                        }
+                        if manifest_ok {
+                            if let Some(lookup_key) = stored_manifest {
+                                announce_manifest(&mut swarm.behaviour_mut().kademlia, &lookup_key);
                             }
                         }
                     }
@@ -405,6 +586,10 @@ struct UploadSending {
     pending: HashMap<usize, PendingPut>,
     in_flight: HashMap<OutboundRequestId, usize>,
     total: usize,
+    manifest_targets: Vec<PeerId>,
+    manifest_blob: Option<(String, Vec<u8>)>,
+    manifest_pending: HashMap<PeerId, PendingPut>,
+    manifest_in_flight: HashMap<OutboundRequestId, PeerId>,
 }
 
 struct RebalanceJob {
@@ -417,11 +602,23 @@ struct RebalanceJob {
     size: u64,
 }
 
+struct RebalanceManifestJob {
+    lookup_key: String,
+    target: PeerId,
+    attempts: u32,
+    in_flight: bool,
+    done: bool,
+    failed: bool,
+}
+
 struct RebalanceRun {
     opts: RebalanceOptions,
     initialized: bool,
     jobs: Vec<RebalanceJob>,
     in_flight: HashMap<OutboundRequestId, usize>,
+    manifest_jobs: Vec<RebalanceManifestJob>,
+    manifest_blobs: HashMap<String, Vec<u8>>,
+    manifest_in_flight: HashMap<OutboundRequestId, usize>,
     /// Chunk ids that placement assigns to this node for at least one book;
     /// they must not be deleted even if another book assigns them remotely.
     keep_local: HashSet<String>,
@@ -429,6 +626,20 @@ struct RebalanceRun {
     failed: usize,
     freed_bytes: u64,
     wait_logged: Option<usize>,
+}
+
+struct ManifestResolveRun {
+    opts: DownloadByMd5Options,
+    lookup_key: String,
+    started: Instant,
+    last_provider_query: Option<Instant>,
+    provider_queries: HashSet<kad::QueryId>,
+    providers: HashSet<PeerId>,
+    last_requested: HashMap<PeerId, Instant>,
+    in_flight: HashMap<OutboundRequestId, PeerId>,
+    bad_peers: HashSet<PeerId>,
+    resolved: Option<(ManifestEnvelope, Vec<u8>)>,
+    wait_logged: bool,
 }
 
 struct PendingFetch {
@@ -450,6 +661,8 @@ struct DownloadRun {
     provider_queries: HashMap<kad::QueryId, String>,
     provider_tried_queries: HashSet<String>,
     known_providers: HashMap<String, Vec<PeerId>>,
+    /// Set for downloads resolved from `md5:`; the restored file must match it.
+    expected_md5: Option<String>,
 }
 
 impl DownloadRun {
@@ -479,9 +692,89 @@ impl DownloadRun {
     }
 }
 
+fn download_run_from_envelope(
+    output: PathBuf,
+    envelope: ManifestEnvelope,
+    expected_md5: Option<String>,
+) -> Result<DownloadRun> {
+    let manifest_id = envelope.manifest_id.clone();
+    let manifest = envelope.core;
+    let mut pending = HashMap::new();
+    let mut seen = HashSet::new();
+    for stripe in &manifest.stripes {
+        for id in stripe {
+            if seen.insert(id.clone()) {
+                pending.insert(
+                    id.clone(),
+                    PendingFetch {
+                        attempts: 0,
+                        in_flight: false,
+                        tried: HashSet::new(),
+                    },
+                );
+            }
+        }
+    }
+    let total = pending.len();
+    Ok(DownloadRun {
+        opts: DownloadOptions {
+            manifest: PathBuf::new(),
+            output,
+        },
+        manifest_id,
+        manifest,
+        collected: HashMap::new(),
+        pending,
+        in_flight: HashMap::new(),
+        total,
+        initialized: false,
+        last_progress: Instant::now(),
+        provider_queries: HashMap::new(),
+        provider_tried_queries: HashSet::new(),
+        known_providers: HashMap::new(),
+        expected_md5,
+    })
+}
+
+/// Find a local manifest by normalized MD5 metadata.
+fn find_local_manifest_by_md5(manifest_dir: &Path, md5: &str) -> Option<ManifestEnvelope> {
+    let rd = fs::read_dir(manifest_dir).ok()?;
+    for entry in rd.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(json) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(envelope) = ManifestEnvelope::from_json(&json) else {
+            continue;
+        };
+        if let Some(meta_md5) = envelope.metadata.md5.as_deref() {
+            if normalize_md5(meta_md5).ok().as_deref() == Some(md5) {
+                return Some(envelope);
+            }
+        }
+    }
+    None
+}
+
+fn write_manifest_file(manifest_dir: &Path, envelope: &ManifestEnvelope) -> Result<()> {
+    fs::create_dir_all(manifest_dir)
+        .with_context(|| format!("创建 manifest 目录失败: {}", manifest_dir.display()))?;
+    let path = manifest_dir.join(format!("{}.json", envelope.core.book_id));
+    let json = envelope.to_json()?;
+    fs::write(&path, json).with_context(|| format!("写入 manifest 失败: {}", path.display()))?;
+    Ok(())
+}
+
 enum PeerTaskState {
-    UploadWait { opts: UploadOptions },
+    UploadWait {
+        opts: UploadOptions,
+    },
     Uploading(UploadSending),
+    /// Resolve an encrypted manifest from `md5:` using connected peers/DHT.
+    ResolvingManifest(ManifestResolveRun),
     Downloading(DownloadRun),
     Rebalancing(RebalanceRun),
 }
@@ -508,6 +801,42 @@ fn handle_chunk_response(
     };
     match state {
         PeerTaskState::Uploading(up) => {
+            if let Some(expected_peer) = up.manifest_in_flight.remove(&request_id) {
+                match &response {
+                    ChunkProtocolResponse::ManifestStored { lookup_key } => {
+                        if let Some((expected_key, _)) = &up.manifest_blob {
+                            if lookup_key == expected_key {
+                                up.manifest_pending.remove(&expected_peer);
+                                info!(
+                                    "[Upload] 加密 Manifest {} 已复制到 {}",
+                                    short_id(lookup_key),
+                                    expected_peer
+                                );
+                            } else {
+                                warn!(
+                                    "[Upload] Manifest 响应 key 不匹配: 期望 {} 实际 {}",
+                                    short_id(expected_key),
+                                    short_id(lookup_key)
+                                );
+                                if let Some(p) = up.manifest_pending.get_mut(&expected_peer) {
+                                    p.in_flight = false;
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(p) = up.manifest_pending.get_mut(&expected_peer) {
+                            p.in_flight = false;
+                        }
+                        warn!(
+                            "[Upload] 推送 Manifest 到 {} 失败: {}",
+                            expected_peer,
+                            response_summary(other)
+                        );
+                    }
+                }
+                return;
+            }
             let Some(chunk_idx) = up.in_flight.remove(&request_id) else {
                 warn!("[Chunk] 未知 request_id 的响应 {:?}", request_id);
                 return;
@@ -533,6 +862,59 @@ fn handle_chunk_response(
                         short_id(&expected_id),
                         peer,
                         response_summary(&response)
+                    );
+                }
+            }
+        }
+        PeerTaskState::ResolvingManifest(mr) => {
+            let Some(peer) = mr.in_flight.remove(&request_id) else {
+                warn!("[Manifest] 未知 request_id 的响应 {:?}", request_id);
+                return;
+            };
+            if mr.resolved.is_some() {
+                return;
+            }
+            match response {
+                ChunkProtocolResponse::ManifestBlob { lookup_key, blob } => {
+                    if lookup_key != mr.lookup_key {
+                        warn!(
+                            "[Manifest] 从 {} 收到不匹配的 lookup_key: {} != {}",
+                            peer,
+                            short_id(&lookup_key),
+                            short_id(&mr.lookup_key)
+                        );
+                        mr.bad_peers.insert(peer);
+                        return;
+                    }
+                    match open_manifest_blob(&mr.opts.md5, &blob) {
+                        Ok(envelope) => {
+                            info!(
+                                "[Manifest] 从 {} 获取并解密 Manifest: book_id={} manifest_id={}",
+                                peer, envelope.core.book_id, envelope.manifest_id
+                            );
+                            mr.resolved = Some((envelope, blob));
+                        }
+                        Err(e) => {
+                            warn!(
+                                "[Manifest] 来自 {} 的加密 Manifest 校验失败（疑似投毒，已忽略该节点）: {}",
+                                peer, e
+                            );
+                            mr.bad_peers.insert(peer);
+                        }
+                    }
+                }
+                ChunkProtocolResponse::ManifestNotFound { lookup_key } => {
+                    info!(
+                        "[Manifest] {} 没有加密 Manifest {}",
+                        peer,
+                        short_id(&lookup_key)
+                    );
+                }
+                other => {
+                    warn!(
+                        "[Manifest] 向 {} 请求 Manifest 失败: {}",
+                        peer,
+                        response_summary(&other)
                     );
                 }
             }
@@ -585,6 +967,33 @@ fn handle_chunk_response(
             }
         }
         PeerTaskState::Rebalancing(rb) => {
+            if let Some(job_idx) = rb.manifest_in_flight.remove(&request_id) {
+                let Some(job) = rb.manifest_jobs.get_mut(job_idx) else {
+                    return;
+                };
+                match &response {
+                    ChunkProtocolResponse::ManifestStored { lookup_key }
+                        if lookup_key == &job.lookup_key =>
+                    {
+                        job.done = true;
+                        info!(
+                            "[Rebalance] 加密 Manifest {} 已复制到 {}",
+                            short_id(&job.lookup_key),
+                            peer
+                        );
+                    }
+                    other => {
+                        job.in_flight = false;
+                        warn!(
+                            "[Rebalance] 复制 Manifest {} 到 {} 失败: {}",
+                            short_id(&job.lookup_key),
+                            peer,
+                            response_summary(other)
+                        );
+                    }
+                }
+                return;
+            }
             let Some(job_idx) = rb.in_flight.remove(&request_id) else {
                 warn!("[Rebalance] 未知 request_id 的响应 {:?}", request_id);
                 return;
@@ -628,6 +1037,19 @@ fn handle_outbound_failure(
     };
     match state {
         PeerTaskState::Uploading(up) => {
+            if let Some(expected_peer) = up.manifest_in_flight.remove(&request_id) {
+                if let Some(p) = up.manifest_pending.get_mut(&expected_peer) {
+                    p.in_flight = false;
+                    if fatal {
+                        p.attempts = MAX_ATTEMPTS;
+                    }
+                }
+                warn!(
+                    "[Upload] 推送 Manifest -> {} 失败: {}",
+                    expected_peer, error
+                );
+                return;
+            }
             if let Some(chunk_idx) = up.in_flight.remove(&request_id) {
                 if let Some(p) = up.pending.get_mut(&chunk_idx) {
                     p.in_flight = false;
@@ -640,6 +1062,17 @@ fn handle_outbound_failure(
                     short_id(&up.chunks[chunk_idx].id),
                     peer,
                     error
+                );
+            }
+        }
+        PeerTaskState::ResolvingManifest(mr) => {
+            if let Some(expected_peer) = mr.in_flight.remove(&request_id) {
+                if fatal {
+                    mr.bad_peers.insert(expected_peer);
+                }
+                warn!(
+                    "[Manifest] 请求加密 Manifest <- {} 失败: {}",
+                    expected_peer, error
                 );
             }
         }
@@ -658,6 +1091,16 @@ fn handle_outbound_failure(
             }
         }
         PeerTaskState::Rebalancing(rb) => {
+            if let Some(job_idx) = rb.manifest_in_flight.remove(&request_id) {
+                if let Some(job) = rb.manifest_jobs.get_mut(job_idx) {
+                    job.in_flight = false;
+                    if fatal {
+                        job.attempts = MAX_ATTEMPTS;
+                    }
+                }
+                warn!("[Rebalance] 复制 Manifest -> {} 失败: {}", peer, error);
+                return;
+            }
             if let Some(job_idx) = rb.in_flight.remove(&request_id) {
                 if let Some(job) = rb.jobs.get_mut(job_idx) {
                     job.in_flight = false;
@@ -675,6 +1118,8 @@ fn handle_outbound_failure(
 fn drive_task(
     swarm: &mut Swarm<PeerBehaviour>,
     vault: &Vault,
+    manifest_store: &ManifestStore,
+    manifest_dir: &Path,
     state: &mut PeerTaskState,
     bootstraps: &[Multiaddr],
     peer_rtts: &HashMap<PeerId, Duration>,
@@ -804,6 +1249,9 @@ fn drive_task(
                 remote_count
             );
 
+            let manifest_blob = None;
+            let manifest_targets: Vec<PeerId> =
+                nodes.iter().copied().filter(|p| *p != local).collect();
             *state = PeerTaskState::Uploading(UploadSending {
                 opts: opts.clone(),
                 manifest: encoded.manifest,
@@ -812,17 +1260,77 @@ fn drive_task(
                 pending,
                 in_flight: HashMap::new(),
                 total,
+                manifest_targets,
+                manifest_blob,
+                manifest_pending: HashMap::new(),
+                manifest_in_flight: HashMap::new(),
             });
             Ok(TaskDrive::Continue)
         }
         PeerTaskState::Uploading(up) => {
-            if up.pending.is_empty() {
+            // Phase 1: push all chunks.
+            if !up.pending.is_empty() {
+                if let Some((idx, p)) = up
+                    .pending
+                    .iter()
+                    .find(|(_, p)| !p.in_flight && p.attempts >= MAX_ATTEMPTS)
+                {
+                    let chunk_id = up.chunks[*idx].id.clone();
+                    let peer = p.peer;
+                    let attempts = p.attempts;
+                    bail!(
+                        "分片 {} 推送到 {} 连续失败 {} 次",
+                        short_id(&chunk_id),
+                        peer,
+                        attempts
+                    );
+                }
+
+                let mut to_send: Vec<(usize, PeerId)> = up
+                    .pending
+                    .iter()
+                    .filter(|(_, p)| {
+                        !p.in_flight && p.attempts < MAX_ATTEMPTS && swarm.is_connected(&p.peer)
+                    })
+                    .map(|(idx, p)| (*idx, p.peer))
+                    .collect();
+                to_send.sort_by_key(|(idx, _)| *idx);
+
+                let provider = ZeroCostPaymentProvider;
+                for (idx, peer) in to_send {
+                    let request = ChunkProtocolRequest::Put {
+                        chunk_id: up.chunks[idx].id.clone(),
+                        data: up.chunks[idx].data.clone(),
+                        voucher: provider.authorize(),
+                    };
+                    let request_id = swarm.behaviour_mut().chunk.send_request(&peer, request);
+                    if let Some(p) = up.pending.get_mut(&idx) {
+                        p.in_flight = true;
+                        p.attempts += 1;
+                        let attempts = p.attempts;
+                        up.in_flight.insert(request_id, idx);
+                        info!(
+                            "[Upload] -> {} 发送分片 {} (第 {} 次尝试)",
+                            peer,
+                            short_id(&up.chunks[idx].id),
+                            attempts
+                        );
+                    }
+                }
+                return Ok(TaskDrive::Continue);
+            }
+
+            // Phase 2: seal + publish the encrypted manifest, then replicate it.
+            if up.manifest_blob.is_none() {
                 let manifest_path = up
                     .opts
                     .manifest_out
                     .clone()
                     .unwrap_or_else(|| default_manifest_path(&up.opts.file));
                 let envelope = ManifestEnvelope::new(up.manifest.clone(), up.metadata.clone())?;
+                let sealed = seal_manifest_blob(&envelope)?;
+                manifest_store.put(&sealed.lookup_key, &sealed.blob)?;
+                announce_manifest(&mut swarm.behaviour_mut().kademlia, &sealed.lookup_key);
                 let json = envelope.to_json()?;
                 let write_manifest = |path: &Path| -> Result<()> {
                     if let Some(parent) = path.parent() {
@@ -838,62 +1346,184 @@ fn drive_task(
                     let store_path = store_dir.join(format!("{}.json", up.manifest.book_id));
                     write_manifest(&store_path)?;
                 }
+                for target in &up.manifest_targets {
+                    up.manifest_pending.insert(
+                        *target,
+                        PendingPut {
+                            peer: *target,
+                            attempts: 0,
+                            in_flight: false,
+                        },
+                    );
+                }
                 info!(
-                    "[Upload] 完成: book_id={} manifest_id={} chunks={} manifest={}",
+                    "[Upload] 分片完成，Manifest 已本地发布: book_id={} manifest_id={} lookup_key={} 待复制到 {} 个节点 manifest={}",
                     up.manifest.book_id,
                     envelope.manifest_id,
-                    up.total,
+                    short_id(&sealed.lookup_key),
+                    up.manifest_targets.len(),
                     manifest_path.display()
                 );
-                return Ok(TaskDrive::Finished);
+                up.manifest_blob = Some((sealed.lookup_key, sealed.blob));
             }
 
-            if let Some((idx, p)) = up
-                .pending
+            if let Some((_, p)) = up
+                .manifest_pending
                 .iter()
                 .find(|(_, p)| !p.in_flight && p.attempts >= MAX_ATTEMPTS)
             {
-                let chunk_id = up.chunks[*idx].id.clone();
-                let peer = p.peer;
-                let attempts = p.attempts;
-                bail!(
-                    "分片 {} 推送到 {} 连续失败 {} 次",
-                    short_id(&chunk_id),
-                    peer,
-                    attempts
-                );
+                bail!("加密 Manifest 复制到 {} 连续失败 {} 次", p.peer, p.attempts);
             }
 
-            let mut to_send: Vec<(usize, PeerId)> = up
-                .pending
+            let manifest_to_send: Vec<PeerId> = up
+                .manifest_pending
                 .iter()
                 .filter(|(_, p)| {
                     !p.in_flight && p.attempts < MAX_ATTEMPTS && swarm.is_connected(&p.peer)
                 })
-                .map(|(idx, p)| (*idx, p.peer))
+                .map(|(peer, _)| *peer)
                 .collect();
-            to_send.sort_by_key(|(idx, _)| *idx);
+            if let Some((lookup_key, blob)) = up.manifest_blob.clone() {
+                let provider = ZeroCostPaymentProvider;
+                for peer in manifest_to_send {
+                    let request = ChunkProtocolRequest::PutManifest {
+                        lookup_key: lookup_key.clone(),
+                        blob: blob.clone(),
+                        voucher: provider.authorize(),
+                    };
+                    let request_id = swarm.behaviour_mut().chunk.send_request(&peer, request);
+                    if let Some(p) = up.manifest_pending.get_mut(&peer) {
+                        p.in_flight = true;
+                        p.attempts += 1;
+                        let attempts = p.attempts;
+                        up.manifest_in_flight.insert(request_id, peer);
+                        info!(
+                            "[Upload] -> {} 复制加密 Manifest {} (第 {} 次尝试)",
+                            peer,
+                            short_id(&lookup_key),
+                            attempts
+                        );
+                    }
+                }
+            }
 
-            let provider = ZeroCostPaymentProvider;
-            for (idx, peer) in to_send {
-                let request = ChunkProtocolRequest::Put {
-                    chunk_id: up.chunks[idx].id.clone(),
-                    data: up.chunks[idx].data.clone(),
-                    voucher: provider.authorize(),
-                };
-                let request_id = swarm.behaviour_mut().chunk.send_request(&peer, request);
-                if let Some(p) = up.pending.get_mut(&idx) {
-                    p.in_flight = true;
-                    p.attempts += 1;
-                    let attempts = p.attempts;
-                    up.in_flight.insert(request_id, idx);
+            if up.manifest_pending.is_empty() && up.manifest_in_flight.is_empty() {
+                info!(
+                    "[Upload] 完成: book_id={} chunks={} Manifest 已复制到 {} 个节点",
+                    up.manifest.book_id,
+                    up.total,
+                    up.manifest_targets.len()
+                );
+                return Ok(TaskDrive::Finished);
+            }
+            Ok(TaskDrive::Continue)
+        }
+        PeerTaskState::ResolvingManifest(mr) => {
+            if let Some((envelope, blob)) = mr.resolved.take() {
+                manifest_store.put(&mr.lookup_key, &blob)?;
+                announce_manifest(&mut swarm.behaviour_mut().kademlia, &mr.lookup_key);
+                write_manifest_file(manifest_dir, &envelope)?;
+                info!(
+                    "[Manifest] 已缓存并发布 Manifest: book_id={} manifest_id={} lookup_key={}",
+                    envelope.core.book_id,
+                    envelope.manifest_id,
+                    short_id(&mr.lookup_key)
+                );
+                let output = mr.opts.output.clone();
+                let expected_md5 = mr.opts.md5.clone();
+                let dl = download_run_from_envelope(output, envelope, Some(expected_md5))?;
+                *state = PeerTaskState::Downloading(dl);
+                return Ok(TaskDrive::Continue);
+            }
+
+            if mr.started.elapsed() > MANIFEST_RESOLVE_TIMEOUT {
+                bail!(
+                    "未找到持有 MD5 {} 的加密 Manifest 的节点（该书可能未被导入/发布，或提供方均离线）",
+                    mr.opts.md5
+                );
+            }
+
+            let now = Instant::now();
+            if mr
+                .last_provider_query
+                .is_none_or(|t| now.duration_since(t) >= MANIFEST_PROVIDER_RETRY)
+                && mr.provider_queries.is_empty()
+            {
+                let query_id = swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .get_providers(kad::RecordKey::new(&mr.lookup_key.as_bytes()));
+                mr.provider_queries.insert(query_id);
+                mr.last_provider_query = Some(now);
+                info!(
+                    "[Manifest] 查询加密 Manifest {} 的 provider",
+                    short_id(&mr.lookup_key)
+                );
+            }
+
+            let local = *swarm.local_peer_id();
+            let mut candidates: Vec<PeerId> = swarm
+                .connected_peers()
+                .copied()
+                .filter(|p| *p != local && !mr.bad_peers.contains(p))
+                .collect();
+            candidates.sort_by_key(|p| p.to_string());
+            for provider in &mr.providers {
+                if *provider == local || mr.bad_peers.contains(provider) {
+                    continue;
+                }
+                if !swarm.is_connected(provider) {
+                    let opts = DialOpts::peer_id(*provider)
+                        .addresses(Vec::new())
+                        .extend_addresses_through_behaviour()
+                        .build();
+                    if let Err(e) = swarm.dial(opts) {
+                        warn!("[Manifest] 拨号 provider {} 失败: {}", provider, e);
+                    }
+                }
+                if !candidates.contains(provider) {
+                    candidates.push(*provider);
+                }
+            }
+
+            let mut budget = 8usize.saturating_sub(mr.in_flight.len());
+            if budget > 0 {
+                for peer in candidates {
+                    if budget == 0 {
+                        break;
+                    }
+                    if mr.in_flight.values().any(|p| *p == peer) {
+                        continue;
+                    }
+                    let retry_ok = mr
+                        .last_requested
+                        .get(&peer)
+                        .is_none_or(|t| now.duration_since(*t) >= MANIFEST_REQUEST_RETRY);
+                    if !retry_ok || !swarm.is_connected(&peer) {
+                        continue;
+                    }
+                    let request = ChunkProtocolRequest::GetManifest {
+                        lookup_key: mr.lookup_key.clone(),
+                        voucher: ZeroCostPaymentProvider.authorize(),
+                    };
+                    let request_id = swarm.behaviour_mut().chunk.send_request(&peer, request);
+                    mr.in_flight.insert(request_id, peer);
+                    mr.last_requested.insert(peer, now);
+                    budget -= 1;
                     info!(
-                        "[Upload] -> {} 发送分片 {} (第 {} 次尝试)",
+                        "[Manifest] <- {} 请求加密 Manifest {}",
                         peer,
-                        short_id(&up.chunks[idx].id),
-                        attempts
+                        short_id(&mr.lookup_key)
                     );
                 }
+            }
+
+            if mr.providers.is_empty() && mr.in_flight.is_empty() && !mr.wait_logged {
+                mr.wait_logged = true;
+                info!(
+                    "[Manifest] 暂无已知 provider，等待节点连接后继续查找 {}",
+                    short_id(&mr.lookup_key)
+                );
             }
             Ok(TaskDrive::Continue)
         }
@@ -938,6 +1568,12 @@ fn drive_task(
 
             if dl.pending.is_empty() {
                 let plaintext = decode_book(&dl.manifest, &dl.collected)?;
+                if let Some(expected) = &dl.expected_md5 {
+                    let actual = md5_hex(&plaintext);
+                    if actual != *expected {
+                        bail!("还原文件 MD5 校验失败: 请求 {}，实际 {}", expected, actual);
+                    }
+                }
                 let output = &dl.opts.output;
                 if let Some(parent) = output.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -1133,6 +1769,9 @@ fn drive_task(
                 }
                 let manifest_count = manifest_files.len();
                 let mut jobs_map: HashMap<(String, PeerId), RebalanceJob> = HashMap::new();
+                let mut manifest_jobs_map: HashMap<(String, PeerId), RebalanceManifestJob> =
+                    HashMap::new();
+                let mut manifest_blobs: HashMap<String, Vec<u8>> = HashMap::new();
                 let mut keep_local: HashSet<String> = HashSet::new();
                 for path in manifest_files {
                     let Ok(json) = fs::read_to_string(&path) else {
@@ -1141,6 +1780,40 @@ fn drive_task(
                     let Ok(envelope) = ManifestEnvelope::from_json(&json) else {
                         continue;
                     };
+                    if !rb.opts.dry_run && envelope.metadata.md5.is_some() {
+                        match seal_manifest_blob(&envelope) {
+                            Ok(sealed) => {
+                                if !manifest_blobs.contains_key(&sealed.lookup_key) {
+                                    manifest_store.put(&sealed.lookup_key, &sealed.blob)?;
+                                    announce_manifest(
+                                        &mut swarm.behaviour_mut().kademlia,
+                                        &sealed.lookup_key,
+                                    );
+                                    for target in &nodes {
+                                        if *target == local {
+                                            continue;
+                                        }
+                                        manifest_jobs_map
+                                            .entry((sealed.lookup_key.clone(), *target))
+                                            .or_insert(RebalanceManifestJob {
+                                                lookup_key: sealed.lookup_key.clone(),
+                                                target: *target,
+                                                attempts: 0,
+                                                in_flight: false,
+                                                done: false,
+                                                failed: false,
+                                            });
+                                    }
+                                    manifest_blobs.insert(sealed.lookup_key.clone(), sealed.blob);
+                                }
+                            }
+                            Err(e) => warn!(
+                                "[Rebalance] 加密 {} 的 Manifest 失败: {}",
+                                path.display(),
+                                e
+                            ),
+                        }
+                    }
                     let core = &envelope.core;
                     let shards_per_stripe = core.shards_per_stripe();
                     for (stripe_index, stripe) in core.stripes.iter().enumerate() {
@@ -1191,14 +1864,25 @@ fn drive_task(
                 let unique_sizes: HashMap<&str, u64> =
                     jobs.iter().map(|j| (j.chunk_id.as_str(), j.size)).collect();
                 let total_bytes: u64 = unique_sizes.values().sum();
+                let mut manifest_jobs: Vec<RebalanceManifestJob> =
+                    manifest_jobs_map.into_values().collect();
+                manifest_jobs.sort_by(|a, b| {
+                    a.lookup_key
+                        .cmp(&b.lookup_key)
+                        .then_with(|| a.target.to_string().cmp(&b.target.to_string()))
+                });
+                let manifest_copy_count = manifest_jobs.len();
                 rb.keep_local = keep_local;
                 rb.jobs = jobs;
+                rb.manifest_jobs = manifest_jobs;
+                rb.manifest_blobs = manifest_blobs;
                 rb.initialized = true;
                 info!(
-                    "[Rebalance] 计划: 扫描 {} 个 manifest，需推送 {} 个分片到 {} 个节点，本地预计释放 {} 字节 (dry_run={})",
+                    "[Rebalance] 计划: 扫描 {} 个 manifest，需推送 {} 个分片到 {} 个节点，复制 {} 个加密 Manifest 任务，本地预计释放 {} 字节 (dry_run={})",
                     manifest_count,
                     rb.jobs.len(),
                     nodes.len(),
+                    manifest_copy_count,
                     total_bytes,
                     rb.opts.dry_run
                 );
@@ -1214,6 +1898,11 @@ fn drive_task(
             }
 
             for job in rb.jobs.iter_mut() {
+                if !job.in_flight && !job.done && !job.failed && job.attempts >= MAX_ATTEMPTS {
+                    job.failed = true;
+                }
+            }
+            for job in rb.manifest_jobs.iter_mut() {
                 if !job.in_flight && !job.done && !job.failed && job.attempts >= MAX_ATTEMPTS {
                     job.failed = true;
                 }
@@ -1272,7 +1961,65 @@ fn drive_task(
                 }
             }
 
-            if rb.jobs.iter().all(|job| job.done || job.failed) && rb.in_flight.is_empty() {
+            // Replicate encrypted manifests to the same storage nodes.
+            let mut manifest_budget =
+                MAX_INFLIGHT_FETCH.saturating_sub(rb.in_flight.len() + rb.manifest_in_flight.len());
+            if manifest_budget > 0 {
+                let candidates: Vec<usize> = rb
+                    .manifest_jobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, job)| {
+                        !job.in_flight
+                            && !job.done
+                            && !job.failed
+                            && job.attempts < MAX_ATTEMPTS
+                            && swarm.is_connected(&job.target)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                let provider = ZeroCostPaymentProvider;
+                for idx in candidates {
+                    if manifest_budget == 0 {
+                        break;
+                    }
+                    let (lookup_key, target, attempt) = {
+                        let job = &rb.manifest_jobs[idx];
+                        (job.lookup_key.clone(), job.target, job.attempts + 1)
+                    };
+                    let Some(blob) = rb.manifest_blobs.get(&lookup_key).cloned() else {
+                        rb.manifest_jobs[idx].failed = true;
+                        continue;
+                    };
+                    let request = ChunkProtocolRequest::PutManifest {
+                        lookup_key: lookup_key.clone(),
+                        blob,
+                        voucher: provider.authorize(),
+                    };
+                    let request_id = swarm.behaviour_mut().chunk.send_request(&target, request);
+                    {
+                        let job = &mut rb.manifest_jobs[idx];
+                        job.in_flight = true;
+                        job.attempts = attempt;
+                    }
+                    rb.manifest_in_flight.insert(request_id, idx);
+                    manifest_budget -= 1;
+                    if attempt == 1 || attempt % 5 == 0 {
+                        info!(
+                            "[Rebalance] -> {} 复制加密 Manifest {} (第 {} 次)",
+                            target,
+                            short_id(&lookup_key),
+                            attempt
+                        );
+                    }
+                }
+            }
+
+            let chunks_done =
+                rb.jobs.iter().all(|job| job.done || job.failed) && rb.in_flight.is_empty();
+            let manifests_done = rb.manifest_jobs.iter().all(|job| job.done || job.failed)
+                && rb.manifest_in_flight.is_empty();
+            if chunks_done && manifests_done {
                 let mut pushed_ids: HashSet<String> = HashSet::new();
                 let mut failed_ids: HashSet<String> = HashSet::new();
                 for job in &rb.jobs {
@@ -1298,21 +2045,30 @@ fn drive_task(
                         removed += 1;
                     }
                 }
+                let manifest_failed = rb.manifest_jobs.iter().filter(|j| j.failed).count();
+                let manifest_done = rb.manifest_jobs.iter().filter(|j| j.done).count();
                 rb.freed_bytes = freed;
                 rb.pushed = removed;
                 rb.failed = failed_jobs;
                 info!(
-                    "[Rebalance] 完成: 成功推送并释放本地 {} 个分片（任务 {} 个），失败 {} 个，本地释放 {} 字节；Vault 用量 {} / {} 字节",
+                    "[Rebalance] 完成: 成功推送并释放本地 {} 个分片（任务 {} 个），失败 {} 个，本地释放 {} 字节；加密 Manifest 复制成功 {}/{}，失败 {}；Vault 用量 {} / {} 字节",
                     removed,
                     rb.jobs.len(),
                     failed_jobs,
                     freed,
+                    manifest_done,
+                    rb.manifest_jobs.len(),
+                    manifest_failed,
                     vault.usage_bytes()?,
                     vault.quota_bytes()
                 );
                 println!(
-                    "[Rebalance] 完成: 成功推送并释放本地 {} 个分片，失败 {} 个，本地释放 {} 字节",
-                    removed, failed_jobs, freed
+                    "[Rebalance] 完成: 成功推送并释放本地 {} 个分片，失败 {} 个，本地释放 {} 字节；Manifest 复制成功 {}/{}",
+                    removed,
+                    failed_jobs,
+                    freed,
+                    manifest_done,
+                    rb.manifest_jobs.len()
                 );
                 return Ok(TaskDrive::Finished);
             }
@@ -1327,15 +2083,55 @@ pub async fn run_peer_node(
     bootstraps: Vec<Multiaddr>,
     dial_peer: Option<PeerId>,
     vault: Arc<Vault>,
+    manifest_paths: ManifestPaths,
     task: Option<PeerTask>,
-    exit_after_task: bool,
 ) -> Result<()> {
     let local_peer_id = PeerId::from(keypair.public());
     info!("=== ArcaNet Peer Node ===");
     info!("Local PeerId: {}", local_peer_id);
+    let exit_after_task = task.is_some();
+    let manifest_store = ManifestStore::new(manifest_paths.store_dir);
+    let manifest_dir = manifest_paths.manifests_dir;
 
     let mut task_state: Option<PeerTaskState> = match task {
         Some(PeerTask::Upload(opts)) => Some(PeerTaskState::UploadWait { opts }),
+        Some(PeerTask::DownloadByMd5(opts)) => {
+            let md5 = normalize_md5(&opts.md5)?;
+            let lookup_key = lookup_key_hex_for_md5(&md5)?;
+            if let Some(envelope) = find_local_manifest_by_md5(&manifest_dir, &md5) {
+                info!(
+                    "[Manifest] 本地 manifest 命中 md5={} book_id={}",
+                    md5, envelope.core.book_id
+                );
+                Some(PeerTaskState::Downloading(download_run_from_envelope(
+                    opts.output,
+                    envelope,
+                    Some(md5),
+                )?))
+            } else {
+                info!(
+                    "[Manifest] 本地未找到 md5={}，开始网络解析 lookup_key={}",
+                    md5,
+                    short_id(&lookup_key)
+                );
+                Some(PeerTaskState::ResolvingManifest(ManifestResolveRun {
+                    opts: DownloadByMd5Options {
+                        md5,
+                        output: opts.output,
+                    },
+                    lookup_key,
+                    started: Instant::now(),
+                    last_provider_query: None,
+                    provider_queries: HashSet::new(),
+                    providers: HashSet::new(),
+                    last_requested: HashMap::new(),
+                    in_flight: HashMap::new(),
+                    bad_peers: HashSet::new(),
+                    resolved: None,
+                    wait_logged: false,
+                }))
+            }
+        }
         Some(PeerTask::Download(opts)) => {
             let json = fs::read_to_string(&opts.manifest)
                 .with_context(|| format!("读取 manifest 文件失败: {}", opts.manifest.display()))?;
@@ -1376,6 +2172,7 @@ pub async fn run_peer_node(
                 provider_queries: HashMap::new(),
                 provider_tried_queries: HashSet::new(),
                 known_providers: HashMap::new(),
+                expected_md5: None,
             }))
         }
         Some(PeerTask::Rebalance(opts)) => Some(PeerTaskState::Rebalancing(RebalanceRun {
@@ -1383,6 +2180,9 @@ pub async fn run_peer_node(
             initialized: false,
             jobs: Vec::new(),
             in_flight: HashMap::new(),
+            manifest_jobs: Vec::new(),
+            manifest_blobs: HashMap::new(),
+            manifest_in_flight: HashMap::new(),
             keep_local: HashSet::new(),
             pushed: 0,
             failed: 0,
@@ -1515,9 +2315,17 @@ pub async fn run_peer_node(
                         if !announced_existing && swarm.connected_peers().next().is_some() {
                             let count =
                                 announce_vault_chunks(&mut swarm.behaviour_mut().kademlia, &vault);
+                            let manifest_count = publish_local_manifests(
+                                &manifest_dir,
+                                &manifest_store,
+                                &mut swarm.behaviour_mut().kademlia,
+                            );
                             announced_existing = true;
                             if count > 0 {
                                 info!("[Provider] 已公告本地 {} 个分片", count);
+                            }
+                            if manifest_count > 0 {
+                                info!("[Provider] 已公告本地 {} 个加密 Manifest", manifest_count);
                             }
                         }
                     }
@@ -1548,14 +2356,24 @@ pub async fn run_peer_node(
                                         ChunkProtocolRequest::Put { chunk_id, .. } => Some(chunk_id.clone()),
                                         _ => None,
                                     };
-                                    let response = handle_chunk_request(&vault, peer, request);
+                                    let stored_manifest = match &request {
+                                        ChunkProtocolRequest::PutManifest { lookup_key, .. } => Some(lookup_key.clone()),
+                                        _ => None,
+                                    };
+                                    let response = handle_chunk_request(&vault, &manifest_store, peer, request);
                                     let stored_ok = matches!(response, ChunkProtocolResponse::Stored { .. });
+                                    let manifest_ok = matches!(response, ChunkProtocolResponse::ManifestStored { .. });
                                     if let Err(e) = swarm.behaviour_mut().chunk.send_response(channel, response) {
                                         warn!("[Chunk] 响应发送失败 peer={} err={:?}", peer, response_summary(&e));
                                     }
                                     if stored_ok {
                                         if let Some(chunk_id) = stored_chunk {
                                             announce_chunk(&mut swarm.behaviour_mut().kademlia, &chunk_id);
+                                        }
+                                    }
+                                    if manifest_ok {
+                                        if let Some(lookup_key) = stored_manifest {
+                                            announce_manifest(&mut swarm.behaviour_mut().kademlia, &lookup_key);
                                         }
                                     }
                                 }
@@ -1647,6 +2465,76 @@ pub async fn run_peer_node(
                                     }
                                     _ => {}
                                 }
+                            } else {
+                                let manifest_lookup_key = match task_state.as_mut() {
+                                    Some(PeerTaskState::ResolvingManifest(mr))
+                                        if mr.provider_queries.contains(&id) =>
+                                    {
+                                        Some(mr.lookup_key.clone())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(lookup_key) = manifest_lookup_key {
+                                    match result {
+                                        kad::QueryResult::GetProviders(Ok(
+                                            kad::GetProvidersOk::FoundProviders { providers, .. },
+                                        )) => {
+                                            let providers: Vec<PeerId> = providers.into_iter().collect();
+                                            info!(
+                                                "[Manifest] {} 找到 {} 个 provider",
+                                                short_id(&lookup_key),
+                                                providers.len()
+                                            );
+                                            for peer in &providers {
+                                                if !swarm.is_connected(peer) {
+                                                    let opts = DialOpts::peer_id(*peer)
+                                                        .addresses(Vec::new())
+                                                        .extend_addresses_through_behaviour()
+                                                        .build();
+                                                    if let Err(e) = swarm.dial(opts) {
+                                                        warn!(
+                                                            "[Manifest] 拨号 provider {} 失败: {}",
+                                                            peer, e
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            if let Some(PeerTaskState::ResolvingManifest(mr)) =
+                                                task_state.as_mut()
+                                            {
+                                                for peer in providers {
+                                                    mr.providers.insert(peer);
+                                                }
+                                            }
+                                        }
+                                        kad::QueryResult::GetProviders(Ok(
+                                            kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. },
+                                        )) => {
+                                            if let Some(PeerTaskState::ResolvingManifest(mr)) =
+                                                task_state.as_mut()
+                                            {
+                                                mr.provider_queries.remove(&id);
+                                            }
+                                            info!(
+                                                "[Manifest] {} provider 查询结束",
+                                                short_id(&lookup_key)
+                                            );
+                                        }
+                                        kad::QueryResult::GetProviders(Err(err)) => {
+                                            if let Some(PeerTaskState::ResolvingManifest(mr)) =
+                                                task_state.as_mut()
+                                            {
+                                                mr.provider_queries.remove(&id);
+                                            }
+                                            warn!(
+                                                "[Manifest] {} provider 查询失败: {}",
+                                                short_id(&lookup_key),
+                                                err
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
                     }
                     _ => {}
@@ -1699,7 +2587,15 @@ pub async fn run_peer_node(
             }
             _ = task_tick.tick(), if task_state.is_some() => {
                 if let Some(state) = task_state.as_mut() {
-                    let outcome = drive_task(&mut swarm, &vault, state, &bootstraps, &peer_rtts);
+                    let outcome = drive_task(
+                        &mut swarm,
+                        &vault,
+                        &manifest_store,
+                        &manifest_dir,
+                        state,
+                        &bootstraps,
+                        &peer_rtts,
+                    );
                     match outcome {
                         Ok(TaskDrive::Continue) => {}
                         Ok(TaskDrive::Finished) => {

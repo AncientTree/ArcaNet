@@ -3,7 +3,10 @@ mod import;
 use anyhow::{bail, Context, Result};
 use arcanet_config::{Config, NodeMode};
 use arcanet_core::ManifestEnvelope;
-use arcanet_p2p::{DownloadOptions, PeerTask, RebalanceOptions, UploadOptions};
+use arcanet_p2p::manifest_store::ManifestStore;
+use arcanet_p2p::{
+    DownloadByMd5Options, DownloadOptions, ManifestPaths, PeerTask, RebalanceOptions, UploadOptions,
+};
 use arcanet_storage::Vault;
 use clap::{Args, Parser, Subcommand};
 use libp2p::{Multiaddr, PeerId};
@@ -100,7 +103,7 @@ struct UploadArgs {
 
 #[derive(Args)]
 struct DownloadArgs {
-    /// manifest 文件路径
+    /// manifest 文件路径，或 `md5:<32hex>` 通过 DHT 自动获取加密 Manifest
     manifest: PathBuf,
     /// 还原输出文件路径
     #[arg(long)]
@@ -657,6 +660,10 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                     format!("初始化本地分片仓库失败: {}", net.data_dir.display())
                 })?,
             );
+            let manifest_paths = ManifestPaths {
+                store_dir: net.data_dir.join("manifest_blobs"),
+                manifests_dir: net.manifest_dir.clone(),
+            };
             let task = PeerTask::Rebalance(RebalanceOptions {
                 manifests_dir: net.manifest_dir,
                 dry_run: args.dry_run,
@@ -668,8 +675,8 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                 net.bootstraps,
                 net.dial_peer,
                 vault,
+                manifest_paths,
                 Some(task),
-                true,
             )
             .await?;
         }
@@ -700,6 +707,10 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                 }
                 let keypair =
                     arcanet_p2p::load_or_generate_keypair(&net.data_dir.join("identity.key"))?;
+                let manifest_paths = ManifestPaths {
+                    store_dir: net.data_dir.join("manifest_blobs"),
+                    manifests_dir: net.manifest_dir.clone(),
+                };
                 let task = PeerTask::Rebalance(RebalanceOptions {
                     manifests_dir: net.manifest_dir,
                     dry_run: false,
@@ -711,8 +722,8 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                     net.bootstraps,
                     net.dial_peer,
                     vault,
+                    manifest_paths,
                     Some(task),
-                    true,
                 )
                 .await?;
             }
@@ -727,19 +738,32 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                     format!("初始化本地分片仓库失败: {}", net.data_dir.display())
                 })?,
             );
+            let manifest_store = ManifestStore::new(net.data_dir.join("manifest_blobs"));
+            let manifest_dir = net.manifest_dir.clone();
             match net.mode {
                 NodeMode::Relay => {
-                    arcanet_p2p::run_relay_node(keypair, net.port, net.public_ip, vault).await?;
+                    arcanet_p2p::run_relay_node(
+                        keypair,
+                        net.port,
+                        net.public_ip,
+                        vault,
+                        manifest_store,
+                    )
+                    .await?;
                 }
                 NodeMode::Peer => {
+                    let manifest_paths = ManifestPaths {
+                        store_dir: net.data_dir.join("manifest_blobs"),
+                        manifests_dir: manifest_dir,
+                    };
                     arcanet_p2p::run_peer_node(
                         keypair,
                         net.port,
                         net.bootstraps,
                         net.dial_peer,
                         vault,
+                        manifest_paths,
                         None,
-                        false,
                     )
                     .await?;
                 }
@@ -769,6 +793,10 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                     format!("初始化本地分片仓库失败: {}", net.data_dir.display())
                 })?,
             );
+            let manifest_paths = ManifestPaths {
+                store_dir: net.data_dir.join("manifest_blobs"),
+                manifests_dir: net.manifest_dir.clone(),
+            };
             let task = PeerTask::Upload(UploadOptions {
                 file: args.file,
                 title,
@@ -783,8 +811,8 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                 net.bootstraps,
                 net.dial_peer,
                 vault,
+                manifest_paths,
                 Some(task),
-                true,
             )
             .await?;
         }
@@ -800,18 +828,32 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                     format!("初始化本地分片仓库失败: {}", net.data_dir.display())
                 })?,
             );
-            let task = PeerTask::Download(DownloadOptions {
-                manifest: args.manifest,
-                output: args.output,
-            });
+            let manifest_paths = ManifestPaths {
+                store_dir: net.data_dir.join("manifest_blobs"),
+                manifests_dir: net.manifest_dir.clone(),
+            };
+            let raw = args.manifest.to_string_lossy().trim().to_string();
+            let task = if let Some(rest) = raw.strip_prefix("md5:") {
+                let md5 = arcanet_core::normalize_md5(rest)
+                    .with_context(|| format!("非法 md5 别名: {raw}"))?;
+                PeerTask::DownloadByMd5(DownloadByMd5Options {
+                    md5,
+                    output: args.output,
+                })
+            } else {
+                PeerTask::Download(DownloadOptions {
+                    manifest: args.manifest,
+                    output: args.output,
+                })
+            };
             arcanet_p2p::run_peer_node(
                 keypair,
                 net.port,
                 net.bootstraps,
                 net.dial_peer,
                 vault,
+                manifest_paths,
                 Some(task),
-                true,
             )
             .await?;
         }

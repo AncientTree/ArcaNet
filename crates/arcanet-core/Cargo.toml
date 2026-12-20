@@ -12,6 +12,7 @@ categories = ["cryptography", "data-structures"]
 [dependencies]
 aes-gcm.workspace = true
 blake3.workspace = true
+getrandom.workspace = true
 md-5.workspace = true
 reed-solomon-erasure.workspace = true
 serde.workspace = true
