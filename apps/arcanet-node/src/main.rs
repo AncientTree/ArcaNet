@@ -114,7 +114,7 @@ struct DownloadArgs {
 
 #[derive(Args)]
 struct LookupArgs {
-    /// md5:<32hex> | aacid:<...> | book:<64hex 或 ≥8 位前缀>（也可直接传完整 md5/book_id）
+    /// md5:<32hex> | aacid:<...> | duxiu:<ssid> | book:<64hex 或 ≥8 位前缀>（也可直接传完整 md5/book_id）
     query: String,
     #[command(flatten)]
     overrides: Overrides,
@@ -354,6 +354,7 @@ struct ListEntry {
     author: String,
     size: u64,
     md5: String,
+    duxiu_ssid: String,
     book_id: String,
     manifest_id: String,
     file: String,
@@ -393,13 +394,15 @@ fn list_local(manifest_dir: &Path, args: &ListArgs) -> Result<()> {
             continue;
         }
         let md5 = envelope.metadata.md5.unwrap_or_default();
+        let duxiu_ssid = envelope.metadata.duxiu_ssid.clone().unwrap_or_default();
         if let Some(f) = &filter {
             let haystack = format!(
                 "{}
 {}
 {}
+{}
 {}",
-                title, author, md5, envelope.core.book_id
+                title, author, md5, duxiu_ssid, envelope.core.book_id
             )
             .to_lowercase();
             if !haystack.contains(f) {
@@ -411,6 +414,7 @@ fn list_local(manifest_dir: &Path, args: &ListArgs) -> Result<()> {
             author,
             size: envelope.core.original_size,
             md5,
+            duxiu_ssid,
             book_id: envelope.core.book_id,
             manifest_id: envelope.manifest_id,
             file: path.display().to_string(),
@@ -431,6 +435,7 @@ fn list_local(manifest_dir: &Path, args: &ListArgs) -> Result<()> {
                     "author": e.author,
                     "size": e.size,
                     "md5": e.md5,
+                    "duxiu_ssid": if e.duxiu_ssid.is_empty() { serde_json::Value::Null } else { serde_json::json!(e.duxiu_ssid) },
                     "book_id": e.book_id,
                     "manifest_id": e.manifest_id,
                     "file": e.file,
@@ -439,12 +444,13 @@ fn list_local(manifest_dir: &Path, args: &ListArgs) -> Result<()> {
         } else {
             let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
             println!(
-                "{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}",
                 clean(&e.title),
                 clean(&e.author),
                 e.size,
                 e.md5,
-                e.book_id
+                e.book_id,
+                clean(&e.duxiu_ssid)
             );
         }
     }
@@ -523,6 +529,12 @@ fn lookup_local(manifest_dir: &Path, query: &str) -> Result<()> {
         ("md5", rest.trim().to_ascii_lowercase())
     } else if let Some(rest) = query.strip_prefix("aacid:") {
         ("aacid", rest.trim().to_string())
+    } else if let Some(rest) = query.strip_prefix("duxiu:") {
+        let v = rest.trim();
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("duxiu 查询需要纯数字 SS 号，收到: {v}");
+        }
+        ("duxiu", v.to_string())
     } else if let Some(rest) = query.strip_prefix("book:") {
         let v = rest.trim().to_ascii_lowercase();
         if v.len() < 8 || v.len() > 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -540,7 +552,7 @@ fn lookup_local(manifest_dir: &Path, query: &str) -> Result<()> {
             ("book", q.to_ascii_lowercase())
         } else {
             bail!(
-                "无法识别的查询 '{}'，请使用 md5:<32hex> / aacid:<...> / book:<64hex 或前缀>",
+                "无法识别的查询 '{}'，请使用 md5:<32hex> / aacid:<...> / duxiu:<ssid> / book:<64hex 或前缀>",
                 query
             );
         }
@@ -587,19 +599,21 @@ fn lookup_local(manifest_dir: &Path, query: &str) -> Result<()> {
                 .sources
                 .iter()
                 .any(|s| s.aacid.as_deref() == Some(value.as_str())),
+            "duxiu" => envelope.metadata.duxiu_ssid.as_deref() == Some(value.as_str()),
             "book" => envelope.core.book_id.starts_with(&value),
             _ => false,
         };
         if hit {
             matches += 1;
             println!(
-                "book_id={} manifest_id={} size={} title={:?} author={:?} md5={} file={}",
+                "book_id={} manifest_id={} size={} title={:?} author={:?} md5={} duxiu_ssid={} file={}",
                 envelope.core.book_id,
                 envelope.manifest_id,
                 envelope.core.original_size,
                 envelope.metadata.title,
                 envelope.metadata.author,
                 envelope.metadata.md5.as_deref().unwrap_or(""),
+                envelope.metadata.duxiu_ssid.as_deref().unwrap_or(""),
                 path.display()
             );
         }

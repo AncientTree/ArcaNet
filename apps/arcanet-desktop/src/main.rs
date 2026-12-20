@@ -22,6 +22,7 @@ struct BookRow {
     author: String,
     size: u64,
     md5: String,
+    duxiu_ssid: String,
     book_id: String,
 }
 
@@ -40,6 +41,7 @@ fn filter_books(all: &[BookRow], query: &str) -> Vec<BookRow> {
             row.title.to_lowercase().contains(&q)
                 || row.author.to_lowercase().contains(&q)
                 || row.md5.to_lowercase().contains(&q)
+                || row.duxiu_ssid.to_lowercase().contains(&q)
                 || row.book_id.to_lowercase().contains(&q)
         })
         .cloned()
@@ -66,6 +68,7 @@ fn load_books(config: &Config) -> Vec<BookRow> {
                 author: env.metadata.author,
                 size: env.core.original_size,
                 md5: env.metadata.md5.unwrap_or_default(),
+                duxiu_ssid: env.metadata.duxiu_ssid.unwrap_or_default(),
                 book_id: env.core.book_id,
             });
         }
@@ -106,8 +109,9 @@ impl DesktopApp {
         let all_books = Rc::new(load_books(&config));
         let rows = Rc::new(filter_books(&all_books, ""));
         let item_sizes = Rc::new(vec![size(px(1000.), ROW_HEIGHT); rows.len()]);
-        let input_state =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索书名 / 作者 / md5 / book_id"));
+        let input_state = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索书名 / 作者 / md5 / duxiu / book_id")
+        });
         let subscriptions = vec![cx.subscribe_in(&input_state, window, {
             let input_state = input_state.clone();
             let all_books = all_books.clone();

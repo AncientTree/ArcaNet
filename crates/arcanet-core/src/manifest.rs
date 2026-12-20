@@ -105,6 +105,9 @@ pub struct BookMetadata {
     pub md5: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// Optional DuXiu book identifier (SS号), extracted from import metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duxiu_ssid: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<SourceRef>,
 }
@@ -307,6 +310,7 @@ mod tests {
                 author: "Author".into(),
                 md5: Some("0".repeat(32)),
                 sha256: None,
+                duxiu_ssid: Some("12345678".into()),
                 sources: vec![],
             },
         )
@@ -326,7 +330,32 @@ mod tests {
         assert!(value["core"]["crypto"].get("key_b64").is_none());
         assert_eq!(value["core"]["erasure"]["stripe_size"], 8192);
         assert_eq!(value["metadata"]["title"], "Test");
+        assert_eq!(value["metadata"]["duxiu_ssid"], "12345678");
         assert_eq!(ManifestEnvelope::from_json(&json).unwrap(), env);
+    }
+
+    #[test]
+    fn old_manifest_without_duxiu_ssid_still_parses() {
+        let env = ManifestEnvelope::new(
+            sample_manifest(),
+            BookMetadata {
+                title: "Legacy".into(),
+                author: "".into(),
+                md5: None,
+                sha256: None,
+                duxiu_ssid: None,
+                sources: vec![],
+            },
+        )
+        .unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&env.to_json().unwrap()).unwrap();
+        value["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("duxiu_ssid");
+        let json = serde_json::to_string(&value).unwrap();
+        let parsed = ManifestEnvelope::from_json(&json).unwrap();
+        assert_eq!(parsed.metadata.duxiu_ssid, None);
     }
 
     #[test]

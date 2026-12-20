@@ -131,8 +131,8 @@ ArcaNet 不再内置书名/作者全局检索。使用 [Swarmholler](https://git
 | `arcanet-node run` | 启动节点守护进程（读取 `network.mode`：`peer` / `relay`） |
 | `arcanet-node upload <FILE> [--title T] [--author A] [--manifest-out P] [--target PEER]...` | 编码并分发文件，结束后退出 |
 | `arcanet-node download <MANIFEST\|md5:HEX> --output <FILE>` | 按 manifest 文件或 `md5:<32hex>`（经网络解析加密 Manifest）拉取分片并还原，结束后退出 |
-| `arcanet-node lookup <md5:...\|aacid:...\|book:...>` | 在本地 manifest 库精确查询 |
-| `arcanet-node list [--missing-title] [--filter 文本] [--json]` | 列出本地 manifest 库中的书名/作者/size/md5/book_id（按标题排序；`--json` 输出 JSON Lines） |
+| `arcanet-node lookup <md5:...\|aacid:...\|duxiu:...\|book:...>` | 在本地 manifest 库精确查询（`duxiu:<ssid>` 查询可选读秀 SS 号） |
+| `arcanet-node list [--missing-title] [--filter 文本] [--json]` | 列出本地 manifest 库中的书名/作者/size/md5/book_id/duxiu_ssid（按标题排序；`--json` 输出 JSON Lines） |
 | `arcanet-node import <PACK_DIR\|FILE> [--metadata <FILE_OR_DIR>]... [--max-file-size N] [--dry-run] [--share]` | 导入 ATor/AA `upload_files` 数据包到本地规范存储；`--metadata` 自动识别 `upload_files`/`upload_records`/`duxiu_records`（恢复标题/作者/原始路径并校验 md5）；`--share` 导入后立即联网按节点分散分片 |
 | `arcanet-node rebalance [--dry-run] [--limit N]` | 将本地已有分片按 4 节点分散放置重新分配：推送不属于本机的分片并在确认后删除本地副本（本地只留约 1/4） |
 | `arcanet-node diagnostics [--output <FILE>]` | 输出本机诊断 JSON（版本、PeerId、Vault/书目统计、志愿者署名配置；不含私钥），用于测试报告/日志导出 |

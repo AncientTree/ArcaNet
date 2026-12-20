@@ -231,6 +231,7 @@ mod tests {
                 author: "Author".into(),
                 md5: Some(md5.into()),
                 sha256: None,
+                duxiu_ssid: None,
                 sources: vec![],
             },
         )

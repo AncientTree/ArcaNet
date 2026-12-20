@@ -1178,6 +1178,7 @@ fn drive_task(
                 author: opts.author.clone(),
                 md5: Some(encoded.md5.clone()),
                 sha256: Some(encoded.sha256.clone()),
+                duxiu_ssid: None,
                 sources: Vec::new(),
             };
             drop(file_data);

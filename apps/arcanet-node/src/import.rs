@@ -981,6 +981,7 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
             .or_else(|| file_meta.and_then(|m| m.filepath.clone()));
         let record_title = record.and_then(|r| r.title.clone()).or(embedded_title);
         let record_author = record.and_then(|r| r.author.clone()).or(embedded_author);
+        let duxiu_ssid = record.and_then(|r| r.duxiu_ssid.clone());
         let type_hint = detect_type_hint(&data, filepath.as_deref());
 
         let mut sources: Vec<SourceRef> = Vec::new();
@@ -1049,6 +1050,12 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
                     if let Some(author) = &record_author {
                         if envelope.metadata.author.is_empty() {
                             envelope.metadata.author = author.clone();
+                            changed = true;
+                        }
+                    }
+                    if let Some(ssid) = &duxiu_ssid {
+                        if envelope.metadata.duxiu_ssid.is_none() {
+                            envelope.metadata.duxiu_ssid = Some(ssid.clone());
                             changed = true;
                         }
                     }
@@ -1123,6 +1130,7 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
             author: record_author.unwrap_or_default(),
             md5: Some(md5.clone()),
             sha256: Some(encoded.sha256.clone()),
+            duxiu_ssid,
             sources,
         };
         let envelope = ManifestEnvelope::new(encoded.manifest, metadata_record)?;

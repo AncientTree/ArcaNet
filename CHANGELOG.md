@@ -37,6 +37,7 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
     - `download md5:<32hex> --output <FILE>`：本地 Manifest 命中则直接下载；否则向已连接节点与 Kademlia provider 查询并取回加密 Manifest，解密校验 `metadata.md5` 后复用现有分片下载；最终校验 `md5(plaintext)`；恶意/损坏 Manifest 自动拉黑该节点换源；无节点/离线给出明确提示
     - 上传完成后生成加密 Manifest 并复制到全部存储节点；`rebalance` 在分散分片时同步复制 Manifest；节点启动连接后自动为本地已有 Manifest 生成缺失 blob 并公告 provider
     - `duxiu_records` 元数据仅作可选本地导入信息，不参与 MD5 寻址；MD5 以导入文件实际字节为准（区分 ZIP 容器 md5 与单文件 md5）
+  - `BookMetadata` 增加可选 `duxiu_ssid` 字段（读秀 SS 号）：导入时从 `upload_records` filepath 提取并写入，已有 manifest 回填；`list --json` / TSV 第 6 列、桌面 Library 过滤、`lookup duxiu:<ssid>` 与本地 API `/lookup`/`/library` 均支持；旧 manifest 无该字段仍可正常解析
 - `crates/arcanet-node/src/import.rs`：AAC 数据包解包/导入协议与魔数类型提示
 - 文档：新增 `docs/开发日志.md`（数据包格式、解包方式、实测结果）
 

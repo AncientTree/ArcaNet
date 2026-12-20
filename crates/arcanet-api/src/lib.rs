@@ -143,10 +143,11 @@ async fn library(
                 return true;
             }
             let hay = format!(
-                "{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}",
                 env.metadata.title,
                 env.metadata.author,
                 env.metadata.md5.as_deref().unwrap_or(""),
+                env.metadata.duxiu_ssid.as_deref().unwrap_or(""),
                 env.core.book_id
             )
             .to_lowercase();
@@ -158,6 +159,7 @@ async fn library(
                 "author": env.metadata.author,
                 "size": env.core.original_size,
                 "md5": env.metadata.md5,
+                "duxiu_ssid": env.metadata.duxiu_ssid,
                 "book_id": env.core.book_id,
                 "manifest_id": env.manifest_id,
                 "manifest_path": path.display().to_string(),
@@ -183,6 +185,12 @@ async fn lookup(
         ("md5", v.trim().to_ascii_lowercase())
     } else if let Some(v) = q.strip_prefix("aacid:") {
         ("aacid", v.trim().to_string())
+    } else if let Some(v) = q.strip_prefix("duxiu:") {
+        let v = v.trim();
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return (StatusCode::BAD_REQUEST, "duxiu:<ssid> must be digits").into_response();
+        }
+        ("duxiu", v.to_string())
     } else if let Some(v) = q.strip_prefix("book:") {
         ("book", v.trim().to_ascii_lowercase())
     } else if q.len() == 32 {
@@ -192,7 +200,7 @@ async fn lookup(
     } else {
         return (
             StatusCode::BAD_REQUEST,
-            "use md5:<hex> / aacid:<...> / book:<hex>",
+            "use md5:<hex> / aacid:<...> / duxiu:<ssid> / book:<hex>",
         )
             .into_response();
     };
@@ -212,6 +220,7 @@ async fn lookup(
                 .sources
                 .iter()
                 .any(|s| s.aacid.as_deref() == Some(value.as_str())),
+            "duxiu" => env.metadata.duxiu_ssid.as_deref() == Some(value.as_str()),
             "book" => env.core.book_id.starts_with(&value),
             _ => false,
         })
@@ -223,6 +232,7 @@ async fn lookup(
                 "author": env.metadata.author,
                 "size": env.core.original_size,
                 "md5": env.metadata.md5,
+                "duxiu_ssid": env.metadata.duxiu_ssid,
                 "manifest_path": path.display().to_string(),
             })
         })
