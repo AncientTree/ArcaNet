@@ -9,29 +9,41 @@ use std::{
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
 use arcanet_config::Config;
 use arcanet_core::ManifestEnvelope;
+use arcanet_p2p::{
+    DaemonStatus, DownloadByMd5Options, DownloadOptions, PeerTask, RebalanceOptions, UploadOptions,
+};
 use arcanet_storage::Vault;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
     response::{sse::Event, sse::Sse, IntoResponse},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use futures::Stream;
 use libp2p::{identity::Keypair, PeerId};
+use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
+
+#[derive(Clone)]
+pub struct DaemonControl {
+    pub status: Arc<Mutex<DaemonStatus>>,
+    pub task_tx: UnboundedSender<PeerTask>,
+}
 
 #[derive(Clone)]
 pub struct ApiState {
     pub config_path: PathBuf,
+    pub control: Option<DaemonControl>,
 }
 
 fn load_config(state: &ApiState) -> Result<(Config, PathBuf)> {
@@ -119,11 +131,214 @@ fn read_manifests(manifest_dir: &Path) -> Vec<(PathBuf, ManifestEnvelope)> {
     out
 }
 
+fn status_value(state: &ApiState) -> serde_json::Value {
+    let Ok((config, path)) = load_config(state) else {
+        return json!({});
+    };
+    let mut value = snapshot(&config, &path);
+    let daemon = state
+        .control
+        .as_ref()
+        .and_then(|c| c.status.lock().ok())
+        .and_then(|guard| serde_json::to_value(&*guard).ok())
+        .unwrap_or_else(|| json!({"running": false}));
+    value["daemon"] = daemon;
+    value
+}
+
 async fn status(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
-    match load_config(&state) {
-        Ok((config, path)) => Json(snapshot(&config, &path)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    let value = status_value(&state);
+    if value.get("version").is_some() {
+        Json(value).into_response()
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, "无法读取配置").into_response()
     }
+}
+
+fn default_output(config: &Config, alias: &str) -> PathBuf {
+    let dir = config.identity.data_dir.join("downloads");
+    let trimmed = alias.trim();
+    let hex = trimmed
+        .strip_prefix("md5:")
+        .or_else(|| trimmed.strip_prefix("MD5:"))
+        .unwrap_or(trimmed);
+    if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return dir.join(format!("{}.bin", hex.to_ascii_lowercase()));
+    }
+    let name = Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    dir.join(format!("{stem}.bin"))
+}
+
+fn submit_task(state: &ApiState, task: PeerTask) -> axum::response::Response {
+    let Some(control) = &state.control else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "daemon control unavailable：请通过 `arcanet-node run` 启动常驻节点",
+        )
+            .into_response();
+    };
+    {
+        let Ok(mut status) = control.status.lock() else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "daemon status lock failed",
+            )
+                .into_response();
+        };
+        if status.current_task.is_some() {
+            return (
+                StatusCode::CONFLICT,
+                format!(
+                    "已有任务执行中：{}",
+                    status.current_task.clone().unwrap_or_default()
+                ),
+            )
+                .into_response();
+        }
+        status.current_task = Some("任务排队中".into());
+    }
+    if control.task_tx.send(task).is_err() {
+        if let Ok(mut status) = control.status.lock() {
+            status.current_task = None;
+        }
+        return (StatusCode::SERVICE_UNAVAILABLE, "节点任务通道已关闭").into_response();
+    }
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"ok": true, "state": "queued"})),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadRequest {
+    alias: String,
+    #[serde(default)]
+    output: Option<String>,
+}
+
+async fn task_download(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<DownloadRequest>,
+) -> impl IntoResponse {
+    let Ok((config, _)) = load_config(&state) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "无法读取配置").into_response();
+    };
+    let alias = req.alias.trim().to_string();
+    if alias.is_empty() {
+        return (StatusCode::BAD_REQUEST, "alias 不能为空").into_response();
+    }
+    let output = req
+        .output
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_output(&config, &alias));
+    let hex = alias
+        .strip_prefix("md5:")
+        .or_else(|| alias.strip_prefix("MD5:"))
+        .unwrap_or(&alias);
+    let task = if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        PeerTask::DownloadByMd5(DownloadByMd5Options {
+            md5: hex.to_ascii_lowercase(),
+            output,
+        })
+    } else {
+        PeerTask::Download(DownloadOptions {
+            manifest: PathBuf::from(&alias),
+            output,
+        })
+    };
+    submit_task(&state, task)
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadRequest {
+    file: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+}
+
+async fn task_upload(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<UploadRequest>,
+) -> impl IntoResponse {
+    let Ok((config, _)) = load_config(&state) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "无法读取配置").into_response();
+    };
+    let file = PathBuf::from(req.file.trim());
+    if !file.is_file() {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("文件不存在: {}", file.display()),
+        )
+            .into_response();
+    }
+    let title = req
+        .title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            file.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("untitled")
+                .to_string()
+        });
+    let mut targets = Vec::new();
+    for raw in &config.tasks.upload_targets {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        match raw.parse() {
+            Ok(peer) => targets.push(peer),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("tasks.upload_targets 含非法 PeerId: {raw}"),
+                )
+                    .into_response();
+            }
+        }
+    }
+    let task = PeerTask::Upload(UploadOptions {
+        file,
+        title,
+        author: req.author.unwrap_or_default(),
+        manifest_out: None,
+        manifest_store_dir: Some(config.manifest_dir()),
+        targets,
+    });
+    submit_task(&state, task)
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RebalanceRequest {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn task_rebalance(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<RebalanceRequest>,
+) -> impl IntoResponse {
+    let Ok((config, _)) = load_config(&state) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "无法读取配置").into_response();
+    };
+    let task = PeerTask::Rebalance(RebalanceOptions {
+        manifests_dir: config.manifest_dir(),
+        dry_run: req.dry_run,
+        limit: None,
+    });
+    submit_task(&state, task)
 }
 
 async fn library(
@@ -270,20 +485,18 @@ async fn events(
     State(state): State<Arc<ApiState>>,
 ) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
     let stream = futures::stream::unfold(state, |state| async move {
-        tokio::time::sleep(Duration::from_secs(15)).await;
-        let payload = match load_config(&state) {
-            Ok((config, path)) => {
-                serde_json::to_string(&snapshot(&config, &path)).unwrap_or_else(|_| "{}".into())
-            }
-            Err(_) => "{}".into(),
-        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let payload = serde_json::to_string(&status_value(&state)).unwrap_or_else(|_| "{}".into());
         Some((Ok(Event::default().event("status").data(payload)), state))
     });
     Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
 }
 
-pub fn router(config_path: PathBuf) -> Router {
-    let state = Arc::new(ApiState { config_path });
+pub fn router_with_control(config_path: PathBuf, control: Option<DaemonControl>) -> Router {
+    let state = Arc::new(ApiState {
+        config_path,
+        control,
+    });
     Router::new()
         .route("/api/v1/status", get(status))
         .route("/api/v1/diagnostics", get(diagnostics))
@@ -291,11 +504,17 @@ pub fn router(config_path: PathBuf) -> Router {
         .route("/api/v1/library", get(library))
         .route("/api/v1/lookup", get(lookup))
         .route("/api/v1/config", get(get_config).put(put_config))
+        .route("/api/v1/tasks/download", post(task_download))
+        .route("/api/v1/tasks/upload", post(task_upload))
+        .route("/api/v1/tasks/rebalance", post(task_rebalance))
         .with_state(state)
 }
 
-/// Serves the local API until cancelled by the caller (intended to be spawned in background).
-pub async fn serve(config_path: PathBuf) -> Result<()> {
+pub fn router(config_path: PathBuf) -> Router {
+    router_with_control(config_path, None)
+}
+
+async fn serve_with_control(config_path: PathBuf, control: Option<DaemonControl>) -> Result<()> {
     let (config, _) = Config::load(Some(&config_path))?;
     let addr: SocketAddr = config
         .api
@@ -306,16 +525,30 @@ pub async fn serve(config_path: PathBuf) -> Result<()> {
         .await
         .with_context(|| format!("无法绑定本地 API {addr}"))?;
     info!("[API] 本地 API 监听 http://{addr}");
-    axum::serve(listener, router(config_path))
+    axum::serve(listener, router_with_control(config_path, control))
         .await
         .context("本地 API 服务异常退出")?;
     Ok(())
+}
+
+/// Serves the local API until cancelled by the caller (intended to be spawned in background).
+pub async fn serve(config_path: PathBuf) -> Result<()> {
+    serve_with_control(config_path, None).await
 }
 
 /// Spawn the API server in the background; logs a warning if binding fails.
 pub fn spawn(config_path: PathBuf) {
     tokio::spawn(async move {
         if let Err(e) = serve(config_path).await {
+            warn!("[API] {}", e);
+        }
+    });
+}
+
+/// Spawn the API server with a live daemon status/task channel.
+pub fn spawn_with_control(config_path: PathBuf, control: DaemonControl) {
+    tokio::spawn(async move {
+        if let Err(e) = serve_with_control(config_path, Some(control)).await {
             warn!("[API] {}", e);
         }
     });

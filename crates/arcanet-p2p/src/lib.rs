@@ -26,9 +26,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{error, info, warn};
 
 pub use chunk::{
@@ -114,6 +115,55 @@ pub enum PeerTask {
     DownloadByMd5(DownloadByMd5Options),
     Rebalance(RebalanceOptions),
     Probe(ProbeOptions),
+}
+
+/// Live connection snapshot for the GUI Dashboard.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct PeerSnapshot {
+    pub peer_id: String,
+    pub is_relay: bool,
+    pub is_bootstrap: bool,
+    pub rtt_ms: Option<u64>,
+}
+
+/// Status shared between the long-running peer loop and the local HTTP API.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct DaemonStatus {
+    pub running: bool,
+    pub peer_id: String,
+    pub connected_peers: Vec<PeerSnapshot>,
+    pub online_peers: usize,
+    pub online_relays: usize,
+    pub current_task: Option<String>,
+    pub last_result: Option<String>,
+}
+
+/// Control handle used by `arcanet-node run` to accept GUI/API tasks.
+pub struct PeerControl {
+    pub task_rx: UnboundedReceiver<PeerTask>,
+    pub status: Arc<Mutex<DaemonStatus>>,
+}
+
+/// How a peer node starts: one-shot CLI task or long-running daemon.
+pub enum PeerRunMode {
+    OneShot(PeerTask),
+    Daemon(PeerControl),
+}
+
+fn task_label(task: &PeerTask) -> String {
+    match task {
+        PeerTask::Upload(opts) => format!("上传 {}", opts.file.display()),
+        PeerTask::Download(opts) => format!("下载 {}", opts.manifest.display()),
+        PeerTask::DownloadByMd5(opts) => format!("下载 md5:{}", opts.md5),
+        PeerTask::Rebalance(opts) => {
+            if opts.dry_run {
+                "Rebalance 预览".to_string()
+            } else {
+                "Rebalance 执行".to_string()
+            }
+        }
+        PeerTask::Probe(opts) => format!("探测中继 ({}s)", opts.wait_secs),
+    }
 }
 
 /// 加载或生成持久化节点密钥，保证重启后 PeerId 不变
@@ -2283,47 +2333,32 @@ fn drive_task(
     }
 }
 
-pub async fn run_peer_node(
-    keypair: Keypair,
-    port: u16,
-    bootstraps: Vec<Multiaddr>,
-    dial_peer: Option<PeerId>,
-    vault: Arc<Vault>,
-    manifest_paths: ManifestPaths,
-    task: Option<PeerTask>,
-) -> Result<()> {
-    let local_peer_id = PeerId::from(keypair.public());
-    info!("=== ArcaNet Peer Node ===");
-    info!("Local PeerId: {}", local_peer_id);
-    let exit_after_task = task.is_some();
-    let manifest_store = ManifestStore::new(manifest_paths.store_dir);
-    let manifest_dir = manifest_paths.manifests_dir;
-
-    let mut task_state: Option<PeerTaskState> = match task {
-        Some(PeerTask::Upload(opts)) => Some(PeerTaskState::UploadWait {
+fn task_to_state(task: PeerTask, manifest_dir: &Path) -> Result<PeerTaskState> {
+    Ok(match task {
+        PeerTask::Upload(opts) => PeerTaskState::UploadWait {
             opts,
             started: Instant::now(),
-        }),
-        Some(PeerTask::DownloadByMd5(opts)) => {
+        },
+        PeerTask::DownloadByMd5(opts) => {
             let md5 = normalize_md5(&opts.md5)?;
             let lookup_key = lookup_key_hex_for_md5(&md5)?;
-            if let Some(envelope) = find_local_manifest_by_md5(&manifest_dir, &md5) {
+            if let Some(envelope) = find_local_manifest_by_md5(manifest_dir, &md5) {
                 info!(
                     "[Manifest] 本地 manifest 命中 md5={} book_id={}",
                     md5, envelope.core.book_id
                 );
-                Some(PeerTaskState::Downloading(download_run_from_envelope(
+                PeerTaskState::Downloading(download_run_from_envelope(
                     opts.output,
                     envelope,
                     Some(md5),
-                )?))
+                )?)
             } else {
                 info!(
                     "[Manifest] 本地未找到 md5={}，开始网络解析 lookup_key={}",
                     md5,
                     short_id(&lookup_key)
                 );
-                Some(PeerTaskState::ResolvingManifest(ManifestResolveRun {
+                PeerTaskState::ResolvingManifest(ManifestResolveRun {
                     opts: DownloadByMd5Options {
                         md5,
                         output: opts.output,
@@ -2338,10 +2373,10 @@ pub async fn run_peer_node(
                     bad_peers: HashSet::new(),
                     resolved: None,
                     wait_logged: false,
-                }))
+                })
             }
         }
-        Some(PeerTask::Download(opts)) => {
+        PeerTask::Download(opts) => {
             let json = fs::read_to_string(&opts.manifest)
                 .with_context(|| format!("读取 manifest 文件失败: {}", opts.manifest.display()))?;
             let envelope = ManifestEnvelope::from_json(&json)?;
@@ -2368,7 +2403,7 @@ pub async fn run_peer_node(
                 }
             }
             let total = pending.len();
-            Some(PeerTaskState::Downloading(DownloadRun {
+            PeerTaskState::Downloading(DownloadRun {
                 opts,
                 manifest_id,
                 manifest,
@@ -2382,13 +2417,13 @@ pub async fn run_peer_node(
                 provider_tried_queries: HashSet::new(),
                 known_providers: HashMap::new(),
                 expected_md5: None,
-            }))
+            })
         }
-        Some(PeerTask::Probe(opts)) => Some(PeerTaskState::Probing(ProbeRun {
+        PeerTask::Probe(opts) => PeerTaskState::Probing(ProbeRun {
             started: Instant::now(),
             wait: Duration::from_secs(opts.wait_secs.min(60)),
-        })),
-        Some(PeerTask::Rebalance(opts)) => Some(PeerTaskState::Rebalancing(RebalanceRun {
+        }),
+        PeerTask::Rebalance(opts) => PeerTaskState::Rebalancing(RebalanceRun {
             opts,
             initialized: false,
             jobs: Vec::new(),
@@ -2402,9 +2437,104 @@ pub async fn run_peer_node(
             freed_bytes: 0,
             wait_logged: None,
             wait_since: None,
-        })),
+        }),
+    })
+}
+
+fn update_daemon_status(
+    status: &Arc<Mutex<DaemonStatus>>,
+    local_peer_id: PeerId,
+    connected_peers: impl Iterator<Item = PeerId>,
+    relay_peers: &HashSet<PeerId>,
+    peer_rtts: &HashMap<PeerId, Duration>,
+    boot_ids: &HashSet<PeerId>,
+    task_info: (Option<String>, Option<String>),
+) {
+    let (current_task, last_result) = task_info;
+    let local = local_peer_id;
+    let mut list: Vec<PeerSnapshot> = connected_peers
+        .filter(|p| *p != local)
+        .map(|peer| PeerSnapshot {
+            peer_id: peer.to_string(),
+            is_relay: relay_peers.contains(&peer),
+            is_bootstrap: boot_ids.contains(&peer),
+            rtt_ms: peer_rtts.get(&peer).map(|d| d.as_millis() as u64),
+        })
+        .collect();
+    list.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+    let online_relays = list.iter().filter(|p| p.is_relay).count();
+    let online_peers = list.iter().filter(|p| !p.is_relay).count();
+    if let Ok(mut guard) = status.lock() {
+        *guard = DaemonStatus {
+            running: true,
+            peer_id: local.to_string(),
+            connected_peers: list,
+            online_peers,
+            online_relays,
+            current_task,
+            last_result,
+        };
+    }
+}
+
+async fn recv_control_task(rx: &mut Option<UnboundedReceiver<PeerTask>>) -> Option<PeerTask> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+pub async fn run_peer_node(
+    keypair: Keypair,
+    port: u16,
+    bootstraps: Vec<Multiaddr>,
+    dial_peer: Option<PeerId>,
+    vault: Arc<Vault>,
+    manifest_paths: ManifestPaths,
+    mode: PeerRunMode,
+) -> Result<()> {
+    let local_peer_id = PeerId::from(keypair.public());
+    info!("=== ArcaNet Peer Node ===");
+    info!("Local PeerId: {}", local_peer_id);
+    let manifest_store = ManifestStore::new(manifest_paths.store_dir);
+    let manifest_dir = manifest_paths.manifests_dir;
+
+    let (
+        mut control_rx,
+        daemon_status,
+        mut current_task,
+        mut last_result,
+        exit_after_task,
+        initial_task,
+    ) = match mode {
+        PeerRunMode::OneShot(task) => {
+            let label = task_label(&task);
+            (None, None, Some(label), None, true, Some(task))
+        }
+        PeerRunMode::Daemon(control) => (
+            Some(control.task_rx),
+            Some(control.status),
+            None,
+            None,
+            false,
+            None,
+        ),
+    };
+    let mut task_state: Option<PeerTaskState> = match initial_task {
+        Some(task) => Some(task_to_state(task, &manifest_dir)?),
         None => None,
     };
+    if let Some(status) = &daemon_status {
+        update_daemon_status(
+            status,
+            local_peer_id,
+            std::iter::empty(),
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            (current_task.clone(), last_result.clone()),
+        );
+    }
 
     let mut swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
@@ -2475,6 +2605,14 @@ pub async fn run_peer_node(
     // 周期重试（首次 tick 立即触发）：保证拨号失败 / 中继预约丢失后能自动恢复
     let mut retry = tokio::time::interval(NETWORK_RETRY_INTERVAL);
     let mut task_tick = tokio::time::interval(TASK_TICK);
+    let mut status_tick = tokio::time::interval(Duration::from_secs(1));
+    let boot_ids: HashSet<PeerId> = bootstraps
+        .iter()
+        .filter_map(|addr| match addr.iter().last() {
+            Some(Protocol::P2p(id)) => Some(id),
+            _ => None,
+        })
+        .collect();
 
     loop {
         tokio::select! {
@@ -2814,6 +2952,48 @@ pub async fn run_peer_node(
                     }
                 }
             }
+            task = recv_control_task(&mut control_rx), if task_state.is_none() => {
+                if let Some(task) = task {
+                    let label = task_label(&task);
+                    match task_to_state(task, &manifest_dir) {
+                        Ok(state) => {
+                            task_state = Some(state);
+                            current_task = Some(label.clone());
+                            last_result = None;
+                            info!("[Daemon] 接受到任务: {label}");
+                        }
+                        Err(e) => {
+                            error!("[Daemon] 任务启动失败: {:#}", e);
+                            current_task = None;
+                            last_result = Some(format!("任务启动失败: {e:#}"));
+                        }
+                    }
+                    if let Some(status) = &daemon_status {
+                        update_daemon_status(
+                            status,
+                            local_peer_id,
+                            swarm.connected_peers().copied(),
+                            &relay_peers,
+                            &peer_rtts,
+                            &boot_ids,
+                            (current_task.clone(), last_result.clone()),
+                        );
+                    }
+                }
+            }
+            _ = status_tick.tick() => {
+                if let Some(status) = &daemon_status {
+                    update_daemon_status(
+                        status,
+                        local_peer_id,
+                        swarm.connected_peers().copied(),
+                        &relay_peers,
+                        &peer_rtts,
+                        &boot_ids,
+                        (current_task.clone(), last_result.clone()),
+                    );
+                }
+            }
             _ = task_tick.tick(), if task_state.is_some() => {
                 if let Some(state) = task_state.as_mut() {
                     let outcome = drive_task(
@@ -2835,12 +3015,39 @@ pub async fn run_peer_node(
                             if exit_after_task {
                                 return Ok(());
                             }
+                            info!("[Daemon] 任务完成");
+                            current_task = None;
+                            last_result = Some("任务完成".into());
+                            if let Some(status) = &daemon_status {
+                                update_daemon_status(
+                                    status,
+                                    local_peer_id,
+                                    swarm.connected_peers().copied(),
+                                    &relay_peers,
+                                    &peer_rtts,
+                                    &boot_ids,
+                                    (current_task.clone(), last_result.clone()),
+                                );
+                            }
                         }
                         Err(e) => {
                             task_state = None;
                             error!("[Task] 任务失败: {:#}", e);
                             if exit_after_task {
                                 return Err(e);
+                            }
+                            current_task = None;
+                            last_result = Some(format!("任务失败: {e:#}"));
+                            if let Some(status) = &daemon_status {
+                                update_daemon_status(
+                                    status,
+                                    local_peer_id,
+                                    swarm.connected_peers().copied(),
+                                    &relay_peers,
+                                    &peer_rtts,
+                                    &boot_ids,
+                                    (current_task.clone(), last_result.clone()),
+                                );
                             }
                         }
                     }

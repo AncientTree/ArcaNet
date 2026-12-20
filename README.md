@@ -131,11 +131,17 @@ cargo build --release -p arcanet-desktop
 .\target\release\arcanet-desktop.exe
 ```
 
-桌面端与 `arcanet-node` 共用同一份 `config.toml` 与数据目录。界面中的下载、上传、导入、Rebalance、诊断等操作会调用**与桌面程序同目录**的 `arcanet-node` 一次性任务（不会常驻后台），并在界面底部显示运行日志；因此请把 `arcanet-node` 与 `arcanet-desktop` 放在同一目录，或用环境变量 `ARCANET_NODE_BIN` 指定节点程序路径。
+桌面端与 `arcanet-node` 共用同一份 `config.toml`、数据目录与 `identity.key`。打开 GUI 时：
+
+- 如果本机没有已运行的节点，GUI 会自动启动并托管 `arcanet-node run`（常驻、同一 PeerId）；关闭 GUI/停止按钮会停止它；
+- 如果 CLI 已经运行了节点，GUI 自动附着，不重复启动；
+- 两个只打开 GUI 的用户都连接相同 bootstrap 后，会常驻在线并通过中继/Kademlia 互相发现；Dashboard 显示节点状态、已连接中继/普通 peer、RTT、在线普通 peer 数；
+- 下载、上传、Rebalance 通过运行中节点的本地 API 任务通道执行（`127.0.0.1:17420/api/v1/tasks/*`），不再启动第二个同身份节点；
+- 中继不存储书籍数据；上传/Rebalance 仍需本机 + 3 个在线普通 peer（共 4 个存储节点），Dashboard 会用“存储节点（含本机）：N / 4”提示。导入数据包目前仍使用 CLI `arcanet-node import`（GUI 常驻节点 API 接入待后续）。
 
 当前页面：
 
-- **Dashboard**：本地书目/Vault 用量/元数据完整度/加密 Manifest 统计；节点模式与 PeerId（可复制）；引导/中继节点在线状态与 RTT（通过短暂 `probe` 检测，不影响已运行节点）；快捷入口
+- **Dashboard**：本地书目/Vault 用量/元数据完整度/加密 Manifest 统计；节点运行状态（GUI 托管 / 附着 CLI）、PeerId（可复制）、实时已连接中继/普通 peer 与 RTT、存储节点 N/4 提示；启动/停止节点与刷新状态
 - **本地书目**：展示书名、作者、读秀 SS 号、大小、MD5，支持按书名/作者/MD5/duxiu_ssid/book_id 实时过滤
 - **获取 / 下载**：输入 `md5:<32hex>` 或 manifest 路径，输出路径可留空（默认 `<data_dir>/downloads/`）
 - **上传 / 分享**：上传本地文件（目标节点来自 `tasks.upload_targets`），以及导入 ATor/Anna's Archive 数据包（可选 metadata 与 `--share`）

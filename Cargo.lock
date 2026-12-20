@@ -381,6 +381,7 @@ dependencies = [
  "anyhow",
  "arcanet-config",
  "arcanet-core",
+ "arcanet-p2p",
  "arcanet-storage",
  "axum",
  "futures",

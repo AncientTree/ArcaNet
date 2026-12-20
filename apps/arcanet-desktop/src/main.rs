@@ -3,11 +3,14 @@
 extern crate gpui_kit as gpui;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    io::{Read, Write},
+    net::TcpStream,
     ops::Range,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
     rc::Rc,
+    time::Duration,
 };
 
 use arcanet_config::{Config, NodeMode};
@@ -185,46 +188,96 @@ fn node_binary() -> Result<PathBuf, String> {
     ))
 }
 
-fn run_node_cli_capture(args: Vec<String>) -> Result<(String, String), String> {
+fn api_connect_addr(bind: &str) -> String {
+    match bind.rsplit_once(':') {
+        Some((_, port)) if !port.is_empty() => format!("127.0.0.1:{port}"),
+        _ => bind.to_string(),
+    }
+}
+
+/// Minimal HTTP/1.1 client for the loopback daemon API.
+fn http_call(addr: &str, method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
+    let mut stream = TcpStream::connect(addr).map_err(|e| format!("连接 {addr} 失败: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let payload = body.unwrap_or("");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("发送请求失败: {e}"))?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+    let text = String::from_utf8_lossy(&response);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return Err("HTTP 响应格式异常".into());
+    };
+    let status_line = head.lines().next().unwrap_or("");
+    let ok = status_line
+        .split_whitespace()
+        .nth(1)
+        .map(|code| code.starts_with('2'))
+        .unwrap_or(false);
+    if ok {
+        Ok(body.to_string())
+    } else {
+        Err(format!("HTTP {status_line}: {body}"))
+    }
+}
+
+fn spawn_node_process(config_path: &Path, data_dir: &Path) -> Result<Child, String> {
     let bin = node_binary()?;
-    let mut log = format!("$ arcanet-node {}\n", args.join(" "));
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let log_path = data_dir.join("node.log");
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("打开节点日志失败 {}: {e}", log_path.display()))?;
+    let log_err = log
+        .try_clone()
+        .map_err(|e| format!("复制节点日志句柄失败: {e}"))?;
     let mut command = Command::new(&bin);
-    command.args(&args).env("NO_COLOR", "1");
+    command
+        .arg("run")
+        .arg("--config")
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err))
+        .env("NO_COLOR", "1");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = command
-        .output()
-        .map_err(|e| format!("启动 {} 失败: {e}", bin.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stdout.trim().is_empty() {
-        log.push_str(stdout.trim_end());
-        log.push('\n');
-    }
-    if !stderr.trim().is_empty() {
-        log.push_str(stderr.trim_end());
-        log.push('\n');
-    }
-    if !output.status.success() {
-        return Err(format!(
-            "{log}[命令失败，退出码 {}]",
-            output
-                .status
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "?".into())
-        ));
-    }
-    Ok((stdout, log))
+    command
+        .spawn()
+        .map_err(|e| format!("启动常驻节点失败 {}: {e}", bin.display()))
 }
 
-fn run_node_cli(args: Vec<String>) -> Result<String, String> {
-    let (_, log) = run_node_cli_capture(args)?;
-    Ok(log)
+#[derive(Clone, Default)]
+struct PeerView {
+    peer_id: String,
+    is_relay: bool,
+    rtt_ms: Option<u64>,
+}
+
+#[derive(Clone, Default)]
+struct DaemonView {
+    api_online: bool,
+    running: bool,
+    peer_id: String,
+    connected_peers: Vec<PeerView>,
+    online_peers: usize,
+    online_relays: usize,
+    current_task: Option<String>,
+    last_result: Option<String>,
 }
 
 fn normalize_download_alias(input: &str) -> String {
@@ -297,6 +350,27 @@ fn redact_text(text: &str) -> String {
 
 fn redact_path(path: &Path) -> String {
     redact_text(&path.display().to_string())
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                while let Some(&next) = chars.peek() {
+                    chars.next();
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn read_peer_id(data_dir: &Path) -> Option<String> {
@@ -393,20 +467,6 @@ fn compute_dashboard(config: &Config, books: &[BookRow]) -> DashboardStats {
     }
 }
 
-#[derive(Clone, Default)]
-struct ProbeBootstrap {
-    peer_id: String,
-    connected: bool,
-    rtt_ms: Option<u64>,
-}
-
-#[derive(Clone, Default)]
-struct ProbePeer {
-    peer_id: String,
-    is_bootstrap: bool,
-    rtt_ms: Option<u64>,
-}
-
 fn short_peer_id(id: &str) -> String {
     if id.len() <= 16 {
         return id.to_string();
@@ -432,88 +492,6 @@ fn bootstrap_host(addr: &str) -> String {
         }
     }
     addr.to_string()
-}
-
-enum ProbeOutcome {
-    Report {
-        bootstraps: Vec<ProbeBootstrap>,
-        peers: Vec<ProbePeer>,
-    },
-    Skipped,
-}
-
-fn parse_probe_output(stdout: &str) -> Option<ProbeOutcome> {
-    for line in stdout.lines().rev() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-            continue;
-        };
-        if value.get("skipped").is_some() {
-            return Some(ProbeOutcome::Skipped);
-        }
-        let Some(bootstraps) = value.get("bootstraps").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        let bootstraps = bootstraps
-            .iter()
-            .filter_map(|item| {
-                Some(ProbeBootstrap {
-                    peer_id: item.get("peer_id")?.as_str()?.to_string(),
-                    connected: item
-                        .get("connected")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    rtt_ms: item.get("rtt_ms").and_then(|v| v.as_u64()),
-                })
-            })
-            .collect::<Vec<_>>();
-        let connected = value
-            .get("connected_peers")
-            .and_then(|v| v.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        Some(ProbePeer {
-                            peer_id: item.get("peer_id")?.as_str()?.to_string(),
-                            is_bootstrap: item
-                                .get("is_bootstrap")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false),
-                            rtt_ms: item.get("rtt_ms").and_then(|v| v.as_u64()),
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        return Some(ProbeOutcome::Report {
-            bootstraps,
-            peers: connected,
-        });
-    }
-    None
-}
-
-/// Remove ANSI escape sequences (e.g. tracing color codes) before showing logs in the UI.
-fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            if matches!(chars.peek(), Some('[')) {
-                chars.next();
-                while let Some(&next) = chars.peek() {
-                    chars.next();
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-                continue;
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
 }
 
 struct DesktopApp {
@@ -550,14 +528,28 @@ struct DesktopApp {
     consent: Rc<Cell<bool>>,
     // Runtime state
     dashboard: DashboardStats,
-    probe_bootstraps: Vec<ProbeBootstrap>,
-    probe_peers: Vec<ProbePeer>,
-    probe_note: Option<String>,
-    probe_running: bool,
+    daemon: DaemonView,
+    api_addr: String,
+    node_child: Rc<RefCell<Option<Child>>>,
+    node_owned: bool,
+    node_starting: bool,
+    refreshing: bool,
+    last_result_seen: Option<String>,
     busy: bool,
     task_label: String,
     log: String,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for DesktopApp {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.node_child.try_borrow_mut() {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 }
 
 impl DesktopApp {
@@ -634,6 +626,7 @@ impl DesktopApp {
         })];
 
         let dashboard = compute_dashboard(&config, &all_books);
+        let api_bind = config.api.bind.clone();
         let mut app = Self {
             consent: Rc::new(Cell::new(config.volunteer.consent_attribution)),
             config,
@@ -664,16 +657,20 @@ impl DesktopApp {
             cfg_language,
             cfg_log_level,
             dashboard,
-            probe_bootstraps: Vec::new(),
-            probe_peers: Vec::new(),
-            probe_note: None,
-            probe_running: false,
+            daemon: DaemonView::default(),
+            api_addr: api_connect_addr(&api_bind),
+            node_child: Rc::new(RefCell::new(None)),
+            node_owned: false,
+            node_starting: false,
+            refreshing: false,
+            last_result_seen: None,
             busy: false,
             task_label: String::new(),
             log: String::new(),
             _subscriptions: subscriptions,
         };
-        app.start_probe(cx);
+        app.ensure_node_started(cx);
+        app.start_status_poll(cx);
         app
     }
 
@@ -702,60 +699,167 @@ impl DesktopApp {
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
     }
 
-    fn start_probe(&mut self, cx: &mut Context<Self>) {
-        if self.probe_running {
+    fn apply_daemon_status(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
+        let was_running_task = self.daemon.current_task.is_some();
+        match result {
+            Ok(body) => {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
+                    return;
+                };
+                let daemon = value.get("daemon").cloned().unwrap_or_default();
+                let running = daemon
+                    .get("running")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.daemon.api_online = true;
+                self.daemon.running = running;
+                if running {
+                    if let Some(peer_id) = daemon.get("peer_id").and_then(|v| v.as_str()) {
+                        self.daemon.peer_id = peer_id.to_string();
+                    }
+                    self.daemon.online_peers = daemon
+                        .get("online_peers")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    self.daemon.online_relays = daemon
+                        .get("online_relays")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    self.daemon.current_task = daemon
+                        .get("current_task")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    self.daemon.last_result = daemon
+                        .get("last_result")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    self.daemon.connected_peers = daemon
+                        .get("connected_peers")
+                        .and_then(|v| v.as_array())
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| {
+                                    Some(PeerView {
+                                        peer_id: item.get("peer_id")?.as_str()?.to_string(),
+                                        is_relay: item
+                                            .get("is_relay")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false),
+                                        rtt_ms: item.get("rtt_ms").and_then(|v| v.as_u64()),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
+                if let Some(last) = self.daemon.last_result.clone() {
+                    let task_finished = was_running_task && self.daemon.current_task.is_none();
+                    if self.last_result_seen.as_deref() != Some(last.as_str()) || task_finished {
+                        self.last_result_seen = Some(last.clone());
+                        self.append_log(&format!("[节点任务] {last}"));
+                        self.reload_books(cx);
+                    }
+                }
+            }
+            Err(_) => {
+                self.daemon = DaemonView::default();
+            }
+        }
+        self.busy = self.daemon.current_task.is_some() || self.node_starting;
+        self.task_label = self.daemon.current_task.clone().unwrap_or_else(|| {
+            if self.node_starting {
+                "启动节点".into()
+            } else {
+                String::new()
+            }
+        });
+    }
+
+    fn start_status_poll(&mut self, cx: &mut Context<Self>) {
+        let addr = self.api_addr.clone();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let target = addr.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { http_call(&target, "GET", "/api/v1/status", None) })
+                .await;
+            let alive = this
+                .update(cx, |app, cx| {
+                    app.refreshing = false;
+                    app.apply_daemon_status(result, cx);
+                    cx.notify();
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn ensure_node_started(&mut self, cx: &mut Context<Self>) {
+        if self.node_starting || self.daemon.running {
             return;
         }
-        self.probe_running = true;
-        self.probe_note = None;
+        self.node_starting = true;
+        self.busy = true;
         cx.notify();
-        let args = vec![
-            "probe".to_string(),
-            "--wait".to_string(),
-            "5".to_string(),
-            "--config".to_string(),
-            self.config_arg(),
-        ];
-        let port = self.config.network.port;
-        let task = cx.background_spawn(async move { run_node_cli_capture(args) });
+        let addr = self.api_addr.clone();
+        let config_path = self.config_path.clone();
+        let data_dir = self.config.identity.data_dir.clone();
+        let task = cx.background_spawn(async move {
+            if let Ok(body) = http_call(&addr, "GET", "/api/v1/status", None) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if value
+                        .pointer("/daemon/running")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        return Ok((false, None, body));
+                    }
+                }
+            }
+            let child = spawn_node_process(&config_path, &data_dir)?;
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(500));
+                if let Ok(body) = http_call(&addr, "GET", "/api/v1/status", None) {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+                        if value
+                            .pointer("/daemon/running")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            return Ok((true, Some(child), body));
+                        }
+                    }
+                }
+            }
+            Err("等待常驻节点上线超时，请查看 data_dir/node.log".to_string())
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
-                app.probe_running = false;
+                app.node_starting = false;
                 match result {
-                    Ok((stdout, _log)) => {
-                        match parse_probe_output(&stdout) {
-                            Some(ProbeOutcome::Report { bootstraps, peers }) => {
-                                let online = bootstraps.iter().filter(|b| b.connected).count();
-                                app.probe_bootstraps = bootstraps;
-                                app.probe_peers = peers;
-                                app.probe_note = None;
-                                app.append_log(&format!(
-                                    "中继检测完成：{online}/{} 个引导节点已连接",
-                                    app.probe_bootstraps.len()
-                                ));
-                            }
-                            Some(ProbeOutcome::Skipped) => {
-                                app.probe_bootstraps.clear();
-                                app.probe_peers.clear();
-                                app.probe_note = Some(format!(
-                                    "本机节点正在监听端口 {port}（已使用同一 identity.key，PeerId 与左侧一致）；为避免同一 PeerId 重复连接，跳过探测，中继连接由运行中的节点维护。"
-                                ));
-                                app.append_log("本机节点运行中，跳过中继探测（不会产生新 PeerId）");
-                            }
-                            None => {
-                                app.probe_bootstraps.clear();
-                                app.probe_peers.clear();
-                                app.probe_note = Some("中继检测失败：无法解析 probe 输出".to_string());
-                                app.append_log("中继检测失败：无法解析 probe 输出");
-                            }
+                    Ok((owned, child, body)) => {
+                        app.node_owned = owned;
+                        if let Some(child) = child {
+                            *app.node_child.borrow_mut() = Some(child);
                         }
+                        if owned {
+                            app.append_log("常驻节点已启动（GUI 托管，同一 identity.key）");
+                        } else {
+                            app.append_log("已附着到正在运行的 CLI 节点（同一 identity.key）");
+                        }
+                        app.apply_daemon_status(Ok(body), cx);
                     }
-                    Err(err) => {
-                        app.probe_bootstraps.clear();
-                        app.probe_peers.clear();
-                        app.probe_note = Some("中继检测失败，详情见日志".to_string());
-                        app.append_log(&format!("中继检测失败：\n{err}"));
+                    Err(e) => {
+                        app.node_owned = false;
+                        app.append_log(&format!("节点启动失败: {e}"));
+                        app.busy = false;
                     }
                 }
                 cx.notify();
@@ -764,48 +868,84 @@ impl DesktopApp {
         .detach();
     }
 
-    fn refresh_dashboard(&mut self, cx: &mut Context<Self>) {
-        self.dashboard = compute_dashboard(&self.config, &self.all_books);
-        self.start_probe(cx);
-        cx.notify();
-    }
-
-    fn spawn_cli(&mut self, label: &str, args: Vec<String>, refresh: bool, cx: &mut Context<Self>) {
-        if self.busy {
-            self.append_log("已有任务正在执行，请等待完成。");
+    fn stop_node(&mut self, cx: &mut Context<Self>) {
+        if !self.node_owned {
+            self.append_log("当前节点不是 GUI 启动的（CLI 节点），请在对应终端停止");
             cx.notify();
             return;
         }
-        let label = label.to_string();
-        self.busy = true;
-        self.task_label = label.clone();
-        self.log.clear();
-        self.append_log(&format!("正在{label}…"));
+        let stopped = if let Ok(mut slot) = self.node_child.try_borrow_mut() {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if stopped {
+            self.append_log("常驻节点已停止");
+        }
+        self.node_owned = false;
+        self.daemon.running = false;
+        self.daemon.api_online = false;
+        self.busy = false;
         cx.notify();
-        let task = cx.background_spawn(async move { run_node_cli(args) });
+    }
+
+    fn refresh_node_now(&mut self, cx: &mut Context<Self>) {
+        self.dashboard = compute_dashboard(&self.config, &self.all_books);
+        if !self.daemon.running {
+            self.ensure_node_started(cx);
+            return;
+        }
+        self.refreshing = true;
+        cx.notify();
+        let addr = self.api_addr.clone();
+        let task =
+            cx.background_spawn(async move { http_call(&addr, "GET", "/api/v1/status", None) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
-                app.busy = false;
-                app.task_label.clear();
-                match result {
-                    Ok(text) => {
-                        app.append_log(&text);
-                        app.append_log(&format!("[{label}] 完成"));
-                        if refresh {
-                            app.reload_books(cx);
-                        }
-                    }
-                    Err(err) => app.append_log(&format!("[{label}] 失败:\n{err}")),
-                }
+                app.refreshing = false;
+                app.apply_daemon_status(result, cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn config_arg(&self) -> String {
-        self.config_path.display().to_string()
+    fn submit_api_task(
+        &mut self,
+        label: &str,
+        path: &str,
+        body: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.daemon.running {
+            self.append_log(&format!("[{label}] 常驻节点未运行，请先启动节点"));
+            cx.notify();
+            return;
+        }
+        let addr = self.api_addr.clone();
+        let path = path.to_string();
+        let payload = body.to_string();
+        let label = label.to_string();
+        let task =
+            cx.background_spawn(async move { http_call(&addr, "POST", &path, Some(&payload)) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(_) => app.append_log(&format!("[{label}] 任务已提交，等待节点执行")),
+                    Err(e) => app.append_log(&format!("[{label}] 提交失败: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn start_download(&mut self, cx: &mut Context<Self>) {
@@ -822,16 +962,11 @@ impl DesktopApp {
         } else {
             PathBuf::from(output)
         };
-        let output = output_path.display().to_string();
-        let args = vec![
-            "download".to_string(),
-            alias,
-            "--output".to_string(),
-            output,
-            "--config".to_string(),
-            self.config_arg(),
-        ];
-        self.spawn_cli("下载", args, true, cx);
+        let body = serde_json::json!({
+            "alias": alias,
+            "output": output_path.display().to_string(),
+        });
+        self.submit_api_task("下载", "/api/v1/tasks/download", body, cx);
     }
 
     fn start_upload(&mut self, cx: &mut Context<Self>) {
@@ -843,57 +978,51 @@ impl DesktopApp {
         }
         let title = self.upload_title.read(cx).value().trim().to_string();
         let author = self.upload_author.read(cx).value().trim().to_string();
-        let mut args = vec!["upload".to_string(), file];
-        if !title.is_empty() {
-            args.extend(["--title".to_string(), title]);
-        }
-        if !author.is_empty() {
-            args.extend(["--author".to_string(), author]);
-        }
-        args.extend(["--config".to_string(), self.config_arg()]);
-        self.spawn_cli("上传", args, true, cx);
+        let body = serde_json::json!({
+            "file": file,
+            "title": if title.is_empty() { serde_json::Value::Null } else { serde_json::json!(title) },
+            "author": author,
+        });
+        self.submit_api_task("上传", "/api/v1/tasks/upload", body, cx);
     }
 
     fn start_import(&mut self, cx: &mut Context<Self>) {
-        let pack = self.import_pack.read(cx).value().trim().to_string();
-        if pack.is_empty() {
-            self.append_log("请输入要导入的数据包目录或文件路径。");
-            cx.notify();
-            return;
-        }
-        let metadata = join_list(self.import_metadata.read(cx).value());
-        let mut args = vec!["import".to_string(), pack];
-        for path in metadata {
-            args.extend(["--metadata".to_string(), path]);
-        }
-        if self.import_share {
-            args.push("--share".to_string());
-        }
-        args.extend(["--config".to_string(), self.config_arg()]);
-        self.spawn_cli("导入数据包", args, true, cx);
+        let _ = (&self.import_pack, &self.import_metadata, self.import_share);
+        self.append_log(
+            "导入任务暂未接入常驻节点 API：请先停止 GUI 节点后使用 `arcanet-node import`（后续接入 daemon 任务队列）",
+        );
+        cx.notify();
     }
 
     fn start_rebalance(&mut self, dry_run: bool, cx: &mut Context<Self>) {
-        let mut args = vec!["rebalance".to_string()];
-        if dry_run {
-            args.push("--dry-run".to_string());
-        }
-        args.extend(["--config".to_string(), self.config_arg()]);
         let label = if dry_run {
             "Rebalance 预览"
         } else {
             "Rebalance 执行"
         };
-        self.spawn_cli(label, args, !dry_run, cx);
+        self.submit_api_task(
+            label,
+            "/api/v1/tasks/rebalance",
+            serde_json::json!({ "dry_run": dry_run }),
+            cx,
+        );
     }
 
     fn start_diagnostics(&mut self, cx: &mut Context<Self>) {
-        let args = vec![
-            "diagnostics".to_string(),
-            "--config".to_string(),
-            self.config_arg(),
-        ];
-        self.spawn_cli("诊断", args, false, cx);
+        let addr = self.api_addr.clone();
+        let task = cx
+            .background_spawn(async move { http_call(&addr, "GET", "/api/v1/diagnostics", None) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(body) => app.append_log(&body),
+                    Err(e) => app.append_log(&format!("[诊断] 失败: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
@@ -951,7 +1080,10 @@ impl DesktopApp {
         next.log.level = log_level;
         match next.save(&self.config_path) {
             Ok(()) => {
-                let msg = format!("配置已保存：{}", self.config_path.display());
+                let msg = format!(
+                    "配置已保存：{}（修改数据目录/端口/引导地址后，请停止并重新启动节点生效）",
+                    self.config_path.display()
+                );
                 self.config = next;
                 self.reload_books(cx);
                 self.log.clear();
@@ -984,10 +1116,18 @@ impl DesktopApp {
         let card_bg = cx.theme().secondary;
         let radius = cx.theme().radius_lg;
         let stats = self.dashboard.clone();
+        let daemon = self.daemon.clone();
+        let node_owned = self.node_owned;
+        let node_starting = self.node_starting;
+        let refreshing = self.refreshing;
         let mode = self.config.network.mode.to_string();
         let port = self.config.network.port;
         let data_dir = redact_path(&self.config.identity.data_dir);
-        let peer_id = stats.peer_id.clone().unwrap_or_default();
+        let peer_id = if daemon.peer_id.is_empty() {
+            stats.peer_id.clone().unwrap_or_default()
+        } else {
+            daemon.peer_id.clone()
+        };
         let quota_pct = if stats.quota_bytes > 0 {
             stats.vault_bytes as f64 * 100.0 / stats.quota_bytes as f64
         } else {
@@ -1011,12 +1151,16 @@ impl DesktopApp {
         };
 
         let mut relay_rows: Vec<AnyElement> = Vec::new();
-        if let Some(note) = &self.probe_note {
+        if !daemon.running {
             relay_rows.push(
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child(note.clone())
+                    .child(if node_starting {
+                        "节点启动中…"
+                    } else {
+                        "节点未运行（点击右上角“启动节点”或先运行 arcanet-node run）"
+                    })
                     .into_any_element(),
             );
             for addr in &self.config.network.bootstraps {
@@ -1024,88 +1168,103 @@ impl DesktopApp {
                     div()
                         .text_xs()
                         .text_color(muted)
-                        .child(format!(
-                            "{} · 已配置（由本机节点使用）",
-                            bootstrap_host(addr)
-                        ))
+                        .child(format!("已配置 {}", bootstrap_host(addr)))
                         .into_any_element(),
                 );
             }
-        } else if self.probe_bootstraps.is_empty() {
+        } else {
             if self.config.network.bootstraps.is_empty() {
                 relay_rows.push(
                     div()
                         .text_sm()
-                        .text_color(muted)
-                        .child("未配置引导节点（请在设置中填写 network.bootstraps）")
+                        .text_color(cx.theme().danger)
+                        .child("未配置引导节点（network.bootstraps），无法发现其他节点")
                         .into_any_element(),
                 );
-            } else {
-                for addr in &self.config.network.bootstraps {
-                    relay_rows.push(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(bootstrap_host(addr))
-                            .into_any_element(),
-                    );
-                }
             }
-        } else {
-            for item in &self.probe_bootstraps {
+            for peer in daemon.connected_peers.iter().filter(|p| p.is_relay) {
                 let addr = self
                     .config
                     .network
                     .bootstraps
                     .iter()
-                    .find(|a| a.contains(&item.peer_id))
+                    .find(|a| a.contains(&peer.peer_id))
                     .map(|a| bootstrap_host(a))
-                    .unwrap_or_else(|| short_peer_id(&item.peer_id));
-                let rtt = item
+                    .unwrap_or_else(|| "relay".into());
+                let rtt = peer
                     .rtt_ms
                     .map(|ms| format!(" · {ms} ms"))
                     .unwrap_or_default();
-                let status = if item.connected {
-                    "● 在线"
-                } else {
-                    "○ 未连接"
-                };
-                let status_color = if item.connected {
-                    cx.theme().success
-                } else {
-                    cx.theme().danger
-                };
                 relay_rows.push(
                     h_flex()
                         .items_center()
                         .gap_2()
-                        .child(div().text_sm().text_color(status_color).child(status))
                         .child(
                             div()
                                 .text_sm()
-                                .child(format!("{addr} · {}{rtt}", short_peer_id(&item.peer_id))),
+                                .text_color(cx.theme().success)
+                                .child("● 在线"),
                         )
+                        .child(div().text_sm().child(format!(
+                            "中继 {addr} · {}{rtt}",
+                            short_peer_id(&peer.peer_id)
+                        )))
                         .into_any_element(),
                 );
             }
-            for peer in &self.probe_peers {
-                if !peer.is_bootstrap {
-                    let rtt = peer
-                        .rtt_ms
-                        .map(|ms| format!(" · {ms} ms"))
-                        .unwrap_or_default();
+            for addr in &self.config.network.bootstraps {
+                let pid = addr.rsplit("/p2p/").next().unwrap_or("");
+                if !daemon
+                    .connected_peers
+                    .iter()
+                    .any(|p| p.is_relay && p.peer_id == pid)
+                {
                     relay_rows.push(
                         div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!(
-                                "其他已连接节点：{}{rtt}",
-                                short_peer_id(&peer.peer_id)
-                            ))
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(format!("○ 未连接 {}", bootstrap_host(addr)))
                             .into_any_element(),
                     );
                 }
             }
+            for peer in daemon.connected_peers.iter().filter(|p| !p.is_relay) {
+                let rtt = peer
+                    .rtt_ms
+                    .map(|ms| format!(" · {ms} ms"))
+                    .unwrap_or_default();
+                relay_rows.push(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().success)
+                                .child("● 在线"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("普通 peer {}{rtt}", short_peer_id(&peer.peer_id))),
+                        )
+                        .into_any_element(),
+                );
+            }
+            let storage_nodes = 1 + daemon.online_peers;
+            relay_rows.push(
+                div()
+                    .text_xs()
+                    .text_color(if storage_nodes >= 4 {
+                        cx.theme().success
+                    } else {
+                        muted
+                    })
+                    .child(format!(
+                        "存储节点（含本机）：{storage_nodes} / 4；中继不存储书籍数据"
+                    ))
+                    .into_any_element(),
+            );
         }
         v_flex()
             .flex_1()
@@ -1118,15 +1277,17 @@ impl DesktopApp {
                     .child(div().text_xl().font_semibold().child("Dashboard"))
                     .child(
                         Button::new("dashboard-refresh")
-                            .label(if self.probe_running {
+                            .label(if refreshing || node_starting {
                                 "刷新中…"
-                            } else {
+                            } else if daemon.running {
                                 "刷新状态"
+                            } else {
+                                "启动节点"
                             })
                             .small()
                             .outline()
-                            .disabled(self.probe_running)
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_dashboard(cx))),
+                            .disabled(refreshing || node_starting)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_node_now(cx))),
                     ),
             )
             .child(
@@ -1176,7 +1337,32 @@ impl DesktopApp {
                             .border_1()
                             .border_color(border)
                             .bg(card_bg)
-                            .child(div().text_sm().text_color(muted).child("节点身份"))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_sm().text_color(muted).child("节点身份"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if daemon.running {
+                                                cx.theme().success
+                                            } else {
+                                                cx.theme().danger
+                                            })
+                                            .child(if daemon.running {
+                                                if node_owned {
+                                                    "● 运行中（GUI 托管）"
+                                                } else {
+                                                    "● 运行中（附着 CLI 节点）"
+                                                }
+                                            } else if node_starting {
+                                                "启动中…"
+                                            } else {
+                                                "○ 未运行"
+                                            }),
+                                    ),
+                            )
                             .child(
                                 h_flex()
                                     .items_center()
@@ -1214,6 +1400,35 @@ impl DesktopApp {
                                                 }
                                             })),
                                     )
+                                    .when(!daemon.running, |el| {
+                                        el.child(
+                                            Button::new("start-node")
+                                                .label(if node_starting {
+                                                    "启动中…"
+                                                } else {
+                                                    "启动节点"
+                                                })
+                                                .small()
+                                                .primary()
+                                                .disabled(node_starting)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ensure_node_started(cx)
+                                                })),
+                                        )
+                                    })
+                                    .when(daemon.running && node_owned, |el| {
+                                        el.child(
+                                            Button::new("stop-node")
+                                                .label("停止节点")
+                                                .small()
+                                                .danger()
+                                                .on_click(
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.stop_node(cx)
+                                                    }),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .text_xs()
@@ -1544,7 +1759,7 @@ impl DesktopApp {
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child("导入本地已有数据包到规范存储并按 book_id 去重；可选 metadata 用于恢复标题/作者/duxiu_ssid。"),
+                    .child("导入本地已有数据包到规范存储并按 book_id 去重；可选 metadata 用于恢复标题/作者/duxiu_ssid。常驻节点模式下导入任务尚未接入 API，暂请停止节点后使用 CLI `arcanet-node import`。"),
             )
             .child(div().text_sm().child("数据包目录或文件"))
             .child(Input::new(&self.import_pack))
@@ -1569,9 +1784,9 @@ impl DesktopApp {
                     )
                     .child(
                         Button::new("do-import")
-                            .label(if busy { "执行中…" } else { "导入数据包" })
+                            .label("导入数据包（待接入）")
                             .primary()
-                            .disabled(busy)
+                            .disabled(true)
                             .on_click(cx.listener(|this, _, _, cx| this.start_import(cx))),
                     ),
             )
@@ -1815,8 +2030,16 @@ impl Render for DesktopApp {
         let book_count = self.all_books.len();
         let busy_text = if self.busy {
             format!("任务执行中：{}", self.task_label)
+        } else if self.daemon.running {
+            if self.node_owned {
+                "节点：运行中（GUI 托管）".to_string()
+            } else {
+                "节点：运行中（附着 CLI）".to_string()
+            }
+        } else if self.node_starting {
+            "节点：启动中…".to_string()
         } else {
-            "空闲".to_string()
+            "节点：未运行".to_string()
         };
         let page = self.page;
         let nav_buttons: Vec<Button> = Page::ALL

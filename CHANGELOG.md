@@ -46,6 +46,9 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
   - 存储配额 `network.quota_bytes` 最小 1 GiB；桌面设置新增 quota GiB 编辑项
   - 桌面端调用 CLI 子进程时 Windows 使用 `CREATE_NO_WINDOW`，刷新状态不再弹出 cmd 窗口，按钮显示“刷新中…”
   - 设置页署名同意改为标准 Switch 开关，并在旁边明确显示“当前：已开启 / 已关闭”
+  - **只开 GUI 即常驻在线**：桌面端启动时自动启动并托管 `arcanet-node run`（或附着已运行的 CLI 节点），关闭 GUI/停止按钮停止托管节点；同一 `identity.key`；两个只打开 GUI 的 peer 连接相同 bootstrap 后能互相发现
+  - `arcanet-node run` 启动本地 API 与任务通道；新增 `GET /api/v1/status` 实时 `daemon` 状态（connected_peers/roles/RTT/online_peers/current_task/last_result）、`POST /api/v1/tasks/download|upload|rebalance`；`/api/v1/events` SSE 改为 1 秒推送实时状态；桌面端下载/上传/Rebalance/诊断改为调用该 API，不再为每次操作启动一次性节点
+  - Dashboard 显示“存储节点（含本机）：N/4（中继不存储书籍数据）”；GUI 导入数据包暂标记“待接入”，仍使用 CLI
   - 新增 CLI `arcanet-node probe [--wait N]`：输出 bootstraps 与已连接节点的 JSON（含 connected、rtt_ms、is_bootstrap）；probe 使用与节点相同的 `identity.key`（同一 PeerId），若配置端口已被运行中的节点占用则返回 `{"skipped":"port_in_use"}` 并跳过探测，避免同一 PeerId 重复连接；Dashboard 显示与操作始终基于 `<data_dir>/identity.key`
 - `crates/arcanet-node/src/import.rs`：AAC 数据包解包/导入协议与魔数类型提示
 - 文档：新增 `docs/开发日志.md`（数据包格式、解包方式、实测结果）

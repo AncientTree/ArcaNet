@@ -13,6 +13,7 @@ categories = ["web-programming"]
 anyhow.workspace = true
 arcanet-config = { path = "../arcanet-config" }
 arcanet-core = { path = "../arcanet-core" }
+arcanet-p2p = { path = "../arcanet-p2p" }
 arcanet-storage = { path = "../arcanet-storage" }
 axum.workspace = true
 futures.workspace = true

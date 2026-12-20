@@ -701,7 +701,7 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                 net.dial_peer,
                 vault,
                 manifest_paths,
-                Some(task),
+                arcanet_p2p::PeerRunMode::OneShot(task),
             )
             .await?;
         }
@@ -744,7 +744,7 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                 None,
                 vault,
                 manifest_paths,
-                Some(task),
+                arcanet_p2p::PeerRunMode::OneShot(task),
             )
             .await;
             let _ = std::fs::remove_dir_all(&probe_dir);
@@ -790,7 +790,7 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                     net.dial_peer,
                     vault,
                     manifest_paths,
-                    Some(task),
+                    arcanet_p2p::PeerRunMode::OneShot(task),
                 )
                 .await?;
             }
@@ -822,6 +822,19 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                         store_dir: net.data_dir.join("manifest_blobs"),
                         manifests_dir: net.manifest_dir.clone(),
                     };
+                    let (task_tx, task_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let status = Arc::new(std::sync::Mutex::new(arcanet_p2p::DaemonStatus {
+                        running: true,
+                        peer_id: PeerId::from(keypair.public()).to_string(),
+                        ..Default::default()
+                    }));
+                    arcanet_api::spawn_with_control(
+                        config_path.to_path_buf(),
+                        arcanet_api::DaemonControl {
+                            status: status.clone(),
+                            task_tx,
+                        },
+                    );
                     arcanet_p2p::run_peer_node(
                         keypair,
                         net.port,
@@ -829,7 +842,10 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                         net.dial_peer,
                         vault,
                         manifest_paths,
-                        None,
+                        arcanet_p2p::PeerRunMode::Daemon(arcanet_p2p::PeerControl {
+                            task_rx,
+                            status,
+                        }),
                     )
                     .await?;
                 }
@@ -878,7 +894,7 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                 net.dial_peer,
                 vault,
                 manifest_paths,
-                Some(task),
+                arcanet_p2p::PeerRunMode::OneShot(task),
             )
             .await?;
         }
@@ -930,7 +946,7 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                 net.dial_peer,
                 vault,
                 manifest_paths,
-                Some(task),
+                arcanet_p2p::PeerRunMode::OneShot(task),
             )
             .await?;
         }
