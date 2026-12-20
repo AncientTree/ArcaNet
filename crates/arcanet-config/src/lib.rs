@@ -79,6 +79,7 @@ pub struct Config {
     pub api: ApiConfig,
     pub ui: UiConfig,
     pub log: LogConfig,
+    pub volunteer: VolunteerConfig,
 }
 
 impl Default for Config {
@@ -91,6 +92,7 @@ impl Default for Config {
             api: ApiConfig::default(),
             ui: UiConfig::default(),
             log: LogConfig::default(),
+            volunteer: VolunteerConfig::default(),
         }
     }
 }
@@ -196,6 +198,16 @@ impl Default for LogConfig {
             level: DEFAULT_LOG_LEVEL.to_string(),
         }
     }
+}
+
+/// Volunteer tester attribution settings (display name + consent).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VolunteerConfig {
+    /// Display name used for attribution in the test history (may be a pseudonym).
+    pub display_name: String,
+    /// Explicit consent to publish display_name + public PeerId in test history.
+    pub consent_attribution: bool,
 }
 
 /// Default config file path: `%APPDATA%\ArcaNet\config.toml` on Windows,
@@ -335,6 +347,16 @@ impl Config {
             "ui.language" => self.ui.language = value.to_string(),
             "ui.theme" => self.ui.theme = value.to_string(),
             "log.level" => self.log.level = value.to_string(),
+            "volunteer.display_name" => self.volunteer.display_name = value.to_string(),
+            "volunteer.consent_attribution" => {
+                self.volunteer.consent_attribution =
+                    value
+                        .parse::<bool>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
             other => return Err(ConfigError::UnknownKey(other.to_string())),
         }
         self.validate()
@@ -357,6 +379,8 @@ impl Config {
             "ui.language" => self.ui.language.clone(),
             "ui.theme" => self.ui.theme.clone(),
             "log.level" => self.log.level.clone(),
+            "volunteer.display_name" => self.volunteer.display_name.clone(),
+            "volunteer.consent_attribution" => self.volunteer.consent_attribution.to_string(),
             other => return Err(ConfigError::UnknownKey(other.to_string())),
         };
         Ok(value)
@@ -455,6 +479,13 @@ mod tests {
             r#"["/ip4/127.0.0.1/udp/4001/quic-v1/p2p/abc"]"#
         );
         assert_eq!(config.tasks.upload_targets.len(), 2);
+        config.set("volunteer.display_name", "测试员甲").unwrap();
+        config.set("volunteer.consent_attribution", "true").unwrap();
+        assert_eq!(config.get("volunteer.display_name").unwrap(), "测试员甲");
+        assert!(config.volunteer.consent_attribution);
+        assert!(config
+            .set("volunteer.consent_attribution", "maybe")
+            .is_err());
     }
 
     #[test]

@@ -112,6 +112,7 @@ CLI 临时参数 > 环境变量 > `config.toml` > 内置默认值。
 | `arcanet-node list [--missing-title] [--filter 文本] [--json]` | 列出本地 manifest 库中的书名/作者/size/md5/book_id（按标题排序；`--json` 输出 JSON Lines） |
 | `arcanet-node import <PACK_DIR\|FILE> [--metadata <FILE_OR_DIR>]... [--max-file-size N] [--dry-run] [--share]` | 导入 ATor/AA `upload_files` 数据包到本地规范存储；`--metadata` 自动识别 `upload_files`/`upload_records`/`duxiu_records`（恢复标题/作者/原始路径并校验 md5）；`--share` 导入后立即联网按节点分散分片 |
 | `arcanet-node rebalance [--dry-run] [--limit N]` | 将本地已有分片按 4 节点分散放置重新分配：推送不属于本机的分片并在确认后删除本地副本（本地只留约 1/4） |
+| `arcanet-node diagnostics [--output <FILE>]` | 输出本机诊断 JSON（版本、PeerId、Vault/书目统计、志愿者署名配置；不含私钥），用于测试报告/日志导出 |
 
 常用配置项（完整见 `config show`）：
 
@@ -126,6 +127,7 @@ CLI 临时参数 > 环境变量 > `config.toml` > 内置默认值。
 | `tasks.upload_targets` | 默认上传存储节点 PeerId 列表 |
 | `tasks.manifest_dir` | 相对 `data_dir` 的 manifest 目录（默认 `manifests`） |
 | `api.bind` / `ui.language` / `ui.theme` | 本地 API（未来 WebUI）与界面设置 |
+| `volunteer.display_name` / `volunteer.consent_attribution` | 志愿者测试署名显示名（可化名）与署名同意开关 |
 | `log.level` | 日志级别 |
 
 `run/upload/download/lookup` 支持 `--data-dir`、`--port`、`--quota-bytes`、`--public-ip`、`--bootstrap`、`--dial-peer` 临时覆盖配置；`RUST_LOG` 可覆盖日志过滤。

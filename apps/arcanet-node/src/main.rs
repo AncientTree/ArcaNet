@@ -40,6 +40,8 @@ enum Command {
     List(ListArgs),
     /// 将本地分片按 4 节点分散放置重新分配到网络（本地只保留 1/4）
     Rebalance(RebalanceArgs),
+    /// 输出本机诊断信息（不含私钥），供测试报告/导出日志使用
+    Diagnostics(DiagnosticsArgs),
     /// 导入 ATor / Anna's Archive 数据包到本地规范存储（确定性去重）
     Import(ImportArgs),
     /// 查看或修改 config.toml
@@ -136,6 +138,15 @@ struct RebalanceArgs {
     /// 最多处理多少个 manifest（便于测试）
     #[arg(long)]
     limit: Option<usize>,
+    #[command(flatten)]
+    overrides: Overrides,
+}
+
+#[derive(Args)]
+struct DiagnosticsArgs {
+    /// 将 JSON 写入文件（默认打印到 stdout）
+    #[arg(long)]
+    output: Option<PathBuf>,
     #[command(flatten)]
     overrides: Overrides,
 }
@@ -430,6 +441,72 @@ fn list_local(manifest_dir: &Path, args: &ListArgs) -> Result<()> {
     Ok(())
 }
 
+fn diagnostics(
+    config: &Config,
+    config_path: &Path,
+    net: &EffectiveNetwork,
+    output: Option<&Path>,
+) -> Result<()> {
+    let peer_id = std::fs::read(net.data_dir.join("identity.key"))
+        .ok()
+        .and_then(|bytes| libp2p::identity::Keypair::from_protobuf_encoding(&bytes).ok())
+        .map(|kp| PeerId::from(kp.public()).to_string());
+    let vault_root = net.data_dir.join("vault");
+    let (vault_exists, chunk_count, usage_bytes, quota_bytes) = if vault_root.is_dir() {
+        let vault = Vault::open(&vault_root, net.quota_bytes)?;
+        (
+            true,
+            vault.chunk_count()?,
+            vault.usage_bytes()?,
+            vault.quota_bytes(),
+        )
+    } else {
+        (false, 0, 0, net.quota_bytes)
+    };
+    let manifest_count = if net.manifest_dir.is_dir() {
+        std::fs::read_dir(&net.manifest_dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+            .count()
+    } else {
+        0
+    };
+    let info = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "config_path": config_path.display().to_string(),
+        "mode": net.mode.to_string(),
+        "data_dir": net.data_dir.display().to_string(),
+        "manifest_dir": net.manifest_dir.display().to_string(),
+        "peer_id": peer_id,
+        "vault": {
+            "exists": vault_exists,
+            "chunk_count": chunk_count,
+            "usage_bytes": usage_bytes,
+            "quota_bytes": quota_bytes,
+        },
+        "manifest_count": manifest_count,
+        "bootstrap_count": net.bootstraps.len(),
+        "ui_language": config.ui.language,
+        "volunteer": {
+            "display_name": config.volunteer.display_name,
+            "consent_attribution": config.volunteer.consent_attribution,
+        },
+    });
+    let text = serde_json::to_string_pretty(&info)?;
+    if let Some(path) = output {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, text)?;
+        eprintln!("诊断信息已写入 {}", path.display());
+    } else {
+        println!("{text}");
+    }
+    Ok(())
+}
+
 fn lookup_local(manifest_dir: &Path, query: &str) -> Result<()> {
     let (kind, value) = if let Some(rest) = query.strip_prefix("md5:") {
         ("md5", rest.trim().to_ascii_lowercase())
@@ -555,6 +632,10 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
         Command::List(args) => {
             let net = resolve_network(config, &args.overrides)?;
             list_local(&net.manifest_dir, &args)?;
+        }
+        Command::Diagnostics(args) => {
+            let net = resolve_network(config, &args.overrides)?;
+            diagnostics(config, config_path, &net, args.output.as_deref())?;
         }
         Command::Rebalance(args) => {
             let net = resolve_network(config, &args.overrides)?;
