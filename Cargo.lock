@@ -417,6 +417,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcanet-desktop"
+version = "0.2.0-alpha"
+dependencies = [
+ "arcanet-config",
+ "arcanet-core",
+ "gpui-kit",
+]
+
+[[package]]
 name = "arcanet-gpui-spike"
 version = "0.2.0-alpha"
 dependencies = [

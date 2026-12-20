@@ -172,8 +172,11 @@ cargo build --release
 ```text
 ArcaNet/
 ├── apps/
-│   └── arcanet-node/          # 统一二进制入口（run/upload/download/lookup/config）
+│   ├── arcanet-node/          # 统一二进制入口（run/upload/download/lookup/list/import/rebalance/diagnostics/config）
+│   ├── arcanet-gpui-spike/    # GPUI Kit 技术验证（非默认成员）
+│   └── arcanet-desktop/       # GPUI 桌面端（开发中，非默认成员）
 ├── crates/
+│   ├── arcanet-api/           # 本地 Axum HTTP/SSE API
 │   ├── arcanet-config/        # CLI / daemon / WebUI 共用的 config.toml schema
 │   ├── arcanet-core/          # 确定性加密、自适应 RS 纠删码、Canonical Manifest、PaymentProvider
 │   ├── arcanet-storage/       # 本地分片仓库（5 GiB 配额、LRU、哈希分桶）

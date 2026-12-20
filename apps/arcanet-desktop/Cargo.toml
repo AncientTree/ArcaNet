@@ -1,0 +1,13 @@
+[package]
+name = "arcanet-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+arcanet-config = { path = "../../crates/arcanet-config" }
+arcanet-core = { path = "../../crates/arcanet-core" }
+gpui-kit.workspace = true
