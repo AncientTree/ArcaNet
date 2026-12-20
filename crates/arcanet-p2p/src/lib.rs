@@ -1,4 +1,5 @@
 pub mod chunk;
+pub mod placement;
 
 use anyhow::{bail, Context, Result};
 use arcanet_core::{
@@ -14,7 +15,7 @@ use libp2p::{
     multiaddr::Protocol,
     noise, ping, relay,
     request_response::{self, OutboundRequestId},
-    swarm::{NetworkBehaviour, Swarm, SwarmEvent},
+    swarm::{dial_opts::DialOpts, NetworkBehaviour, Swarm, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
 };
 use std::{
@@ -68,9 +69,17 @@ pub struct DownloadOptions {
 }
 
 #[derive(Debug, Clone)]
+pub struct RebalanceOptions {
+    pub manifests_dir: PathBuf,
+    pub dry_run: bool,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
 pub enum PeerTask {
     Upload(UploadOptions),
     Download(DownloadOptions),
+    Rebalance(RebalanceOptions),
 }
 
 /// 加载或生成持久化节点密钥，保证重启后 PeerId 不变
@@ -94,6 +103,32 @@ fn short_id(id: &str) -> &str {
 
 fn default_manifest_path(file: &Path) -> PathBuf {
     PathBuf::from(format!("{}.manifest.json", file.display()))
+}
+
+fn announce_chunk(kad: &mut kad::Behaviour<kad::store::MemoryStore>, chunk_id: &str) {
+    let key = kad::RecordKey::new(&chunk_id.as_bytes());
+    if let Err(e) = kad.start_providing(key) {
+        warn!("[Provider] 公告分片 {} 失败: {}", short_id(chunk_id), e);
+    }
+}
+
+fn stop_announce_chunk(kad: &mut kad::Behaviour<kad::store::MemoryStore>, chunk_id: &str) {
+    let key = kad::RecordKey::new(&chunk_id.as_bytes());
+    kad.stop_providing(&key);
+}
+
+fn announce_vault_chunks(
+    kad: &mut kad::Behaviour<kad::store::MemoryStore>,
+    vault: &Vault,
+) -> usize {
+    let Ok(ids) = vault.list_chunk_ids() else {
+        return 0;
+    };
+    for id in &ids {
+        let key = kad::RecordKey::new(&id.as_bytes());
+        let _ = kad.start_providing(key);
+    }
+    ids.len()
 }
 
 /// 1. 公网 VPS 引导 + 中继节点行为
@@ -267,6 +302,7 @@ pub async fn run_relay_node(
         info!("Bootstrap Addr (TCP):  {}/p2p/{}", tcp_ext, local_peer_id);
     }
 
+    let mut announced_existing = false;
     loop {
         match swarm.select_next_some().await {
             SwarmEvent::NewListenAddr { address, .. } => {
@@ -280,6 +316,13 @@ pub async fn run_relay_node(
                     peer_id,
                     endpoint.get_remote_address()
                 );
+                if !announced_existing && swarm.connected_peers().next().is_some() {
+                    let count = announce_vault_chunks(&mut swarm.behaviour_mut().kademlia, &vault);
+                    announced_existing = true;
+                    if count > 0 {
+                        info!("[Provider] 已公告本地 {} 个分片", count);
+                    }
+                }
             }
             SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
                 info!("[Disconnected] Peer={} cause={:?}", peer_id, cause);
@@ -302,7 +345,12 @@ pub async fn run_relay_node(
                         request, channel, ..
                     } = message
                     {
+                        let stored_chunk = match &request {
+                            ChunkProtocolRequest::Put { chunk_id, .. } => Some(chunk_id.clone()),
+                            _ => None,
+                        };
                         let response = handle_chunk_request(&vault, peer, request);
+                        let stored_ok = matches!(response, ChunkProtocolResponse::Stored { .. });
                         if let Err(e) = swarm.behaviour_mut().chunk.send_response(channel, response)
                         {
                             warn!(
@@ -310,6 +358,11 @@ pub async fn run_relay_node(
                                 peer,
                                 response_summary(&e)
                             );
+                        }
+                        if stored_ok {
+                            if let Some(chunk_id) = stored_chunk {
+                                announce_chunk(&mut swarm.behaviour_mut().kademlia, &chunk_id);
+                            }
                         }
                     }
                 }
@@ -354,6 +407,30 @@ struct UploadSending {
     total: usize,
 }
 
+struct RebalanceJob {
+    chunk_id: String,
+    target: PeerId,
+    attempts: u32,
+    in_flight: bool,
+    done: bool,
+    failed: bool,
+    size: u64,
+}
+
+struct RebalanceRun {
+    opts: RebalanceOptions,
+    initialized: bool,
+    jobs: Vec<RebalanceJob>,
+    in_flight: HashMap<OutboundRequestId, usize>,
+    /// Chunk ids that placement assigns to this node for at least one book;
+    /// they must not be deleted even if another book assigns them remotely.
+    keep_local: HashSet<String>,
+    pushed: usize,
+    failed: usize,
+    freed_bytes: u64,
+    wait_logged: Option<usize>,
+}
+
 struct PendingFetch {
     attempts: u32,
     in_flight: bool,
@@ -370,6 +447,9 @@ struct DownloadRun {
     total: usize,
     initialized: bool,
     last_progress: Instant,
+    provider_queries: HashMap<kad::QueryId, String>,
+    provider_tried_queries: HashSet<String>,
+    known_providers: HashMap<String, Vec<PeerId>>,
 }
 
 impl DownloadRun {
@@ -403,6 +483,7 @@ enum PeerTaskState {
     UploadWait { opts: UploadOptions },
     Uploading(UploadSending),
     Downloading(DownloadRun),
+    Rebalancing(RebalanceRun),
 }
 
 enum TaskDrive {
@@ -503,6 +584,30 @@ fn handle_chunk_response(
                 }
             }
         }
+        PeerTaskState::Rebalancing(rb) => {
+            let Some(job_idx) = rb.in_flight.remove(&request_id) else {
+                warn!("[Rebalance] 未知 request_id 的响应 {:?}", request_id);
+                return;
+            };
+            let Some(job) = rb.jobs.get_mut(job_idx) else {
+                return;
+            };
+            match response {
+                ChunkProtocolResponse::Stored { chunk_id } if chunk_id == job.chunk_id => {
+                    job.done = true;
+                    info!("[Rebalance] 分片 {} 已推送至 {}", short_id(&chunk_id), peer);
+                }
+                other => {
+                    job.in_flight = false;
+                    warn!(
+                        "[Rebalance] 推送分片 {} 至 {} 失败: {}",
+                        short_id(&job.chunk_id),
+                        peer,
+                        response_summary(&other)
+                    );
+                }
+            }
+        }
         PeerTaskState::UploadWait { .. } => {}
     }
 }
@@ -550,6 +655,17 @@ fn handle_outbound_failure(
                     peer,
                     error
                 );
+            }
+        }
+        PeerTaskState::Rebalancing(rb) => {
+            if let Some(job_idx) = rb.in_flight.remove(&request_id) {
+                if let Some(job) = rb.jobs.get_mut(job_idx) {
+                    job.in_flight = false;
+                    if fatal {
+                        job.attempts = MAX_ATTEMPTS;
+                    }
+                }
+                warn!("[Rebalance] 推送分片 -> {} 失败: {}", peer, error);
             }
         }
         PeerTaskState::UploadWait { .. } => {}
@@ -622,16 +738,45 @@ fn drive_task(
             drop(file_data);
 
             let total = encoded.chunks.len();
-            let nodes = 1 + targets.len();
+            let shards_per_stripe = encoded.manifest.shards_per_stripe();
+            let mut nodes: Vec<PeerId> = vec![local];
+            nodes.extend(targets.iter().copied());
+            let mut seen_nodes = HashSet::new();
+            nodes.retain(|p| seen_nodes.insert(*p));
+            let min_nodes = placement::min_storage_nodes(shards_per_stripe);
+            if nodes.len() < min_nodes {
+                bail!(
+                    "在线存储节点不足（当前 {} 个，至少需要 {} 个：本机 + {} 个在线节点），无法分散整书；请等待更多节点连接",
+                    nodes.len(),
+                    min_nodes,
+                    min_nodes.saturating_sub(1)
+                );
+            }
+            let placement_book_id = encoded.manifest.book_id.clone();
+            let mut stripe_assignments: Vec<Vec<PeerId>> =
+                Vec::with_capacity(encoded.manifest.stripes.len());
+            for stripe_index in 0..encoded.manifest.stripes.len() {
+                let assigned = placement::assign_stripe(
+                    &placement_book_id,
+                    stripe_index,
+                    &nodes,
+                    shards_per_stripe,
+                )
+                .ok_or_else(|| anyhow::anyhow!("分片放置失败：在线节点不足"))?;
+                stripe_assignments.push(assigned);
+            }
+
             let mut pending = HashMap::new();
             let mut local_count = 0usize;
-
             for (idx, chunk) in encoded.chunks.iter().enumerate() {
-                let slot = idx % nodes;
-                if slot == 0 {
+                let stripe_index = idx / shards_per_stripe;
+                let shard_index = idx % shards_per_stripe;
+                let target = stripe_assignments[stripe_index][shard_index];
+                if target == local {
                     vault.put_chunk(&chunk.id, &chunk.data).with_context(|| {
                         format!("写入本地分片 {} 失败（配额不足？）", short_id(&chunk.id))
                     })?;
+                    announce_chunk(&mut swarm.behaviour_mut().kademlia, &chunk.id);
                     local_count += 1;
                     info!(
                         "[Upload] 本地存储分片 {} ({} 字节)",
@@ -642,7 +787,7 @@ fn drive_task(
                     pending.insert(
                         idx,
                         PendingPut {
-                            peer: targets[slot - 1],
+                            peer: target,
                             attempts: 0,
                             in_flight: false,
                         },
@@ -654,7 +799,7 @@ fn drive_task(
                 "[Upload] 开始: book_id={} 共 {} 个分片，分布到 {} 个节点（本地 {} / 远端 {}）",
                 short_id(&encoded.manifest.book_id),
                 total,
-                nodes,
+                nodes.len(),
                 local_count,
                 remote_count
             );
@@ -840,6 +985,28 @@ fn drive_task(
                 return Ok(TaskDrive::Continue);
             }
 
+            // When every connected peer has already been tried for a chunk,
+            // ask the Kademlia DHT who provides it.
+            let query_ids: Vec<String> = dl
+                .pending
+                .iter()
+                .filter(|(id, p)| {
+                    !p.in_flight
+                        && connected.iter().all(|c| p.tried.contains(c))
+                        && !dl.provider_tried_queries.contains(*id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in query_ids {
+                let query_id = swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .get_providers(kad::RecordKey::new(&id.as_bytes()));
+                dl.provider_queries.insert(query_id, id.clone());
+                dl.provider_tried_queries.insert(id.clone());
+                info!("[Download] 查询分片 {} 的 provider", short_id(&id));
+            }
+
             let mut budget = MAX_INFLIGHT_FETCH.saturating_sub(dl.in_flight.len());
             if budget == 0 {
                 return Ok(TaskDrive::Continue);
@@ -925,6 +1092,232 @@ fn drive_task(
             }
             Ok(TaskDrive::Continue)
         }
+        PeerTaskState::Rebalancing(rb) => {
+            let local = *swarm.local_peer_id();
+            if !rb.initialized {
+                let mut nodes: Vec<PeerId> = vec![local];
+                for peer in swarm.connected_peers().copied() {
+                    if !nodes.contains(&peer) {
+                        nodes.push(peer);
+                    }
+                }
+                let min_nodes = placement::min_storage_nodes(4);
+                if nodes.len() < min_nodes {
+                    if rb.wait_logged != Some(nodes.len()) {
+                        info!(
+                            "[Rebalance] 等待在线存储节点：当前 {} 个，至少需要 {} 个（本机 + {} 个在线节点）",
+                            nodes.len(),
+                            min_nodes,
+                            min_nodes.saturating_sub(1)
+                        );
+                        rb.wait_logged = Some(nodes.len());
+                    }
+                    return Ok(TaskDrive::Continue);
+                }
+                rb.wait_logged = None;
+
+                let mut manifest_files: Vec<PathBuf> = fs::read_dir(&rb.opts.manifests_dir)
+                    .with_context(|| {
+                        format!(
+                            "读取 manifests 目录失败: {}",
+                            rb.opts.manifests_dir.display()
+                        )
+                    })?
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+                    .collect();
+                manifest_files.sort();
+                if let Some(limit) = rb.opts.limit {
+                    manifest_files.truncate(limit);
+                }
+                let manifest_count = manifest_files.len();
+                let mut jobs_map: HashMap<(String, PeerId), RebalanceJob> = HashMap::new();
+                let mut keep_local: HashSet<String> = HashSet::new();
+                for path in manifest_files {
+                    let Ok(json) = fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let Ok(envelope) = ManifestEnvelope::from_json(&json) else {
+                        continue;
+                    };
+                    let core = &envelope.core;
+                    let shards_per_stripe = core.shards_per_stripe();
+                    for (stripe_index, stripe) in core.stripes.iter().enumerate() {
+                        let Some(assigned) = placement::assign_stripe(
+                            &core.book_id,
+                            stripe_index,
+                            &nodes,
+                            shards_per_stripe,
+                        ) else {
+                            continue;
+                        };
+                        for (shard_index, chunk_id) in stripe.iter().enumerate() {
+                            let target = assigned[shard_index];
+                            if target == local {
+                                keep_local.insert(chunk_id.clone());
+                                continue;
+                            }
+                            if !vault.contains(chunk_id)? {
+                                continue;
+                            }
+                            if jobs_map.contains_key(&(chunk_id.clone(), target)) {
+                                continue;
+                            }
+                            let Some(data) = vault.get_chunk(chunk_id)? else {
+                                continue;
+                            };
+                            jobs_map.insert(
+                                (chunk_id.clone(), target),
+                                RebalanceJob {
+                                    chunk_id: chunk_id.clone(),
+                                    target,
+                                    attempts: 0,
+                                    in_flight: false,
+                                    done: false,
+                                    failed: false,
+                                    size: data.len() as u64,
+                                },
+                            );
+                        }
+                    }
+                }
+                let mut jobs: Vec<RebalanceJob> = jobs_map.into_values().collect();
+                jobs.sort_by(|a, b| {
+                    a.chunk_id
+                        .cmp(&b.chunk_id)
+                        .then_with(|| a.target.to_string().cmp(&b.target.to_string()))
+                });
+                let unique_sizes: HashMap<&str, u64> =
+                    jobs.iter().map(|j| (j.chunk_id.as_str(), j.size)).collect();
+                let total_bytes: u64 = unique_sizes.values().sum();
+                rb.keep_local = keep_local;
+                rb.jobs = jobs;
+                rb.initialized = true;
+                info!(
+                    "[Rebalance] 计划: 扫描 {} 个 manifest，需推送 {} 个分片到 {} 个节点，本地预计释放 {} 字节 (dry_run={})",
+                    manifest_count,
+                    rb.jobs.len(),
+                    nodes.len(),
+                    total_bytes,
+                    rb.opts.dry_run
+                );
+                if rb.opts.dry_run {
+                    println!(
+                        "[Rebalance][dry-run] 扫描 {} 个 manifest，可推送 {} 个分片，预计本地释放 {} 字节",
+                        manifest_count,
+                        rb.jobs.len(),
+                        total_bytes
+                    );
+                    return Ok(TaskDrive::Finished);
+                }
+            }
+
+            for job in rb.jobs.iter_mut() {
+                if !job.in_flight && !job.done && !job.failed && job.attempts >= MAX_ATTEMPTS {
+                    job.failed = true;
+                }
+            }
+
+            let mut budget = MAX_INFLIGHT_FETCH.saturating_sub(rb.in_flight.len());
+            if budget > 0 {
+                let candidates: Vec<usize> = rb
+                    .jobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, job)| {
+                        !job.in_flight
+                            && !job.done
+                            && !job.failed
+                            && job.attempts < MAX_ATTEMPTS
+                            && swarm.is_connected(&job.target)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                let provider = ZeroCostPaymentProvider;
+                for idx in candidates {
+                    if budget == 0 {
+                        break;
+                    }
+                    let (chunk_id, target, attempt) = {
+                        let job = &rb.jobs[idx];
+                        (job.chunk_id.clone(), job.target, job.attempts + 1)
+                    };
+                    let Some(data) = vault.get_chunk(&chunk_id)? else {
+                        rb.jobs[idx].failed = true;
+                        rb.failed += 1;
+                        continue;
+                    };
+                    let request = ChunkProtocolRequest::Put {
+                        chunk_id: chunk_id.clone(),
+                        data,
+                        voucher: provider.authorize(),
+                    };
+                    let request_id = swarm.behaviour_mut().chunk.send_request(&target, request);
+                    {
+                        let job = &mut rb.jobs[idx];
+                        job.in_flight = true;
+                        job.attempts = attempt;
+                    }
+                    rb.in_flight.insert(request_id, idx);
+                    budget -= 1;
+                    if attempt == 1 || attempt % 5 == 0 {
+                        info!(
+                            "[Rebalance] -> {} 推送分片 {} (第 {} 次)",
+                            target,
+                            short_id(&chunk_id),
+                            attempt
+                        );
+                    }
+                }
+            }
+
+            if rb.jobs.iter().all(|job| job.done || job.failed) && rb.in_flight.is_empty() {
+                let mut pushed_ids: HashSet<String> = HashSet::new();
+                let mut failed_ids: HashSet<String> = HashSet::new();
+                for job in &rb.jobs {
+                    if job.done {
+                        pushed_ids.insert(job.chunk_id.clone());
+                    }
+                    if job.failed {
+                        failed_ids.insert(job.chunk_id.clone());
+                    }
+                }
+                let failed_jobs = rb.jobs.iter().filter(|j| j.failed).count();
+                let mut freed = 0u64;
+                let mut removed = 0usize;
+                for chunk_id in &pushed_ids {
+                    if failed_ids.contains(chunk_id) || rb.keep_local.contains(chunk_id) {
+                        continue;
+                    }
+                    if let Some(data) = vault.get_chunk(chunk_id)? {
+                        let size = data.len() as u64;
+                        vault.remove_chunk(chunk_id)?;
+                        stop_announce_chunk(&mut swarm.behaviour_mut().kademlia, chunk_id);
+                        freed += size;
+                        removed += 1;
+                    }
+                }
+                rb.freed_bytes = freed;
+                rb.pushed = removed;
+                rb.failed = failed_jobs;
+                info!(
+                    "[Rebalance] 完成: 成功推送并释放本地 {} 个分片（任务 {} 个），失败 {} 个，本地释放 {} 字节；Vault 用量 {} / {} 字节",
+                    removed,
+                    rb.jobs.len(),
+                    failed_jobs,
+                    freed,
+                    vault.usage_bytes()?,
+                    vault.quota_bytes()
+                );
+                println!(
+                    "[Rebalance] 完成: 成功推送并释放本地 {} 个分片，失败 {} 个，本地释放 {} 字节",
+                    removed, failed_jobs, freed
+                );
+                return Ok(TaskDrive::Finished);
+            }
+            Ok(TaskDrive::Continue)
+        }
     }
 }
 
@@ -980,8 +1373,22 @@ pub async fn run_peer_node(
                 total,
                 initialized: false,
                 last_progress: Instant::now(),
+                provider_queries: HashMap::new(),
+                provider_tried_queries: HashSet::new(),
+                known_providers: HashMap::new(),
             }))
         }
+        Some(PeerTask::Rebalance(opts)) => Some(PeerTaskState::Rebalancing(RebalanceRun {
+            opts,
+            initialized: false,
+            jobs: Vec::new(),
+            in_flight: HashMap::new(),
+            keep_local: HashSet::new(),
+            pushed: 0,
+            failed: 0,
+            freed_bytes: 0,
+            wait_logged: None,
+        })),
         None => None,
     };
 
@@ -1021,6 +1428,10 @@ pub async fn run_peer_node(
 
     swarm.listen_on(format!("/ip4/0.0.0.0/udp/{}/quic-v1", port).parse()?)?;
     swarm.listen_on(format!("/ip4/0.0.0.0/tcp/{}", port).parse()?)?;
+    swarm
+        .behaviour_mut()
+        .kademlia
+        .set_mode(Some(kad::Mode::Server));
 
     // 注册引导节点到 Kademlia（地址簿），实际拨号/预约交给下面的重试定时器统一管理
     for addr in &bootstraps {
@@ -1044,6 +1455,7 @@ pub async fn run_peer_node(
         HashMap::new();
     let mut reserved_relays: HashSet<PeerId> = HashSet::new();
     let mut peer_rtts: HashMap<PeerId, Duration> = HashMap::new();
+    let mut announced_existing = false;
 
     // 周期重试（首次 tick 立即触发）：保证拨号失败 / 中继预约丢失后能自动恢复
     let mut retry = tokio::time::interval(NETWORK_RETRY_INTERVAL);
@@ -1100,6 +1512,14 @@ pub async fn run_peer_node(
                                 }
                             }
                         }
+                        if !announced_existing && swarm.connected_peers().next().is_some() {
+                            let count =
+                                announce_vault_chunks(&mut swarm.behaviour_mut().kademlia, &vault);
+                            announced_existing = true;
+                            if count > 0 {
+                                info!("[Provider] 已公告本地 {} 个分片", count);
+                            }
+                        }
                     }
                     SwarmEvent::Behaviour(PeerBehaviourEvent::Dcutr(event)) => {
                         // 关键日志：看到 Ok(...) 说明两台 PC 已绕过 VPS 完成 UDP 直连打洞
@@ -1124,9 +1544,19 @@ pub async fn run_peer_node(
                         match event {
                             request_response::Event::Message { peer, message } => match message {
                                 request_response::Message::Request { request, channel, .. } => {
+                                    let stored_chunk = match &request {
+                                        ChunkProtocolRequest::Put { chunk_id, .. } => Some(chunk_id.clone()),
+                                        _ => None,
+                                    };
                                     let response = handle_chunk_request(&vault, peer, request);
+                                    let stored_ok = matches!(response, ChunkProtocolResponse::Stored { .. });
                                     if let Err(e) = swarm.behaviour_mut().chunk.send_response(channel, response) {
                                         warn!("[Chunk] 响应发送失败 peer={} err={:?}", peer, response_summary(&e));
+                                    }
+                                    if stored_ok {
+                                        if let Some(chunk_id) = stored_chunk {
+                                            announce_chunk(&mut swarm.behaviour_mut().kademlia, &chunk_id);
+                                        }
                                     }
                                 }
                                 request_response::Message::Response { request_id, response } => {
@@ -1141,6 +1571,83 @@ pub async fn run_peer_node(
                             }
                             request_response::Event::ResponseSent { .. } => {}
                         }
+                    }
+                    SwarmEvent::Behaviour(PeerBehaviourEvent::Kademlia(
+                        kad::Event::OutboundQueryProgressed { id, result, .. },
+                    )) => {
+                            let chunk_id = match task_state.as_mut() {
+                                Some(PeerTaskState::Downloading(dl)) => {
+                                    dl.provider_queries.get(&id).cloned()
+                                }
+                                _ => None,
+                            };
+                            if let Some(chunk_id) = chunk_id {
+                                match result {
+                                    kad::QueryResult::GetProviders(Ok(
+                                        kad::GetProvidersOk::FoundProviders { providers, .. },
+                                    )) => {
+                                        let providers: Vec<PeerId> = providers.into_iter().collect();
+                                        info!(
+                                            "[Download] 分片 {} 找到 {} 个 provider",
+                                            short_id(&chunk_id),
+                                            providers.len()
+                                        );
+                                        for peer in &providers {
+                                            if !swarm.is_connected(peer) {
+                                                let opts = DialOpts::peer_id(*peer)
+                                                    .addresses(Vec::new())
+                                                    .extend_addresses_through_behaviour()
+                                                    .build();
+                                                if let Err(e) = swarm.dial(opts) {
+                                                    warn!(
+                                                        "[Download] 拨号 provider {} 失败: {}",
+                                                        peer, e
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if let Some(PeerTaskState::Downloading(dl)) =
+                                            task_state.as_mut()
+                                        {
+                                            if let Some(p) = dl.pending.get_mut(&chunk_id) {
+                                                for peer in &providers {
+                                                    p.tried.remove(peer);
+                                                }
+                                            }
+                                            dl.known_providers
+                                                .entry(chunk_id)
+                                                .or_default()
+                                                .extend(providers);
+                                        }
+                                    }
+                                    kad::QueryResult::GetProviders(Ok(
+                                        kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. },
+                                    )) => {
+                                        if let Some(PeerTaskState::Downloading(dl)) =
+                                            task_state.as_mut()
+                                        {
+                                            dl.provider_queries.remove(&id);
+                                        }
+                                        info!(
+                                            "[Download] 分片 {} provider 查询结束",
+                                            short_id(&chunk_id)
+                                        );
+                                    }
+                                    kad::QueryResult::GetProviders(Err(err)) => {
+                                        if let Some(PeerTaskState::Downloading(dl)) =
+                                            task_state.as_mut()
+                                        {
+                                            dl.provider_queries.remove(&id);
+                                        }
+                                        warn!(
+                                            "[Download] 分片 {} provider 查询失败: {}",
+                                            short_id(&chunk_id),
+                                            err
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
                     }
                     _ => {}
                 }

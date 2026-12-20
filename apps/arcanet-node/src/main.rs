@@ -3,7 +3,7 @@ mod import;
 use anyhow::{bail, Context, Result};
 use arcanet_config::{Config, NodeMode};
 use arcanet_core::ManifestEnvelope;
-use arcanet_p2p::{DownloadOptions, PeerTask, UploadOptions};
+use arcanet_p2p::{DownloadOptions, PeerTask, RebalanceOptions, UploadOptions};
 use arcanet_storage::Vault;
 use clap::{Args, Parser, Subcommand};
 use libp2p::{Multiaddr, PeerId};
@@ -38,6 +38,8 @@ enum Command {
     Lookup(LookupArgs),
     /// 列出本地 manifest 库中的书籍（标题、作者、大小、md5、book_id）
     List(ListArgs),
+    /// 将本地分片按 4 节点分散放置重新分配到网络（本地只保留 1/4）
+    Rebalance(RebalanceArgs),
     /// 导入 ATor / Anna's Archive 数据包到本地规范存储（确定性去重）
     Import(ImportArgs),
     /// 查看或修改 config.toml
@@ -127,6 +129,18 @@ struct ListArgs {
 }
 
 #[derive(Args)]
+struct RebalanceArgs {
+    /// 只统计可推送分片与预计释放空间，不写入/删除
+    #[arg(long)]
+    dry_run: bool,
+    /// 最多处理多少个 manifest（便于测试）
+    #[arg(long)]
+    limit: Option<usize>,
+    #[command(flatten)]
+    overrides: Overrides,
+}
+
+#[derive(Args)]
 struct ConfigArgs {
     #[command(subcommand)]
     action: ConfigAction,
@@ -149,6 +163,9 @@ struct ImportArgs {
     /// 只演练统计，不写入 vault / manifests
     #[arg(long)]
     dry_run: bool,
+    /// 导入后立即连接网络执行 rebalance，把分片按节点分散（本地只保留 1/4）
+    #[arg(long)]
+    share: bool,
     #[command(flatten)]
     overrides: Overrides,
 }
@@ -539,6 +556,34 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
             let net = resolve_network(config, &args.overrides)?;
             list_local(&net.manifest_dir, &args)?;
         }
+        Command::Rebalance(args) => {
+            let net = resolve_network(config, &args.overrides)?;
+            if net.mode != NodeMode::Peer {
+                bail!("rebalance 仅支持 peer 模式（请在 config 中设置 network.mode = \"peer\"）");
+            }
+            let keypair =
+                arcanet_p2p::load_or_generate_keypair(&net.data_dir.join("identity.key"))?;
+            let vault = Arc::new(
+                Vault::open(net.data_dir.join("vault"), net.quota_bytes).with_context(|| {
+                    format!("初始化本地分片仓库失败: {}", net.data_dir.display())
+                })?,
+            );
+            let task = PeerTask::Rebalance(RebalanceOptions {
+                manifests_dir: net.manifest_dir,
+                dry_run: args.dry_run,
+                limit: args.limit,
+            });
+            arcanet_p2p::run_peer_node(
+                keypair,
+                net.port,
+                net.bootstraps,
+                net.dial_peer,
+                vault,
+                Some(task),
+                true,
+            )
+            .await?;
+        }
         Command::Import(args) => {
             let net = resolve_network(config, &args.overrides)?;
             let vault = Arc::new(
@@ -557,6 +602,28 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                     dry_run: args.dry_run,
                 },
             )?;
+            if args.share && !args.dry_run {
+                if net.mode != NodeMode::Peer {
+                    bail!("import --share 仅支持 peer 模式");
+                }
+                let keypair =
+                    arcanet_p2p::load_or_generate_keypair(&net.data_dir.join("identity.key"))?;
+                let task = PeerTask::Rebalance(RebalanceOptions {
+                    manifests_dir: net.manifest_dir,
+                    dry_run: false,
+                    limit: None,
+                });
+                arcanet_p2p::run_peer_node(
+                    keypair,
+                    net.port,
+                    net.bootstraps,
+                    net.dial_peer,
+                    vault,
+                    Some(task),
+                    true,
+                )
+                .await?;
+            }
         }
         Command::Run(args) => {
             let net = resolve_network(config, &args.overrides)?;

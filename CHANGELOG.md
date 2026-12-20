@@ -25,6 +25,10 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
   - `import` 导入 ATor/Anna's Archive `upload_files` 数据包：`--metadata` 可重复传入文件或目录，自动识别 `upload_files`（aacid→文件信息）/ `upload_records`（md5→filepath、exiftool/pikepdf 的 Title/Author/Creator、duxiu_ssid）/ `duxiu_records`（ssid→record.title/author 回退），支持 `.jsonl`/`.jsonl.seekable.zst`；md5/filesize 校验、按 `book_id` 去重并合并来源、已存在条目回填标题/作者、配额保护、`--dry-run`、`--max-file-size`
   - 无 AA 元数据时的本地嵌入式提取：GBK/GB18030/UTF-16 文本识别（不再把 GBK txt 标为 bin）、文本 `《书名》`/`书名：`/`作者：` 解析、PDF Info/XMP 标题作者解析；已存在 manifest 回填时不重新编码
   - 支持 `aacid__duxiu_files_` 元数据：按 md5 / original_md5 / original_pdf_md5 匹配目标文件并在 manifest 中追加 `annas_archive/duxiu_files` 来源
+  - `rebalance` 子命令：扫描本地 manifests/vault，按 4 节点确定性放置推送分片并删除多余的本地副本（本地只保留约 1/4，dry-run 可预览）；`import --share` 导入后自动执行
+  - 分片放置 `placement`：`BLAKE3(book_id || stripe_index || peer_id)` 排名选 4 个不同节点，每节点每条纹带最多 1 片；在线节点不足 4 个时拒绝分散
+  - Kademlia Provider：分片写入/启动时 `start_providing`，删除时 `stop_providing`；下载在所有已连接节点都未命中时通过 `get_providers` 查找并拨号持有者
+  - `upload` 改用确定性放置并要求 ≥4 个存储节点（本机 + 3 个在线节点），只把本机份额写入 Vault
 - `crates/arcanet-node/src/import.rs`：AAC 数据包解包/导入协议与魔数类型提示
 - 文档：新增 `docs/开发日志.md`（数据包格式、解包方式、实测结果）
 

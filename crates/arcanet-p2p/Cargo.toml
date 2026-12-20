@@ -13,6 +13,7 @@ categories = ["network-programming"]
 anyhow.workspace = true
 arcanet-core = { path = "../arcanet-core" }
 arcanet-storage = { path = "../arcanet-storage" }
+blake3.workspace = true
 async-trait.workspace = true
 cbor4ii.workspace = true
 futures.workspace = true
