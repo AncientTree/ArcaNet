@@ -4,6 +4,13 @@
 [![Rust](https://img.shields.io/badge/rust-1.83%2B-orange.svg)](https://www.rust-lang.org)
 [![Release](https://img.shields.io/github/v/release/AncientTree/ArcaNet?include_prereleases&label=release)](https://github.com/AncientTree/ArcaNet/releases)
 
+> **让每一本书，都有无数个不会被删除的家。**
+>
+> 知识属于所有人，不应因为任何一家公司、一台服务器或一个时代而消失。
+> 只要还有人在乎，每一本书都值得被永远保存、自由传递。
+
+## 关于 ArcaNet
+
 ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。它以一个纯守护进程二进制运行，同时支持公网 VPS 中继节点与家用宽带对等节点，通过 Circuit Relay v2 + DCUtR 实现跨 NAT 的节点互联。
 
 > **当前状态**：已发布 `v0.2.0-alpha`（M1 多点在线 + M2 分片存储与 P2P 传输）；当前 `master` 正在开发 M3（统一配置、Canonical 编码 v1、迁移导入基础），随后进行 M4（托盘与 WebUI）与 M5（FTS5 索引与检索）。详见[路线图](#路线图)与 [`docs/后续策划-统一配置与迁移检索.md`](docs/后续策划-统一配置与迁移检索.md)。
