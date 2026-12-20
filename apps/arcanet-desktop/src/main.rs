@@ -1,14 +1,23 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 extern crate gpui_kit as gpui;
 
-use std::{ops::Range, path::PathBuf, rc::Rc};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    process::Command,
+    rc::Rc,
+};
 
-use arcanet_config::Config;
+use arcanet_config::{Config, NodeMode};
 use arcanet_core::ManifestEnvelope;
 use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     scroll::{ScrollableElement, ScrollbarAxis},
-    v_flex, v_virtual_list, ActiveTheme as _, StyledExt as _, VirtualListScrollHandle,
+    v_flex, v_virtual_list, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    VirtualListScrollHandle,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::TaskExt as _;
@@ -24,6 +33,49 @@ struct BookRow {
     md5: String,
     duxiu_ssid: String,
     book_id: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Library,
+    Download,
+    Upload,
+    Network,
+    Settings,
+    Diagnostics,
+}
+
+impl Page {
+    const ALL: [Page; 6] = [
+        Page::Library,
+        Page::Download,
+        Page::Upload,
+        Page::Network,
+        Page::Settings,
+        Page::Diagnostics,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Page::Library => "本地书目",
+            Page::Download => "获取 / 下载",
+            Page::Upload => "上传 / 分享",
+            Page::Network => "网络维护",
+            Page::Settings => "设置",
+            Page::Diagnostics => "诊断 / 日志",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Page::Library => "▤",
+            Page::Download => "↓",
+            Page::Upload => "↑",
+            Page::Network => "⇄",
+            Page::Settings => "⚙",
+            Page::Diagnostics => "◎",
+        }
+    }
 }
 
 fn load_config() -> (Config, PathBuf) {
@@ -92,14 +144,129 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+fn node_binary() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("ARCANET_NODE_BIN") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    let name = if cfg!(windows) {
+        "arcanet-node.exe"
+    } else {
+        "arcanet-node"
+    };
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位桌面程序路径: {e}"))?;
+    let sibling = exe
+        .parent()
+        .map(|dir| dir.join(name))
+        .unwrap_or_else(|| PathBuf::from(name));
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    Err(format!(
+        "找不到 arcanet-node 可执行文件（期望位于 {}）。请将它与桌面程序放在同一目录，或设置环境变量 ARCANET_NODE_BIN。",
+        sibling.display()
+    ))
+}
+
+fn run_node_cli(args: Vec<String>) -> Result<String, String> {
+    let bin = node_binary()?;
+    let mut log = format!("$ arcanet-node {}\n", args.join(" "));
+    let output = Command::new(&bin)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("启动 {} 失败: {e}", bin.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.trim().is_empty() {
+        log.push_str(stdout.trim_end());
+        log.push('\n');
+    }
+    if !stderr.trim().is_empty() {
+        log.push_str(stderr.trim_end());
+        log.push('\n');
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "{log}[命令失败，退出码 {}]",
+            output
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "?".into())
+        ));
+    }
+    Ok(log)
+}
+
+fn default_download_path(config: &Config, alias: &str) -> PathBuf {
+    let dir = config.identity.data_dir.join("downloads");
+    let trimmed = alias.trim();
+    if let Some(hex) = trimmed.strip_prefix("md5:") {
+        let safe: String = hex.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let name = if safe.is_empty() {
+            "download".to_string()
+        } else {
+            safe
+        };
+        return dir.join(format!("{name}.bin"));
+    }
+    let name = Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    dir.join(format!("{stem}.bin"))
+}
+
+fn join_list(value: SharedString) -> Vec<String> {
+    value
+        .split(['\n', ',', ';'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 struct DesktopApp {
     config: Config,
     config_path: PathBuf,
+    page: Page,
+    // Library
     input_state: Entity<InputState>,
+    all_books: Rc<Vec<BookRow>>,
     rows: Rc<Vec<BookRow>>,
     item_sizes: Rc<Vec<Size<Pixels>>>,
     scroll_handle: VirtualListScrollHandle,
     visible_range: Range<usize>,
+    // Download / upload forms
+    download_alias: Entity<InputState>,
+    download_output: Entity<InputState>,
+    upload_file: Entity<InputState>,
+    upload_title: Entity<InputState>,
+    upload_author: Entity<InputState>,
+    import_pack: Entity<InputState>,
+    import_metadata: Entity<InputState>,
+    import_share: bool,
+    // Settings form
+    cfg_data_dir: Entity<InputState>,
+    cfg_mode: Entity<InputState>,
+    cfg_port: Entity<InputState>,
+    cfg_public_ip: Entity<InputState>,
+    cfg_bootstraps: Entity<InputState>,
+    cfg_upload_targets: Entity<InputState>,
+    cfg_volunteer_name: Entity<InputState>,
+    cfg_language: Entity<InputState>,
+    cfg_log_level: Entity<InputState>,
+    cfg_consent: bool,
+    // Runtime state
+    busy: bool,
+    task_label: String,
+    log: String,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -112,6 +279,51 @@ impl DesktopApp {
         let input_state = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索书名 / 作者 / md5 / duxiu / book_id")
         });
+        let download_alias = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("md5:<32位hex> 或 manifest.json 路径")
+        });
+        let download_output = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输出文件路径（留空保存到 <data_dir>/downloads/）")
+        });
+        let upload_file = cx.new(|cx| InputState::new(window, cx).placeholder("本地文件绝对路径"));
+        let upload_title =
+            cx.new(|cx| InputState::new(window, cx).placeholder("标题（留空用文件名）"));
+        let upload_author = cx.new(|cx| InputState::new(window, cx).placeholder("作者（可选）"));
+        let import_pack = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("数据包目录或文件绝对路径（如 ATor/AA upload_files 解包目录）")
+        });
+        let import_metadata = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(
+                "可选：metadata 文件或目录，逗号分隔（upload_files/upload_records/duxiu_records）",
+            )
+        });
+
+        let cfg_data_dir = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(config.identity.data_dir.display().to_string())
+        });
+        let cfg_mode =
+            cx.new(|cx| InputState::new(window, cx).default_value(config.network.mode.to_string()));
+        let cfg_port =
+            cx.new(|cx| InputState::new(window, cx).default_value(config.network.port.to_string()));
+        let cfg_public_ip = cx
+            .new(|cx| InputState::new(window, cx).default_value(config.network.public_ip.clone()));
+        let cfg_bootstraps = cx.new(|cx| {
+            InputState::new(window, cx).default_value(config.network.bootstraps.join(", "))
+        });
+        let cfg_upload_targets = cx.new(|cx| {
+            InputState::new(window, cx).default_value(config.tasks.upload_targets.join(", "))
+        });
+        let cfg_volunteer_name = cx.new(|cx| {
+            InputState::new(window, cx).default_value(config.volunteer.display_name.clone())
+        });
+        let cfg_language =
+            cx.new(|cx| InputState::new(window, cx).default_value(config.ui.language.clone()));
+        let cfg_log_level =
+            cx.new(|cx| InputState::new(window, cx).default_value(config.log.level.clone()));
+
         let subscriptions = vec![cx.subscribe_in(&input_state, window, {
             let input_state = input_state.clone();
             let all_books = all_books.clone();
@@ -126,54 +338,776 @@ impl DesktopApp {
                 }
             }
         })];
+
         Self {
+            cfg_consent: config.volunteer.consent_attribution,
             config,
             config_path,
+            page: Page::Library,
             input_state,
+            all_books,
             rows,
             item_sizes,
             scroll_handle: VirtualListScrollHandle::new(),
             visible_range: 0..0,
+            download_alias,
+            download_output,
+            upload_file,
+            upload_title,
+            upload_author,
+            import_pack,
+            import_metadata,
+            import_share: false,
+            cfg_data_dir,
+            cfg_mode,
+            cfg_port,
+            cfg_public_ip,
+            cfg_bootstraps,
+            cfg_upload_targets,
+            cfg_volunteer_name,
+            cfg_language,
+            cfg_log_level,
+            busy: false,
+            task_label: String::new(),
+            log: String::new(),
             _subscriptions: subscriptions,
         }
+    }
+
+    fn append_log(&mut self, text: &str) {
+        if !self.log.is_empty() {
+            self.log.push('\n');
+        }
+        self.log.push_str(text.trim_end());
+        while self.log.len() > 12000 {
+            let mut cut = self.log.len() - 12000;
+            while cut < self.log.len() && !self.log.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.log.drain(..cut);
+        }
+    }
+
+    fn reload_books(&mut self, cx: &mut Context<Self>) {
+        self.all_books = Rc::new(load_books(&self.config));
+        let query = self.input_state.read(cx).value();
+        self.rows = Rc::new(filter_books(&self.all_books, query.as_str()));
+        self.item_sizes = Rc::new(vec![size(px(1000.), ROW_HEIGHT); self.rows.len()]);
+        self.visible_range = 0..0;
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn spawn_cli(&mut self, label: &str, args: Vec<String>, refresh: bool, cx: &mut Context<Self>) {
+        if self.busy {
+            self.append_log("已有任务正在执行，请等待完成。");
+            cx.notify();
+            return;
+        }
+        let label = label.to_string();
+        self.busy = true;
+        self.task_label = label.clone();
+        self.log.clear();
+        self.append_log(&format!("正在{label}…"));
+        cx.notify();
+        let task = cx.background_spawn(async move { run_node_cli(args) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy = false;
+                app.task_label.clear();
+                match result {
+                    Ok(text) => {
+                        app.append_log(&text);
+                        app.append_log(&format!("[{label}] 完成"));
+                        if refresh {
+                            app.reload_books(cx);
+                        }
+                    }
+                    Err(err) => app.append_log(&format!("[{label}] 失败:\n{err}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn config_arg(&self) -> String {
+        self.config_path.display().to_string()
+    }
+
+    fn start_download(&mut self, cx: &mut Context<Self>) {
+        let alias = self.download_alias.read(cx).value().trim().to_string();
+        if alias.is_empty() {
+            self.append_log("请输入 md5:<32位hex> 或 manifest.json 路径。");
+            cx.notify();
+            return;
+        }
+        let output = self.download_output.read(cx).value().trim().to_string();
+        let output_path = if output.is_empty() {
+            default_download_path(&self.config, &alias)
+        } else {
+            PathBuf::from(output)
+        };
+        let output = output_path.display().to_string();
+        let args = vec![
+            "download".to_string(),
+            alias,
+            "--output".to_string(),
+            output,
+            "--config".to_string(),
+            self.config_arg(),
+        ];
+        self.spawn_cli("下载", args, true, cx);
+    }
+
+    fn start_upload(&mut self, cx: &mut Context<Self>) {
+        let file = self.upload_file.read(cx).value().trim().to_string();
+        if file.is_empty() {
+            self.append_log("请输入要上传的本地文件路径。");
+            cx.notify();
+            return;
+        }
+        let title = self.upload_title.read(cx).value().trim().to_string();
+        let author = self.upload_author.read(cx).value().trim().to_string();
+        let mut args = vec!["upload".to_string(), file];
+        if !title.is_empty() {
+            args.extend(["--title".to_string(), title]);
+        }
+        if !author.is_empty() {
+            args.extend(["--author".to_string(), author]);
+        }
+        args.extend(["--config".to_string(), self.config_arg()]);
+        self.spawn_cli("上传", args, true, cx);
+    }
+
+    fn start_import(&mut self, cx: &mut Context<Self>) {
+        let pack = self.import_pack.read(cx).value().trim().to_string();
+        if pack.is_empty() {
+            self.append_log("请输入要导入的数据包目录或文件路径。");
+            cx.notify();
+            return;
+        }
+        let metadata = join_list(self.import_metadata.read(cx).value());
+        let mut args = vec!["import".to_string(), pack];
+        for path in metadata {
+            args.extend(["--metadata".to_string(), path]);
+        }
+        if self.import_share {
+            args.push("--share".to_string());
+        }
+        args.extend(["--config".to_string(), self.config_arg()]);
+        self.spawn_cli("导入数据包", args, true, cx);
+    }
+
+    fn start_rebalance(&mut self, dry_run: bool, cx: &mut Context<Self>) {
+        let mut args = vec!["rebalance".to_string()];
+        if dry_run {
+            args.push("--dry-run".to_string());
+        }
+        args.extend(["--config".to_string(), self.config_arg()]);
+        let label = if dry_run {
+            "Rebalance 预览"
+        } else {
+            "Rebalance 执行"
+        };
+        self.spawn_cli(label, args, !dry_run, cx);
+    }
+
+    fn start_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let args = vec![
+            "diagnostics".to_string(),
+            "--config".to_string(),
+            self.config_arg(),
+        ];
+        self.spawn_cli("诊断", args, false, cx);
+    }
+
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.cfg_data_dir.read(cx).value().trim().to_string();
+        let mode_raw = self.cfg_mode.read(cx).value().trim().to_lowercase();
+        let port_raw = self.cfg_port.read(cx).value().trim().to_string();
+        let public_ip = self.cfg_public_ip.read(cx).value().trim().to_string();
+        let bootstraps = join_list(self.cfg_bootstraps.read(cx).value());
+        let upload_targets = join_list(self.cfg_upload_targets.read(cx).value());
+        let volunteer_name = self.cfg_volunteer_name.read(cx).value().trim().to_string();
+        let language = self.cfg_language.read(cx).value().trim().to_string();
+        let log_level = self.cfg_log_level.read(cx).value().trim().to_string();
+
+        let mode = match mode_raw.as_str() {
+            "peer" => NodeMode::Peer,
+            "relay" => NodeMode::Relay,
+            other => {
+                self.append_log(&format!(
+                    "设置失败：network.mode 只能是 peer 或 relay，收到 {other:?}"
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let port: u16 = match port_raw.parse() {
+            Ok(port) => port,
+            Err(_) => {
+                self.append_log(&format!("设置失败：端口无效 {port_raw:?}"));
+                cx.notify();
+                return;
+            }
+        };
+        let mut next = self.config.clone();
+        next.identity.data_dir = PathBuf::from(data_dir);
+        next.network.mode = mode;
+        next.network.port = port;
+        next.network.public_ip = public_ip;
+        next.network.bootstraps = bootstraps;
+        next.tasks.upload_targets = upload_targets;
+        next.volunteer.display_name = volunteer_name;
+        next.volunteer.consent_attribution = self.cfg_consent;
+        next.ui.language = language;
+        next.log.level = log_level;
+        match next.save(&self.config_path) {
+            Ok(()) => {
+                let msg = format!("配置已保存：{}", self.config_path.display());
+                self.config = next;
+                self.reload_books(cx);
+                self.log.clear();
+                self.append_log(&msg);
+            }
+            Err(e) => {
+                self.append_log(&format!("保存配置失败：{e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn nav_button(&self, page: Page, cx: &mut Context<Self>) -> Button {
+        let active = self.page == page;
+        Button::new(("nav", page as usize))
+            .label(format!("{}  {}", page.icon(), page.title()))
+            .small()
+            .when(active, |b| b.primary())
+            .when(!active, |b| b.ghost())
+            .w_full()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.page = page;
+                cx.notify();
+            }))
+    }
+
+    fn render_library(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let row_count = self.rows.len();
+        let total = self.all_books.len();
+        let scroll_handle = self.scroll_handle.clone();
+        let muted_color = cx.theme().muted_foreground;
+        let border_color = cx.theme().border;
+        v_flex()
+            .flex_1()
+            .h_full()
+            .p_4()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_semibold()
+                            .child(format!("本地书目 ({row_count}/{total})")),
+                    )
+                    .child(
+                        Button::new("refresh-library")
+                            .label("刷新书目")
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reload_books(cx);
+                                this.append_log(&format!(
+                                    "已刷新本地书目：{} 本",
+                                    this.all_books.len()
+                                ));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .gap_3()
+                    .text_xs()
+                    .text_color(muted_color)
+                    .child(div().w(px(300.)).child("书名"))
+                    .child(div().w(px(150.)).child("作者"))
+                    .child(div().w(px(84.)).child("读秀 SS"))
+                    .child(div().w(px(80.)).child("大小"))
+                    .child(div().flex_1().child("MD5")),
+            )
+            .child(
+                div()
+                    .id("library-view")
+                    .relative()
+                    .flex_1()
+                    .min_h_64()
+                    .when(row_count == 0, |el| {
+                        el.child(div().text_sm().text_color(muted_color).child(
+                            "还没有匹配的本地书目。可用“获取/下载”“上传/分享”或 CLI import 导入。",
+                        ))
+                    })
+                    .when(row_count > 0, |el| {
+                        el.child(
+                            v_virtual_list(
+                                cx.entity(),
+                                "library-rows",
+                                self.item_sizes.clone(),
+                                move |view, visible_range, _, _cx| {
+                                    view.visible_range = visible_range.clone();
+                                    visible_range
+                                        .filter_map(|ix| {
+                                            let row = view.rows.get(ix)?.clone();
+                                            Some(
+                                                h_flex()
+                                                    .w_full()
+                                                    .h(ROW_HEIGHT)
+                                                    .px_2()
+                                                    .gap_3()
+                                                    .items_center()
+                                                    .border_b_1()
+                                                    .border_color(border_color)
+                                                    .child(
+                                                        div()
+                                                            .w(px(300.))
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_sm()
+                                                            .child(row.title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(150.))
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_sm()
+                                                            .child(row.author),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(84.))
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(muted_color)
+                                                            .child(row.duxiu_ssid),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(80.))
+                                                            .text_sm()
+                                                            .child(format_size(row.size)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(muted_color)
+                                                            .child(row.md5),
+                                                    ),
+                                            )
+                                        })
+                                        .collect()
+                                },
+                            )
+                            .track_scroll(&scroll_handle)
+                            .size_full(),
+                        )
+                    })
+                    .scrollbar(&scroll_handle, ScrollbarAxis::Vertical),
+            )
+            .into_any_element()
+    }
+
+    fn render_download(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let busy = self.busy;
+        v_flex()
+            .flex_1()
+            .p_4()
+            .gap_3()
+            .child(div().text_xl().font_semibold().child("获取 / 下载"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("输入外部检索工具（如 Swarmholler）给出的 md5:<32位hex>，或本地 manifest.json 路径；文件需已在 ArcaNet 网络中发布且分片在线。"),
+            )
+            .child(div().text_sm().child("MD5 / Manifest 路径"))
+            .child(Input::new(&self.download_alias))
+            .child(div().text_sm().child("输出路径（可选）"))
+            .child(Input::new(&self.download_output))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("do-download")
+                            .label(if busy { "执行中…" } else { "开始下载" })
+                            .primary()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_download(cx))),
+                    )
+                    .child(
+                        Button::new("clear-download-log")
+                            .label("清空日志")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.log.clear();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_upload(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let busy = self.busy;
+        v_flex()
+            .flex_1()
+            .p_4()
+            .gap_3()
+            .child(div().text_xl().font_semibold().child("上传 / 分享"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("上传会把文件按 Canonical 编码分片，分散到本机与已连接的存储节点（至少 4 个节点），并自动发布加密 Manifest。目标节点来自设置中的 tasks.upload_targets；留空时使用当前在线节点。"),
+            )
+            .child(div().text_sm().child("本地文件路径"))
+            .child(Input::new(&self.upload_file))
+            .child(div().text_sm().child("标题"))
+            .child(Input::new(&self.upload_title))
+            .child(div().text_sm().child("作者"))
+            .child(Input::new(&self.upload_author))
+            .child(
+                Button::new("do-upload")
+                    .label(if busy { "执行中…" } else { "上传并分发" })
+                    .primary()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.start_upload(cx))),
+            )
+            .child(div().h(px(1.)).w_full().bg(cx.theme().border).my_2())
+            .child(div().text_lg().font_semibold().child("导入 ATor / Anna's Archive 数据包"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("导入本地已有数据包到规范存储并按 book_id 去重；可选 metadata 用于恢复标题/作者/duxiu_ssid。"),
+            )
+            .child(div().text_sm().child("数据包目录或文件"))
+            .child(Input::new(&self.import_pack))
+            .child(div().text_sm().child("Metadata 路径（可选，逗号分隔）"))
+            .child(Input::new(&self.import_metadata))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("toggle-import-share")
+                            .label(if self.import_share {
+                                "导入后分享到网络：开（点击切换）"
+                            } else {
+                                "导入后分享到网络：关（点击切换）"
+                            })
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.import_share = !this.import_share;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("do-import")
+                            .label(if busy { "执行中…" } else { "导入数据包" })
+                            .primary()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_import(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_network(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let busy = self.busy;
+        let mode = self.config.network.mode.to_string();
+        let port = self.config.network.port;
+        let boot_count = self.config.network.bootstraps.len();
+        let target_count = self.config.tasks.upload_targets.len();
+        v_flex()
+            .flex_1()
+            .p_4()
+            .gap_3()
+            .child(div().text_xl().font_semibold().child("网络维护"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(format!(
+                        "当前配置：mode={mode} port={port} bootstraps={boot_count} upload_targets={target_count}"
+                    )),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Rebalance 会把本地已有分片按 4 节点分散放置，推送成功后才删除本地多余副本；执行前建议先预览。加密 Manifest 也会同步复制到其他节点。"),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("rebalance-dry")
+                            .label("预览 Rebalance")
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_rebalance(true, cx))),
+                    )
+                    .child(
+                        Button::new("rebalance-run")
+                            .label(if busy { "执行中…" } else { "执行 Rebalance" })
+                            .primary()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_rebalance(false, cx))),
+                    )
+                    .child(
+                        Button::new("refresh-network-library")
+                            .label("刷新书目")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reload_books(cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn settings_field<'a>(
+        label: &'static str,
+        input: &'a Entity<InputState>,
+        _muted: Hsla,
+    ) -> impl IntoElement + 'a {
+        v_flex()
+            .gap_1()
+            .child(div().text_sm().child(label))
+            .child(Input::new(input))
+    }
+
+    fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let config_path = self.config_path.display().to_string();
+        let consent_label = if self.cfg_consent {
+            "测试署名同意：开（点击切换）"
+        } else {
+            "测试署名同意：关（点击切换）"
+        };
+        v_flex()
+            .flex_1()
+            .p_4()
+            .gap_3()
+            .child(div().text_xl().font_semibold().child("设置"))
+            .child(div().text_xs().text_color(muted).child(format!(
+                "与 CLI 共用配置文件：{config_path}（保存后立即生效于后续命令）"
+            )))
+            .child(
+                h_flex()
+                    .gap_6()
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_2()
+                            .child(Self::settings_field(
+                                "数据目录 identity.data_dir",
+                                &self.cfg_data_dir,
+                                muted,
+                            ))
+                            .child(Self::settings_field(
+                                "节点模式 network.mode（peer / relay）",
+                                &self.cfg_mode,
+                                muted,
+                            ))
+                            .child(Self::settings_field(
+                                "监听端口 network.port",
+                                &self.cfg_port,
+                                muted,
+                            ))
+                            .child(Self::settings_field(
+                                "公网 IP/域名 network.public_ip",
+                                &self.cfg_public_ip,
+                                muted,
+                            ))
+                            .child(Self::settings_field(
+                                "引导/中继地址 network.bootstraps（逗号分隔 Multiaddr）",
+                                &self.cfg_bootstraps,
+                                muted,
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_2()
+                            .child(Self::settings_field(
+                                "上传目标 tasks.upload_targets（逗号分隔 PeerId）",
+                                &self.cfg_upload_targets,
+                                muted,
+                            ))
+                            .child(Self::settings_field(
+                                "志愿者署名 volunteer.display_name",
+                                &self.cfg_volunteer_name,
+                                muted,
+                            ))
+                            .child(Self::settings_field(
+                                "界面语言 ui.language",
+                                &self.cfg_language,
+                                muted,
+                            ))
+                            .child(Self::settings_field(
+                                "日志级别 log.level",
+                                &self.cfg_log_level,
+                                muted,
+                            ))
+                            .child(
+                                Button::new("toggle-consent")
+                                    .label(consent_label)
+                                    .outline()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cfg_consent = !this.cfg_consent;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                Button::new("save-settings")
+                    .label("保存配置")
+                    .primary()
+                    .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_diagnostics(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let busy = self.busy;
+        let config_path = self.config_path.display().to_string();
+        let data_dir = self.config.identity.data_dir.display().to_string();
+        let manifest_dir = self.config.manifest_dir().display().to_string();
+        let mode = self.config.network.mode.to_string();
+        v_flex()
+            .flex_1()
+            .p_4()
+            .gap_2()
+            .child(div().text_xl().font_semibold().child("诊断 / 日志"))
+            .child(div().text_sm().child(format!("配置：{config_path}")))
+            .child(div().text_sm().child(format!("数据目录：{data_dir}")))
+            .child(
+                div()
+                    .text_sm()
+                    .child(format!("Manifest 目录：{manifest_dir}")),
+            )
+            .child(div().text_sm().text_color(muted).child(format!(
+                "模式：{mode}；本地书目：{} 本",
+                self.all_books.len()
+            )))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("run-diagnostics")
+                            .label(if busy {
+                                "执行中…"
+                            } else {
+                                "运行 diagnostics"
+                            })
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_diagnostics(cx))),
+                    )
+                    .child(Button::new("clear-log").label("清空日志").ghost().on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.log.clear();
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .into_any_element()
     }
 }
 
 impl Render for DesktopApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let row_count = self.rows.len();
-        let scroll_handle = self.scroll_handle.clone();
-        let config_path = self.config_path.display().to_string();
-        let data_dir = self.config.identity.data_dir.display().to_string();
         let muted_color = cx.theme().muted_foreground;
         let border_color = cx.theme().border;
+        let data_dir = self.config.identity.data_dir.display().to_string();
+        let config_path = self.config_path.display().to_string();
+        let book_count = self.all_books.len();
+        let busy_text = if self.busy {
+            format!("任务执行中：{}", self.task_label)
+        } else {
+            "空闲".to_string()
+        };
+        let page = self.page;
+        let nav_buttons: Vec<Button> = Page::ALL
+            .into_iter()
+            .map(|p| self.nav_button(p, cx))
+            .collect();
+        let content = match page {
+            Page::Library => self.render_library(cx),
+            Page::Download => self.render_download(cx),
+            Page::Upload => self.render_upload(cx),
+            Page::Network => self.render_network(cx),
+            Page::Settings => self.render_settings(cx),
+            Page::Diagnostics => self.render_diagnostics(cx),
+        };
+        let log_text = if self.log.trim().is_empty() {
+            "任务输出会显示在这里。".to_string()
+        } else {
+            self.log.clone()
+        };
+        let log_color = if self.log.trim().is_empty() {
+            muted_color
+        } else {
+            cx.theme().foreground
+        };
+
         h_flex()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(
                 v_flex()
-                    .w(px(280.))
+                    .w(px(240.))
                     .h_full()
-                    .p_4()
-                    .gap_3()
+                    .p_3()
+                    .gap_2()
                     .bg(cx.theme().secondary)
                     .border_r_1()
                     .border_color(border_color)
                     .child(div().text_lg().font_semibold().child("ArcaNet"))
-                    .child(div().text_sm().child("中文 · English · مرحبا بالعالم"))
-                    .child(Input::new(&self.input_state))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted_color)
-                            .child(format!("本地书目：{row_count} 本")),
-                    )
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted_color)
-                            .child(format!("数据目录：{data_dir}")),
+                            .child(format!("本地书目：{book_count} 本")),
+                    )
+                    .child(div().h(px(6.)))
+                    .children(nav_buttons)
+                    .child(div().flex_1())
+                    .child(div().text_xs().text_color(muted_color).child(busy_text))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_color)
+                            .child(format!("数据：{data_dir}")),
                     )
                     .child(
                         div()
@@ -186,84 +1120,27 @@ impl Render for DesktopApp {
                 v_flex()
                     .flex_1()
                     .h_full()
-                    .p_4()
-                    .gap_2()
+                    .min_w_0()
+                    .child(h_flex().flex_1().min_h_0().child(content))
                     .child(
-                        div()
-                            .text_xl()
-                            .font_semibold()
-                            .child(format!("Library ({row_count})")),
-                    )
-                    .child(
-                        div()
-                            .id("library-view")
-                            .relative()
-                            .flex_1()
-                            .min_h_64()
-                            .when(row_count == 0, |el| {
-                                el.child(
-                                    div().text_sm().text_color(muted_color).child(
-                                        "还没有本地书目。使用 CLI 导入或下载后会出现在这里。",
-                                    ),
-                                )
-                            })
-                            .when(row_count > 0, |el| {
-                                el.child(
-                                    v_virtual_list(
-                                        cx.entity(),
-                                        "library-rows",
-                                        self.item_sizes.clone(),
-                                        move |view, visible_range, _, _cx| {
-                                            view.visible_range = visible_range.clone();
-                                            visible_range
-                                                .filter_map(|ix| {
-                                                    let row = view.rows.get(ix)?.clone();
-                                                    Some(
-                                                        h_flex()
-                                                            .w_full()
-                                                            .h(ROW_HEIGHT)
-                                                            .px_2()
-                                                            .gap_4()
-                                                            .items_center()
-                                                            .border_b_1()
-                                                            .border_color(border_color)
-                                                            .child(
-                                                                div()
-                                                                    .w(px(340.))
-                                                                    .overflow_hidden()
-                                                                    .text_sm()
-                                                                    .child(row.title),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .w(px(180.))
-                                                                    .overflow_hidden()
-                                                                    .text_sm()
-                                                                    .child(row.author),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .w(px(90.))
-                                                                    .text_sm()
-                                                                    .child(format_size(row.size)),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .text_xs()
-                                                                    .text_color(muted_color)
-                                                                    .child(row.md5),
-                                                            ),
-                                                    )
-                                                })
-                                                .collect()
-                                        },
-                                    )
-                                    .track_scroll(&scroll_handle)
-                                    .size_full(),
-                                )
-                            })
-                            .scrollbar(&scroll_handle, ScrollbarAxis::Vertical),
+                        v_flex()
+                            .h(px(140.))
+                            .w_full()
+                            .p_2()
+                            .gap_1()
+                            .border_t_1()
+                            .border_color(border_color)
+                            .bg(cx.theme().secondary)
+                            .child(div().text_xs().text_color(muted_color).child("运行日志"))
+                            .child(
+                                div()
+                                    .id("task-log")
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .text_xs()
+                                    .text_color(log_color)
+                                    .child(log_text),
+                            ),
                     ),
             )
     }

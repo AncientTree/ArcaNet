@@ -38,6 +38,7 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
     - 上传完成后生成加密 Manifest 并复制到全部存储节点；`rebalance` 在分散分片时同步复制 Manifest；节点启动连接后自动为本地已有 Manifest 生成缺失 blob 并公告 provider
     - `duxiu_records` 元数据仅作可选本地导入信息，不参与 MD5 寻址；MD5 以导入文件实际字节为准（区分 ZIP 容器 md5 与单文件 md5）
   - `BookMetadata` 增加可选 `duxiu_ssid` 字段（读秀 SS 号）：导入时从 `upload_records` filepath 提取并写入，已有 manifest 回填；`list --json` / TSV 第 6 列、桌面 Library 过滤、`lookup duxiu:<ssid>` 与本地 API `/lookup`/`/library` 均支持；旧 manifest 无该字段仍可正常解析
+  - **GPUI 桌面端完善**：左侧导航 6 个页面——本地书目（真实书目 673 本、实时过滤、书名/作者/读秀 SS/大小/MD5）、获取/下载（md5 或 manifest 路径，输出默认 `<data_dir>/downloads/`）、上传/分享（上传文件 + 导入 ATor/AA 数据包，可选 metadata 与 `--share`）、网络维护（Rebalance 预览/执行）、设置（读写共享 config.toml：数据目录/模式/端口/引导地址/上传目标/署名/语言/日志级别）、诊断/日志（运行 diagnostics 并展示命令输出）；耗时任务后台调用同目录 `arcanet-node` 一次性 CLI，并在界面显示忙碌状态与日志；标题/作者/SS/MD5 列截断防换行；Windows release 隐藏控制台窗口；`scripts/package-windows.ps1` 同时产出桌面端 zip（内含 node + desktop）
 - `crates/arcanet-node/src/import.rs`：AAC 数据包解包/导入协议与魔数类型提示
 - 文档：新增 `docs/开发日志.md`（数据包格式、解包方式、实测结果）
 

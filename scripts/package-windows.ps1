@@ -27,12 +27,16 @@ $Name = "arcanet-node-$Version-$HostTriple"
 $Bin = "target\release\arcanet-node.exe"
 
 if (-not $SkipBuild) {
-    Write-Host "==> cargo build --release --locked"
-    cargo build --release --locked
+    Write-Host "==> cargo build --release --locked -p arcanet-node -p arcanet-desktop"
+    cargo build --release --locked -p arcanet-node -p arcanet-desktop
     if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（exit $LASTEXITCODE）" }
 }
 if (-not (Test-Path $Bin)) {
     throw "未找到构建产物 $Bin，请先运行 cargo build --release"
+}
+$DesktopBin = "target\release\arcanet-desktop.exe"
+if (-not (Test-Path $DesktopBin)) {
+    throw "未找到桌面端产物 $DesktopBin，请先运行 cargo build --release -p arcanet-desktop"
 }
 
 $Dist = Join-Path $Root "dist"
@@ -48,6 +52,19 @@ Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md $Stage
 if (Test-Path $Zip) { Remove-Item -Force $Zip }
 Compress-Archive -Path $Stage -DestinationPath $Zip
 Remove-Item -Recurse -Force $Stage
+
+# 桌面端发布包：桌面程序与同目录的节点程序一起打包（GUI 的任务执行依赖同目录 arcanet-node）
+$DesktopName = "arcanet-desktop-$Version-$HostTriple"
+$DesktopStage = Join-Path $Dist $DesktopName
+$DesktopZip = Join-Path $Dist "$DesktopName.zip"
+if (Test-Path $DesktopStage) { Remove-Item -Recurse -Force $DesktopStage }
+New-Item -ItemType Directory -Force -Path $DesktopStage | Out-Null
+Copy-Item $DesktopBin $DesktopStage
+Copy-Item $Bin $DesktopStage
+Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md $DesktopStage
+if (Test-Path $DesktopZip) { Remove-Item -Force $DesktopZip }
+Compress-Archive -Path $DesktopStage -DestinationPath $DesktopZip
+Remove-Item -Recurse -Force $DesktopStage
 
 # 重新生成 dist/ 下所有发布包的校验和
 $ChecksumFile = Join-Path $Dist "SHA256SUMS.txt"
@@ -65,4 +82,5 @@ $Content = (($Lines -join "`n") + "`n")
 Write-Host ""
 Write-Host "打包完成："
 Write-Host "  dist\$Name.zip"
+Write-Host "  dist\$DesktopName.zip"
 Write-Host "  dist\SHA256SUMS.txt"

@@ -13,7 +13,7 @@
 
 ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。它以一个纯守护进程二进制运行，同时支持公网 VPS 中继节点与家用宽带对等节点，通过 Circuit Relay v2 + DCUtR 实现跨 NAT 的节点互联。
 
-> **当前状态**：已发布 `v0.2.0-alpha`（M1 多点在线 + M2 分片存储与 P2P 传输）；当前 `master` 正在开发 M3（统一配置、Canonical 编码 v1、迁移导入、**MD5 能力寻址下载**），随后进行 M4（桌面 UI 与设置）。原 M5 内置全局检索已**取消**，改为外部检索工具（如 Swarmholler）桥接。详见[路线图](#路线图)与 [`docs/后续策划-统一配置与迁移检索.md`](docs/后续策划-统一配置与迁移检索.md)。
+> **当前状态**：已发布 `v0.2.0-alpha`（M1 多点在线 + M2 分片存储与 P2P 传输）；当前 `master` 正在开发 M3（统一配置、Canonical 编码 v1、迁移导入、**MD5 能力寻址下载**）与 M4 桌面端（GPUI Kit：本地书目、下载/上传/导入、Rebalance、设置、诊断日志）。原 M5 内置全局检索已**取消**，改为外部检索工具（如 Swarmholler）桥接。详见[路线图](#路线图)与 [`docs/后续策划-统一配置与迁移检索.md`](docs/后续策划-统一配置与迁移检索.md)。
 
 ## 特性
 
@@ -30,6 +30,7 @@ ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。�
 - **Canonical 编码 v1（M3，开发中）**：确定性加密（key/nonce 由 `book_id` 派生）、`4 KiB~256 KiB` 自适应分片、`ManifestEnvelope`（`manifest_id = BLAKE3(canonical core)`）
 - **统一配置（M3，开发中）**：CLI 与 WebUI 共用 `config.toml`，`run/upload/download/lookup/config` 子命令，不再重复输入大量参数
 - **MD5 能力寻址（M3，开发中）**：上传/导入时生成并复制加密 Manifest（`AMF1` blob，密钥由 MD5 离线派生），存储节点只见 lookup_key 与密文；`download md5:<32hex>` 通过 peers/DHT provider 取回并解密 Manifest 后拉取分片，最后校验文件 MD5
+- **GPUI 桌面端（M4，开发中）**：共享 `config.toml`，提供本地书目（书名/作者/duxiu_ssid/md5，实时过滤）、获取/下载（md5 或 manifest）、上传/分享、导入数据包、网络维护（Rebalance 预览/执行）、设置编辑与诊断日志；耗时任务调用同目录 `arcanet-node` 一次性 CLI 并在界面显示日志
 
 ## 下载安装
 
@@ -121,6 +122,26 @@ ArcaNet 不再内置书名/作者全局检索。使用 [Swarmholler](https://git
 
 > 完整四节点联调步骤见 [`docs/M2-四节点分片传输调试文档.md`](docs/M2-四节点分片传输调试文档.md)（其中命令行示例为 v0.2.0-alpha 旧版参数式用法，改 config 后仅需把对应值写入 `config.toml` 并调用 `run/upload/download`）。
 
+## 桌面端（GPUI Kit）
+
+构建与运行：
+
+```powershell
+cargo build --release -p arcanet-desktop
+.\target\release\arcanet-desktop.exe
+```
+
+桌面端与 `arcanet-node` 共用同一份 `config.toml` 与数据目录。界面中的下载、上传、导入、Rebalance、诊断等操作会调用**与桌面程序同目录**的 `arcanet-node` 一次性任务（不会常驻后台），并在界面底部显示运行日志；因此请把 `arcanet-node` 与 `arcanet-desktop` 放在同一目录，或用环境变量 `ARCANET_NODE_BIN` 指定节点程序路径。
+
+当前页面：
+
+- **本地书目**：展示书名、作者、读秀 SS 号、大小、MD5，支持按书名/作者/MD5/duxiu_ssid/book_id 实时过滤
+- **获取 / 下载**：输入 `md5:<32hex>` 或 manifest 路径，输出路径可留空（默认 `<data_dir>/downloads/`）
+- **上传 / 分享**：上传本地文件（目标节点来自 `tasks.upload_targets`），以及导入 ATor/Anna's Archive 数据包（可选 metadata 与 `--share`）
+- **网络维护**：Rebalance 预览 / 执行（配合 Rebalance 复制加密 Manifest）
+- **设置**：编辑并保存 `config.toml` 中的数据目录、网络模式/端口/引导地址、上传目标、志愿者署名、界面语言与日志级别
+- **诊断 / 日志**：显示配置与数据目录，运行 `diagnostics` 导出诊断 JSON 到日志区
+
 ## 命令行与配置
 
 | 命令 | 说明 |
@@ -187,7 +208,7 @@ cargo build --release
 | **M1** | 多点在线与内网穿透 | 中继、DCUtR、四节点联调 | ✅ 已发布 `v0.1.0-alpha` |
 | **M2** | 分片存储与 P2P 传输 | 加密、RS 纠删码、Vault、分片上传下载 | ✅ 已发布 `v0.2.0-alpha` |
 | **M3** | 统一配置 + 规范编码 v1 + 迁移导入 | `config.toml`、Canonical Profile v1、ATor 数据包 `import`、md5 能力寻址下载与加密 Manifest 复制 | 🚧 开发中 |
-| **M4** | 桌面 UI（GPUI Kit） | 设置页共用 config、本地书目、粘贴 md5 下载、托盘/单实例、志愿者引导 | 开发中 |
+| **M4** | 桌面 UI（GPUI Kit） | 设置页共用 config、本地书目、粘贴 md5 下载、上传/导入/Rebalance/诊断、托盘/单实例、志愿者引导 | 开发中（核心页面已实现） |
 | **M5** | 外部检索桥接（原内置 FTS5 索引已取消） | 使用 Swarmholler 等外部工具检索，取其确认的 `md5` 调用 `download md5:<hex>`；ArcaNet 专注哈希寻址的 P2P 存储与分发；本地 `list`/Library 仅管理本机书目 | 调整后方案 |
 
 ## 项目结构
@@ -197,7 +218,7 @@ ArcaNet/
 ├── apps/
 │   ├── arcanet-node/          # 统一二进制入口（run/upload/download/lookup/list/import/rebalance/diagnostics/config）
 │   ├── arcanet-gpui-spike/    # GPUI Kit 技术验证（非默认成员）
-│   └── arcanet-desktop/       # GPUI 桌面端（开发中，非默认成员）
+│   └── arcanet-desktop/       # GPUI 桌面端（M4，开发中）
 ├── crates/
 │   ├── arcanet-api/           # 本地 Axum HTTP/SSE API
 │   ├── arcanet-config/        # CLI / daemon / WebUI 共用的 config.toml schema
