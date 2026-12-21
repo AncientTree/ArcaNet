@@ -156,27 +156,6 @@ async fn status(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
     }
 }
 
-fn default_output(config: &Config, alias: &str) -> PathBuf {
-    let dir = config.identity.data_dir.join("downloads");
-    let trimmed = alias.trim();
-    let hex = trimmed
-        .strip_prefix("md5:")
-        .or_else(|| trimmed.strip_prefix("MD5:"))
-        .unwrap_or(trimmed);
-    if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return dir.join(format!("{}.bin", hex.to_ascii_lowercase()));
-    }
-    let name = Path::new(trimmed)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("download");
-    let stem = Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name);
-    dir.join(format!("{stem}.bin"))
-}
-
 fn submit_task(state: &ApiState, task: PeerTask) -> axum::response::Response {
     let Some(control) = &state.control else {
         return (
@@ -241,7 +220,11 @@ async fn task_download(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| default_output(&config, &alias));
+        .unwrap_or_else(|| {
+            let dir = config.identity.data_dir.join("downloads");
+            let _ = fs::create_dir_all(&dir);
+            dir
+        });
     let hex = alias
         .strip_prefix("md5:")
         .or_else(|| alias.strip_prefix("MD5:"))

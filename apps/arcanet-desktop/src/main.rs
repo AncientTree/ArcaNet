@@ -388,29 +388,6 @@ fn normalize_download_alias(input: &str) -> String {
     }
 }
 
-fn default_download_path(config: &Config, alias: &str) -> PathBuf {
-    let dir = config.identity.data_dir.join("downloads");
-    let trimmed = alias.trim();
-    if let Some(hex) = trimmed.strip_prefix("md5:") {
-        let safe: String = hex.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-        let name = if safe.is_empty() {
-            "download".to_string()
-        } else {
-            safe
-        };
-        return dir.join(format!("{name}.bin"));
-    }
-    let name = Path::new(trimmed)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("download");
-    let stem = Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name);
-    dir.join(format!("{stem}.bin"))
-}
-
 fn split_tag_text(value: &str) -> Vec<String> {
     value
         .split(['\n', ',', ';'])
@@ -1340,7 +1317,9 @@ impl DesktopApp {
         let alias = normalize_download_alias(&raw);
         let output = self.download_output.read(cx).value().trim().to_string();
         let output_path = if output.is_empty() {
-            default_download_path(&self.config, &alias)
+            let dir = self.config.identity.data_dir.join("downloads");
+            let _ = std::fs::create_dir_all(&dir);
+            dir
         } else {
             PathBuf::from(output)
         };

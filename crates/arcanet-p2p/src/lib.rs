@@ -726,6 +726,14 @@ fn multiaddr_is_unspecified(addr: &Multiaddr) -> bool {
     })
 }
 
+fn multiaddr_is_loopback(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| match p {
+        Protocol::Ip4(ip) => ip.is_loopback(),
+        Protocol::Ip6(ip) => ip.is_loopback(),
+        _ => false,
+    })
+}
+
 fn multiaddr_is_private_or_loopback(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| match p {
         Protocol::Ip4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
@@ -740,11 +748,16 @@ fn multiaddr_is_private_or_loopback(addr: &Multiaddr) -> bool {
     })
 }
 
-/// Do not advertise loopback/LAN addresses to WAN peers; allow them only when
-/// the peer itself was reached through a local address (e.g. LAN/local tests).
+/// Do not advertise loopback/LAN addresses to WAN peers; allow LAN addresses
+/// only when the peer itself was reached through a local address (e.g. LAN
+/// tests). Loopback listen addresses are only accepted from a loopback peer,
+/// otherwise a LAN peer's `127.0.0.1:port` would be learned and dialed as self.
 fn allow_listen_addr(remote: Option<&Multiaddr>, listen_addr: &Multiaddr) -> bool {
     if multiaddr_is_unspecified(listen_addr) {
         return false;
+    }
+    if multiaddr_is_loopback(listen_addr) {
+        return remote.is_some_and(multiaddr_is_loopback);
     }
     if multiaddr_is_private_or_loopback(listen_addr) {
         return remote
@@ -752,6 +765,24 @@ fn allow_listen_addr(remote: Option<&Multiaddr>, listen_addr: &Multiaddr) -> boo
             .unwrap_or(false);
     }
     true
+}
+
+/// A multiaddr containing both a network address and a transport we can dial.
+fn multiaddr_is_dialable(addr: &Multiaddr) -> bool {
+    let mut has_net = false;
+    let mut has_transport = false;
+    for p in addr.iter() {
+        match p {
+            Protocol::Ip4(_)
+            | Protocol::Ip6(_)
+            | Protocol::Dns4(_)
+            | Protocol::Dns6(_)
+            | Protocol::Dns(_) => has_net = true,
+            Protocol::Tcp(_) | Protocol::Udp(_) => has_transport = true,
+            _ => {}
+        }
+    }
+    has_net && has_transport
 }
 
 /// 2. 家庭宽带 PC 节点行为（支持中继回落 + DCUtR 打洞）
@@ -3070,6 +3101,11 @@ pub async fn run_peer_node(
     let mut provider_queries: HashSet<kad::QueryId> = HashSet::new();
     let mut provider_tick = tokio::time::interval(Duration::from_millis(250));
     let mut announced_existing = false;
+    // Peers we have seen (directly, via Identify, or Kademlia) so they can be
+    // re-dialed after idle/network disconnects without needing `dial_peer`.
+    let mut known_peers: HashMap<PeerId, Option<Multiaddr>> = HashMap::new();
+    let mut last_kad_bootstrap: Option<Instant> = None;
+    let mut last_peer_redial: HashMap<PeerId, Instant> = HashMap::new();
 
     // 周期重试（首次 tick 立即触发）：保证拨号失败 / 中继预约丢失后能自动恢复
     let mut retry = tokio::time::interval(NETWORK_RETRY_INTERVAL);
@@ -3120,7 +3156,15 @@ pub async fn run_peer_node(
                             if is_relayed { "RELAY" } else { "DIRECT" },
                             endpoint.get_remote_address()
                         );
-                        peer_addrs.insert(peer_id, endpoint.get_remote_address().clone());
+                        let remote_addr = endpoint.get_remote_address().clone();
+                        peer_addrs.insert(peer_id, remote_addr.clone());
+                        if peer_id != local_peer_id {
+                            if multiaddr_is_dialable(&remote_addr) {
+                                known_peers.insert(peer_id, Some(remote_addr));
+                            } else {
+                                known_peers.entry(peer_id).or_insert(None);
+                            }
+                        }
                         // 与中继直连建立后立即申请预约，避免在同一 tick 内 dial + listen_on 的竞态
                         if let Some(relay_addr) = bootstrap_relays.get(&peer_id).cloned() {
                             let pending = circuit_listeners.values().any(|p| *p == peer_id);
@@ -3171,8 +3215,16 @@ pub async fn run_peer_node(
                             .into_iter()
                             .filter(|addr| allow_listen_addr(remote, addr))
                             .collect();
+                        let first_addr = valid_addrs.first().cloned();
                         for addr in valid_addrs {
                             swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
+                        }
+                        if !relay_peers.contains(&peer_id) && !boot_ids.contains(&peer_id) {
+                            if let Some(addr) = first_addr {
+                                known_peers.insert(peer_id, Some(addr));
+                            } else {
+                                known_peers.entry(peer_id).or_insert(None);
+                            }
                         }
                     }
                     SwarmEvent::Behaviour(PeerBehaviourEvent::Dcutr(event)) => {
@@ -3235,6 +3287,11 @@ pub async fn run_peer_node(
                             }
                             request_response::Event::ResponseSent { .. } => {}
                         }
+                    }
+                    SwarmEvent::Behaviour(PeerBehaviourEvent::Kademlia(
+                        kad::Event::RoutingUpdated { peer, .. },
+                    )) => {
+                        known_peers.entry(peer).or_insert(None);
                     }
                     SwarmEvent::Behaviour(PeerBehaviourEvent::Kademlia(
                         kad::Event::OutboundQueryProgressed { id, result, .. },
@@ -3459,6 +3516,50 @@ pub async fn run_peer_node(
                         }
                     }
                 }
+
+                // 4) 周期发现/重连：避免 provider 公告结束后连接空闲关闭、
+                // 普通 peer 从网络中“消失”。通过中继定期 bootstrap Kademlia，
+                // 并重连已认识的普通 peer。
+                let relay_connected = boot_ids.iter().any(|id| swarm.is_connected(id));
+                if relay_connected {
+                    if last_kad_bootstrap
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                    {
+                        last_kad_bootstrap = Some(Instant::now());
+                        match swarm.behaviour_mut().kademlia.bootstrap() {
+                            Ok(_) => info!("[Discovery] 触发 Kademlia bootstrap"),
+                            Err(e) => warn!("[Discovery] Kademlia bootstrap 跳过: {}", e),
+                        }
+                    }
+
+                    let now = Instant::now();
+                    let local = *swarm.local_peer_id();
+                    let to_redial: Vec<(PeerId, Option<Multiaddr>)> = known_peers
+                        .iter()
+                        .filter(|(peer, _)| {
+                            **peer != local
+                                && !relay_peers.contains(*peer)
+                                && !boot_ids.contains(*peer)
+                                && !swarm.is_connected(peer)
+                                && last_peer_redial
+                                    .get(peer)
+                                    .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(30))
+                        })
+                        .map(|(peer, addr)| (*peer, addr.clone()))
+                        .collect();
+                    for (peer, addr) in to_redial {
+                        last_peer_redial.insert(peer, now);
+                        info!("[Retry] 重新连接已知 peer {}", peer);
+                        let addresses: Vec<Multiaddr> = addr.into_iter().collect();
+                        let opts = DialOpts::peer_id(peer)
+                            .addresses(addresses)
+                            .extend_addresses_through_behaviour()
+                            .build();
+                        if let Err(e) = swarm.dial(opts) {
+                            warn!("[Retry] 重新拨号 {} 失败: {}", peer, e);
+                        }
+                    }
+                }
             }
             task = recv_control_task(&mut control_rx), if task_state.is_none() => {
                 if let Some(task) = task {
@@ -3582,6 +3683,7 @@ mod listen_addr_tests {
         let unspecified: Multiaddr = "/ip4/0.0.0.0/tcp/61216".parse().unwrap();
         let remote_public: Multiaddr = "/ip4/198.51.100.20/udp/5000/quic-v1".parse().unwrap();
         let remote_local: Multiaddr = "/ip4/127.0.0.1/udp/5301/quic-v1".parse().unwrap();
+        let remote_lan: Multiaddr = "/ip4/192.168.1.20/udp/5301/quic-v1".parse().unwrap();
 
         assert!(allow_listen_addr(Some(&remote_public), &public));
         assert!(!allow_listen_addr(Some(&remote_public), &private));
@@ -3590,6 +3692,8 @@ mod listen_addr_tests {
         assert!(allow_listen_addr(Some(&remote_local), &private));
         assert!(allow_listen_addr(Some(&remote_local), &loopback));
         assert!(!allow_listen_addr(Some(&remote_local), &unspecified));
+        assert!(allow_listen_addr(Some(&remote_lan), &private));
+        assert!(!allow_listen_addr(Some(&remote_lan), &loopback));
     }
 }
 
@@ -3612,6 +3716,32 @@ mod download_output_tests {
         assert_eq!(
             out.file_name().and_then(|n| n.to_str()),
             Some("资治通鉴（11）.pdf")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_output_prefers_original_filename_over_md5() {
+        let bytes = b"first round test";
+        let encoded = encode_book(bytes).unwrap();
+        let metadata = BookMetadata {
+            title: "ignored title".into(),
+            format: Some("txt".into()),
+            original_filename: Some("第一期第一轮测试-上传-小明.txt".into()),
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!("arcanet-dl-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = resolve_download_output(
+            &dir,
+            bytes,
+            &encoded.manifest,
+            &metadata,
+            Some("8884e01d08c5827b0c9f8a6111e27415"),
+        );
+        assert_eq!(
+            out.file_name().and_then(|n| n.to_str()),
+            Some("第一期第一轮测试-上传-小明.txt")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
