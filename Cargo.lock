@@ -428,6 +428,7 @@ dependencies = [
  "libp2p-identity",
  "multiaddr",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

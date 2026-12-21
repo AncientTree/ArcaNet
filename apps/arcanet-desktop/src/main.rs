@@ -23,7 +23,7 @@ use gpui_kit::component::{
     scroll::{ScrollableElement, ScrollbarAxis},
     switch::Switch,
     v_flex, v_virtual_list, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
-    VirtualListScrollHandle,
+    VirtualListScrollHandle, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::TaskExt as _;
@@ -499,11 +499,66 @@ fn compute_dashboard(config: &Config, books: &[BookRow]) -> DashboardStats {
     }
 }
 
-fn short_peer_id(id: &str) -> String {
+fn peer_id_display_parts(id: &str) -> (String, String) {
     if id.len() <= 16 {
-        return id.to_string();
+        return (id.to_string(), String::new());
     }
-    format!("{}…{}", &id[..10], &id[id.len() - 4..])
+    (format!("{}…", &id[..6]), id[id.len() - 8..].to_string())
+}
+
+fn peer_id_badge(id: &str, base: Hsla, highlight: Hsla) -> AnyElement {
+    let (prefix, tail) = peer_id_display_parts(id);
+    h_flex()
+        .items_center()
+        .gap_0()
+        .text_xs()
+        .text_color(base)
+        .child(div().child(prefix))
+        .child(div().text_color(highlight).font_semibold().child(tail))
+        .into_any_element()
+}
+
+#[cfg(windows)]
+fn pick_folder_dialog() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_EDITBOX, BIF_NEWDIALOGSTYLE,
+        BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+    };
+
+    let title: Vec<u16> = "选择 ArcaNet 数据存放位置"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let browse = BROWSEINFOW {
+        hwndOwner: std::ptr::null_mut(),
+        pidlRoot: std::ptr::null_mut(),
+        pszDisplayName: std::ptr::null_mut(),
+        lpszTitle: title.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
+        lpfn: None,
+        lParam: 0,
+        iImage: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&browse) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buffer = [0u16; 260];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, buffer.as_mut_ptr()) };
+    unsafe { CoTaskMemFree(pidl as *const _) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Some(PathBuf::from(OsString::from_wide(&buffer[..len])))
+}
+
+#[cfg(not(windows))]
+fn pick_folder_dialog() -> Option<PathBuf> {
+    None
 }
 
 fn bootstrap_host(addr: &str) -> String {
@@ -1169,6 +1224,31 @@ impl DesktopApp {
         cx.notify();
     }
 
+    fn choose_data_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(base) = pick_folder_dialog() else {
+            return;
+        };
+        let target = base.join("arcanet-data");
+        match std::fs::create_dir_all(&target) {
+            Ok(()) => {
+                let path_text = target.display().to_string();
+                let draft = self.cfg_data_dir.clone();
+                draft.update(cx, |state, cx| {
+                    state.set_value(path_text.clone(), window, cx)
+                });
+                self.append_log(&format!(
+                    "数据目录已设置为：{}（已创建 arcanet-data 文件夹；保存配置并重启节点后生效）",
+                    target.display()
+                ));
+                cx.notify();
+            }
+            Err(e) => {
+                self.append_log(&format!("创建数据目录失败 {}: {e}", target.display()));
+                cx.notify();
+            }
+        }
+    }
+
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         let data_dir = self.cfg_data_dir.read(cx).value().trim().to_string();
         let quota_raw = self.cfg_quota_gb.read(cx).value().trim().to_string();
@@ -1349,10 +1429,16 @@ impl DesktopApp {
                                 .text_color(cx.theme().success)
                                 .child("● 在线"),
                         )
-                        .child(div().text_sm().child(format!(
-                            "中继 {addr} · {}{rtt}",
-                            short_peer_id(&peer.peer_id)
-                        )))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_sm().child(format!("中继 {addr} ·")))
+                                .child(peer_id_badge(&peer.peer_id, muted, cx.theme().link))
+                                .when(!rtt.is_empty(), |el| {
+                                    el.child(div().text_xs().text_color(muted).child(rtt))
+                                }),
+                        )
                         .into_any_element(),
                 );
             }
@@ -1388,9 +1474,14 @@ impl DesktopApp {
                                 .child("● 在线"),
                         )
                         .child(
-                            div()
-                                .text_sm()
-                                .child(format!("普通 peer {}{rtt}", short_peer_id(&peer.peer_id))),
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_sm().child("普通 peer"))
+                                .child(peer_id_badge(&peer.peer_id, muted, cx.theme().link))
+                                .when(!rtt.is_empty(), |el| {
+                                    el.child(div().text_xs().text_color(muted).child(rtt))
+                                }),
                         )
                         .into_any_element(),
                 );
@@ -1412,8 +1503,13 @@ impl DesktopApp {
         }
         v_flex()
             .flex_1()
+            .m_3()
             .p_4()
             .gap_3()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().background)
             .child(
                 h_flex()
                     .items_center()
@@ -1514,13 +1610,22 @@ impl DesktopApp {
                                     .child(
                                         div().text_sm().child(format!("模式 {mode} · 端口 {port}")),
                                     )
-                                    .child(div().text_xs().text_color(muted).truncate().child(
-                                        if peer_id.is_empty() {
-                                            "PeerId 未生成（尚无 identity.key）".to_string()
-                                        } else {
-                                            format!("PeerId {peer_id}")
-                                        },
-                                    )),
+                                    .child(if peer_id.is_empty() {
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("PeerId 未生成（尚无 identity.key）")
+                                            .into_any_element()
+                                    } else {
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div().text_xs().text_color(muted).child("PeerId"),
+                                            )
+                                            .child(peer_id_badge(&peer_id, muted, cx.theme().link))
+                                            .into_any_element()
+                                    }),
                             )
                             .child(
                                 h_flex()
@@ -1533,7 +1638,12 @@ impl DesktopApp {
                                             .ghost()
                                             .disabled(peer_id.is_empty())
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(id) = this.dashboard.peer_id.clone() {
+                                                let id = if !this.daemon.peer_id.is_empty() {
+                                                    Some(this.daemon.peer_id.clone())
+                                                } else {
+                                                    this.dashboard.peer_id.clone()
+                                                };
+                                                if let Some(id) = id {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(id.clone()),
                                                     );
@@ -1669,11 +1779,17 @@ impl DesktopApp {
         let scroll_handle = self.scroll_handle.clone();
         let muted_color = cx.theme().muted_foreground;
         let border_color = cx.theme().border;
+        let radius = cx.theme().radius_lg;
         v_flex()
             .flex_1()
-            .h_full()
+            .min_h_0()
+            .m_3()
             .p_4()
             .gap_2()
+            .rounded(radius)
+            .border_1()
+            .border_color(border_color)
+            .bg(cx.theme().background)
             .child(
                 h_flex()
                     .items_center()
@@ -1831,11 +1947,18 @@ impl DesktopApp {
 
     fn render_download(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let radius = cx.theme().radius_lg;
         let busy = self.busy;
         v_flex()
             .flex_1()
+            .m_3()
             .p_4()
             .gap_3()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().background)
             .child(div().text_xl().font_semibold().child("获取 / 下载"))
             .child(
                 div()
@@ -1872,11 +1995,21 @@ impl DesktopApp {
 
     fn render_upload(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let radius = cx.theme().radius_lg;
         let busy = self.busy;
         v_flex()
+            .id("upload-page")
             .flex_1()
+            .min_h_0()
+            .m_3()
             .p_4()
             .gap_3()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().background)
+            .overflow_y_scrollbar()
             .child(div().text_xl().font_semibold().child("上传 / 分享"))
             .child(
                 div()
@@ -1939,6 +2072,8 @@ impl DesktopApp {
 
     fn render_network(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let radius = cx.theme().radius_lg;
         let busy = self.busy;
         let mode = self.config.network.mode.to_string();
         let port = self.config.network.port;
@@ -1946,8 +2081,13 @@ impl DesktopApp {
         let target_count = self.config.tasks.upload_targets.len();
         v_flex()
             .flex_1()
+            .m_3()
             .p_4()
             .gap_3()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().background)
             .child(div().text_xl().font_semibold().child("网络维护"))
             .child(
                 div()
@@ -2105,6 +2245,8 @@ impl DesktopApp {
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let radius = cx.theme().radius_lg;
         let config_path = redact_path(&self.config_path);
         let consent_on = self.consent.get();
         let bootstrap_draft_text = self.bootstrap_draft.read(cx).value().trim().to_string();
@@ -2113,9 +2255,14 @@ impl DesktopApp {
             .id("settings-page")
             .flex_1()
             .min_h_0()
+            .m_3()
             .overflow_y_scrollbar()
             .p_4()
             .gap_3()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().background)
             .child(div().text_xl().font_semibold().child("设置"))
             .child(div().text_xs().text_color(muted).child(format!(
                 "与 CLI 共用配置文件：{config_path}（保存后立即生效于后续命令）"
@@ -2128,11 +2275,37 @@ impl DesktopApp {
                         v_flex()
                             .flex_1()
                             .gap_2()
-                            .child(Self::settings_field(
-                                "数据目录 identity.data_dir",
-                                &self.cfg_data_dir,
-                                muted,
-                            ))
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_sm().child("数据目录 identity.data_dir"))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(Input::new(&self.cfg_data_dir)),
+                                            )
+                                            .child(
+                                                Button::new("pick-data-dir")
+                                                    .label("选择文件夹…")
+                                                    .small()
+                                                    .outline()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.choose_data_dir(window, cx)
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("提示：该目录将来可能占用大量空间（取决于导入/下载/分享的数据量，配额可在下方调整）；点击“选择文件夹…”会在所选目录下新建 arcanet-data。"),
+                                    ),
+                            )
                             .child(Self::settings_field(
                                 "存储配额 network.quota_bytes（GiB，至少 1；relay 不存书）",
                                 &self.cfg_quota_gb,
@@ -2237,6 +2410,8 @@ impl DesktopApp {
 
     fn render_diagnostics(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let radius = cx.theme().radius_lg;
         let busy = self.busy;
         let config_path = redact_path(&self.config_path);
         let data_dir = redact_path(&self.config.identity.data_dir);
@@ -2244,8 +2419,13 @@ impl DesktopApp {
         let mode = self.config.network.mode.to_string();
         v_flex()
             .flex_1()
+            .m_3()
             .p_4()
             .gap_2()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().background)
             .child(div().text_xl().font_semibold().child("诊断 / 日志"))
             .child(div().text_sm().child(format!("配置：{config_path}")))
             .child(div().text_sm().child(format!("数据目录：{data_dir}")))
@@ -2356,6 +2536,58 @@ impl Render for DesktopApp {
                     .flex_1()
                     .h_full()
                     .min_w_0()
+                    .child(
+                        h_flex()
+                            .h(px(38.))
+                            .w_full()
+                            .px_3()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(border_color)
+                            .bg(cx.theme().secondary)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted_color)
+                                    .child(page.title()),
+                            )
+                            .child(
+                                Button::new("toolbar-about")
+                                    .label("关于")
+                                    .small()
+                                    .ghost()
+                                    .on_click(cx.listener(|_this, _, window, cx| {
+                                        let version = env!("CARGO_PKG_VERSION");
+                                        window.open_alert_dialog(cx, move |alert, _, cx| {
+                                            let muted = cx.theme().muted_foreground;
+                                            let link = cx.theme().link;
+                                            alert
+                                                .title("关于 ArcaNet")
+                                                .show_cancel(false)
+                                                .description(
+                                                    v_flex()
+                                                        .gap_2()
+                                                        .child(format!("版本：{version}"))
+                                                        .child(
+                                                            "ArcaNet 是一个基于 Rust 与 libp2p 的去中心化书籍存储与分发网络：让每一本书，都有无数个不会被删除的家。",
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_color(link)
+                                                                .child("开源地址：https://github.com/AncientTree/ArcaNet"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(muted)
+                                                                .child("MIT OR Apache-2.0 · 本地节点常驻在线 · 中继不存储书籍数据"),
+                                                        ),
+                                                )
+                                        });
+                                    })),
+                            ),
+                    )
                     .child(h_flex().flex_1().min_h_0().child(content))
                     .child(
                         v_flex()
