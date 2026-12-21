@@ -518,8 +518,45 @@ fn peer_id_badge(id: &str, base: Hsla, highlight: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+/// Run a Win32 common dialog on a dedicated STA thread.
+///
+/// The GPUI event handler runs on the main UI thread; opening a native modal
+/// dialog there enters a nested message loop and re-enters GPUI's window
+/// procedure, which can crash the app. A dedicated thread with its own COM STA
+/// and message loop keeps the dialog isolated from GPUI.
+#[cfg(windows)]
+fn run_dialog_on_sta_thread<T, F>(f: F) -> T
+where
+    T: Default + Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    std::thread::spawn(move || {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        let result = f();
+        if hr >= 0 {
+            unsafe { CoUninitialize() };
+        }
+        result
+    })
+    .join()
+    .unwrap_or_default()
+}
+
 #[cfg(windows)]
 fn pick_folder_dialog() -> Option<PathBuf> {
+    run_dialog_on_sta_thread(show_folder_dialog)
+}
+
+#[cfg(windows)]
+fn show_folder_dialog() -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -586,6 +623,11 @@ fn pick_folder_dialog() -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn pick_files_dialog() -> Vec<PathBuf> {
+    run_dialog_on_sta_thread(show_files_dialog)
+}
+
+#[cfg(windows)]
+fn show_files_dialog() -> Vec<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
         OFN_PATHMUSTEXIST, OPENFILENAMEW,
