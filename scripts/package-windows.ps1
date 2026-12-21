@@ -1,4 +1,4 @@
-#!/usr/bin/env pwsh
+﻿#!/usr/bin/env pwsh
 # 为当前 Windows 主机编译并打包发布产物：
 #   dist/arcanet-node-<version>-<target-triple>.zip
 #   dist/SHA256SUMS.txt
