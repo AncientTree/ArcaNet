@@ -1,7 +1,7 @@
 # ArcaNet
 
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可证)
-[![Rust](https://img.shields.io/badge/rust-1.83%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.93%2B-orange.svg)](https://www.rust-lang.org)
 [![Release](https://img.shields.io/github/v/release/AncientTree/ArcaNet?include_prereleases&label=release)](https://github.com/AncientTree/ArcaNet/releases)
 
 > **不要销毁知识**
@@ -213,7 +213,7 @@ macOS 使用同一份代码构建（Xcode Command Line Tools + Rust），`script
 
 ## 从源码构建
 
-需要 Rust **1.83 及以上**（[安装 rustup](https://rustup.rs)）。
+需要 Rust **1.93 及以上**（[安装 rustup](https://rustup.rs)）。
 
 ```bash
 git clone https://github.com/AncientTree/ArcaNet.git
@@ -225,7 +225,7 @@ cargo build --release -p arcanet-node -p arcanet-desktop
 
 ### macOS
 
-需要先安装 Xcode Command Line Tools（`xcode-select --install`，GPUI 依赖系统框架）与 Rust 1.83+。然后：
+需要先安装 Xcode Command Line Tools（`xcode-select --install`，GPUI 依赖系统框架）与 Rust 1.93+。然后：
 
 ```bash
 cargo build --release -p arcanet-node -p arcanet-desktop
