@@ -1,9 +1,14 @@
 # ArcaNet 公网中继节点（relay）Docker Compose 配置
 #
 # 用法（在仓库根目录）：
-#   echo "PUBLIC_IP=<你的服务器公网IP>" > .env
-#   docker compose up -d --build
-#   docker compose logs -f
+#   1) 先在 Linux/WSL 编译并上传二进制到仓库根目录：
+#        cargo build --release -p arcanet-node
+#        scp target/release/arcanet-node root@<服务器IP>:<仓库目录>/arcanet-node-linux
+#      （或在服务器上直接把该文件命名为 arcanet-node-linux）
+#   2) echo "PUBLIC_IP=<你的服务器公网IP>" > .env
+#      docker compose up -d --build
+#      docker compose logs -f
+#   Dockerfile 只做运行时镜像（复制已编译二进制），不会在 VPS 上重新编译 Rust。
 #
 # 说明：
 # - 使用 host 网络模式，容器直接监听宿主机 UDP/TCP 61216（Linux 推荐，避免 Docker NAT 影响 QUIC）。
