@@ -108,6 +108,13 @@ pub struct BookMetadata {
     /// Optional DuXiu book identifier (SS号), extracted from import metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duxiu_ssid: Option<String>,
+    /// Detected real file format / extension (e.g. "pdf", "epub", "txt").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Original upload filename (basename including extension). Primary
+    /// user-facing name; title/author are secondary metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_filename: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<SourceRef>,
 }
@@ -311,6 +318,8 @@ mod tests {
                 md5: Some("0".repeat(32)),
                 sha256: None,
                 duxiu_ssid: Some("12345678".into()),
+                format: Some("pdf".into()),
+                original_filename: Some("Test.pdf".into()),
                 sources: vec![],
             },
         )
@@ -344,6 +353,8 @@ mod tests {
                 md5: None,
                 sha256: None,
                 duxiu_ssid: None,
+                format: None,
+                original_filename: None,
                 sources: vec![],
             },
         )

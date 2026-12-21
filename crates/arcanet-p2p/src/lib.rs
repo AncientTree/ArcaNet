@@ -990,6 +990,24 @@ fn plausible_extension(ext: &str) -> Option<String> {
 }
 
 fn source_download_extension(metadata: &BookMetadata) -> Option<String> {
+    if let Some(format) = &metadata.format {
+        if let Some(ext) = plausible_extension(format) {
+            if ext != "bin" {
+                return Some(ext);
+            }
+        }
+    }
+    if let Some(name) = &metadata.original_filename {
+        if let Some(ext) = Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(plausible_extension)
+        {
+            if ext != "bin" {
+                return Some(ext);
+            }
+        }
+    }
     for source in &metadata.sources {
         if let Some(filepath) = &source.filepath {
             if let Some(ext) = Path::new(filepath)
@@ -1115,6 +1133,23 @@ fn generated_download_name(
     expected_md5: Option<&str>,
     ext: &str,
 ) -> String {
+    if let Some(original) = metadata.original_filename.as_deref() {
+        let sanitized = sanitize_download_stem(original);
+        if sanitized != "download" {
+            let existing_ext = Path::new(&sanitized)
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(plausible_extension);
+            return match existing_ext {
+                Some(existing) if existing != "bin" => sanitized,
+                _ => {
+                    let mut path = PathBuf::from(&sanitized);
+                    path.set_extension(ext);
+                    path.to_string_lossy().into_owned()
+                }
+            };
+        }
+    }
     let title = metadata.title.trim();
     let mut stem = if title.is_empty() {
         if let Some(md5) = expected_md5.or(metadata.md5.as_deref()) {
@@ -1540,6 +1575,8 @@ fn drive_task(
                 let file_data = fs::read(&opts.file)
                     .with_context(|| format!("读取待导入文件失败: {}", opts.file.display()))?;
                 let file_size = file_data.len() as u64;
+                let file_format =
+                    arcanet_import::detect_book_format(&file_data, opts.file.to_str());
                 let encoded = encode_book(&file_data)?;
                 drop(file_data);
                 let metadata = BookMetadata {
@@ -1548,6 +1585,12 @@ fn drive_task(
                     md5: Some(encoded.md5.clone()),
                     sha256: Some(encoded.sha256.clone()),
                     duxiu_ssid: None,
+                    format: Some(file_format),
+                    original_filename: opts
+                        .file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(String::from),
                     sources: vec![arcanet_core::SourceRef {
                         source: "local_upload".to_string(),
                         aacid: None,
@@ -1673,6 +1716,7 @@ fn drive_task(
             let file_data = fs::read(&opts.file)
                 .with_context(|| format!("读取待上传文件失败: {}", opts.file.display()))?;
             let file_size = file_data.len() as u64;
+            let file_format = arcanet_import::detect_book_format(&file_data, opts.file.to_str());
             let encoded = encode_book(&file_data)?;
             let metadata = BookMetadata {
                 title: opts.title.clone(),
@@ -1680,6 +1724,12 @@ fn drive_task(
                 md5: Some(encoded.md5.clone()),
                 sha256: Some(encoded.sha256.clone()),
                 duxiu_ssid: None,
+                format: Some(file_format),
+                original_filename: opts
+                    .file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from),
                 sources: vec![arcanet_core::SourceRef {
                     source: "local_upload".to_string(),
                     aacid: None,

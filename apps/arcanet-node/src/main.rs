@@ -414,8 +414,47 @@ fn handle_config_command(config_path_arg: Option<&Path>, args: ConfigArgs) -> Re
     Ok(())
 }
 
+fn basename_of_path(path: &str) -> Option<String> {
+    let name = path.rsplit(['/', '\\']).next()?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn display_original_filename(envelope: &ManifestEnvelope) -> String {
+    if let Some(name) = envelope
+        .metadata
+        .original_filename
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return name.trim().to_string();
+    }
+    if let Some(name) = envelope
+        .metadata
+        .sources
+        .iter()
+        .find_map(|s| s.filepath.as_deref().and_then(basename_of_path))
+    {
+        return name;
+    }
+    let title = envelope.metadata.title.trim();
+    if !title.is_empty() {
+        return title.to_string();
+    }
+    format!(
+        "{}.{}",
+        &envelope.core.book_id[..envelope.core.book_id.len().min(12)],
+        envelope.metadata.format.as_deref().unwrap_or("bin")
+    )
+}
+
 #[derive(Debug)]
 struct ListEntry {
+    original_filename: String,
+    format: String,
     title: String,
     author: String,
     size: u64,
@@ -454,6 +493,8 @@ fn list_local(manifest_dir: &Path, args: &ListArgs) -> Result<()> {
             Ok(env) => env,
             Err(_) => continue,
         };
+        let original_filename = display_original_filename(&envelope);
+        let format = envelope.metadata.format.clone().unwrap_or_default();
         let title = envelope.metadata.title.trim().to_string();
         let author = envelope.metadata.author.trim().to_string();
         if args.missing_title && !(title.is_empty() || title.starts_with("aacid__")) {
@@ -463,12 +504,8 @@ fn list_local(manifest_dir: &Path, args: &ListArgs) -> Result<()> {
         let duxiu_ssid = envelope.metadata.duxiu_ssid.clone().unwrap_or_default();
         if let Some(f) = &filter {
             let haystack = format!(
-                "{}
-{}
-{}
-{}
-{}",
-                title, author, md5, duxiu_ssid, envelope.core.book_id
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                original_filename, format, title, author, md5, duxiu_ssid, envelope.core.book_id
             )
             .to_lowercase();
             if !haystack.contains(f) {
@@ -476,6 +513,8 @@ fn list_local(manifest_dir: &Path, args: &ListArgs) -> Result<()> {
             }
         }
         entries.push(ListEntry {
+            original_filename,
+            format,
             title,
             author,
             size: envelope.core.original_size,
@@ -487,9 +526,9 @@ fn list_local(manifest_dir: &Path, args: &ListArgs) -> Result<()> {
         });
     }
     entries.sort_by(|a, b| {
-        a.title
+        a.original_filename
             .to_lowercase()
-            .cmp(&b.title.to_lowercase())
+            .cmp(&b.original_filename.to_lowercase())
             .then_with(|| a.book_id.cmp(&b.book_id))
     });
     for e in &entries {
@@ -497,6 +536,8 @@ fn list_local(manifest_dir: &Path, args: &ListArgs) -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string(&serde_json::json!({
+                    "original_filename": e.original_filename,
+                    "format": if e.format.is_empty() { serde_json::Value::Null } else { serde_json::json!(e.format) },
                     "title": e.title,
                     "author": e.author,
                     "size": e.size,
@@ -510,13 +551,15 @@ fn list_local(manifest_dir: &Path, args: &ListArgs) -> Result<()> {
         } else {
             let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
             println!(
-                "{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 clean(&e.title),
                 clean(&e.author),
                 e.size,
                 e.md5,
                 e.book_id,
-                clean(&e.duxiu_ssid)
+                clean(&e.duxiu_ssid),
+                clean(&e.original_filename),
+                clean(&e.format)
             );
         }
     }
@@ -672,10 +715,12 @@ fn lookup_local(manifest_dir: &Path, query: &str) -> Result<()> {
         if hit {
             matches += 1;
             println!(
-                "book_id={} manifest_id={} size={} title={:?} author={:?} md5={} duxiu_ssid={} file={}",
+                "book_id={} manifest_id={} size={} filename={:?} format={:?} title={:?} author={:?} md5={} duxiu_ssid={} file={}",
                 envelope.core.book_id,
                 envelope.manifest_id,
                 envelope.core.original_size,
+                display_original_filename(&envelope),
+                envelope.metadata.format.as_deref().unwrap_or(""),
                 envelope.metadata.title,
                 envelope.metadata.author,
                 envelope.metadata.md5.as_deref().unwrap_or(""),

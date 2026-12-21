@@ -444,7 +444,9 @@ async fn library(
                 return true;
             }
             let hay = format!(
-                "{}\n{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                env.metadata.original_filename.as_deref().unwrap_or(""),
+                env.metadata.format.as_deref().unwrap_or(""),
                 env.metadata.title,
                 env.metadata.author,
                 env.metadata.md5.as_deref().unwrap_or(""),
@@ -456,6 +458,8 @@ async fn library(
         })
         .map(|(path, env)| {
             json!({
+                "original_filename": env.metadata.original_filename,
+                "format": env.metadata.format,
                 "title": env.metadata.title,
                 "author": env.metadata.author,
                 "size": env.core.original_size,
@@ -527,6 +531,8 @@ async fn lookup(
         })
         .map(|(path, env)| {
             json!({
+                "original_filename": env.metadata.original_filename,
+                "format": env.metadata.format,
                 "book_id": env.core.book_id,
                 "manifest_id": env.manifest_id,
                 "title": env.metadata.title,

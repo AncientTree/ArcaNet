@@ -18,6 +18,9 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
 - 已选文件路径改为只读 `Input`（可鼠标选中/键盘复制任意子串）并增加“复制路径”按钮，方便从文件名中间复制标题；修复 Windows 文件/文件夹选择器在 GPUI UI 线程重入导致闪退的问题（改用独立 STA 线程）
 - `download --output` 支持传入目录：自动按书目标题（脱敏）+ 推断后缀生成文件名；后缀优先取元数据原始 filepath 扩展名，其次按内容魔数识别（PDF/DjVu/EPUB/ZIP/CBZ、图片、文本等），无后缀路径补全后缀，默认 `.bin` 在可识别时自动改为正确扩展名
 - 桌面端本地书目改用普通可滚动列表（修复虚拟列表在数据刷新后表头显示 `2/2` 但表格空白的问题），新增“格式”列（由来源 filepath 扩展名或标题扩展名推断 PDF/EPUB/TXT 等）；上传元数据记录原始文件路径来源以便推断格式
+- 导入/上传时按二进制内容识别电子书格式并写入 `BookMetadata.format`：支持 PDF、DjVu、EPUB、MOBI/AZW/AZW3/PRC、CHM、LIT、FB2、TXT、HTML/XML、RTF、CBZ/CBR、ZIP/7z/RAR 及 Office/图片等；路径扩展名仅用于 ZIP/CFB/MOBI 等容器的细分提示；重新导入旧 manifest 时自动回填 format；下载自动命名优先使用 manifest 中记录的格式后缀
+- **原始上传文件名优先**：`BookMetadata` 新增 `original_filename`（basename，含扩展名）；导入时从 upload_records/upload_files 的 `filepath` / `filepath_raw_base64` / `full_filepath_raw_base64` 提取，本地自定义上传取原文件名，单文件导入回退本地文件名；重新导入旧 manifest 自动回填。桌面本地书目第一列改为“原始文件名”，书名/作者降为次级列；过滤、CLI `list`/`lookup`、本地 API `/library` 均包含该字段。下载自动命名优先使用原始文件名（后缀仍以二进制识别结果校验/补全）
+- 元数据读取按 zstd 魔数识别（支持 `.bt.xltd` 等未完成下载文件），遇到 `.xltd` 截断时保留已读部分并提示；`download --output` 为目录时默认取原始文件名，无原始文件名再用书目标题
 - 新增 `scripts/package-macos.sh`：编译 `arcanet-node` + `arcanet-desktop`，组装 `ArcaNet.app`（Info.plist、同目录双二进制、可选 ad-hoc 签名）并输出 `.app.tar.gz`、节点 `.tar.gz` 与 `SHA256SUMS.txt`；`scripts/package.sh` 遇到 Darwin 会提示改用新脚本
 - README 补充 macOS 构建、运行、Gatekeeper 去隔离、默认路径、防火墙与打包说明
 

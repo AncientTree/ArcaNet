@@ -232,6 +232,8 @@ mod tests {
                 md5: Some(md5.into()),
                 sha256: None,
                 duxiu_ssid: None,
+                format: None,
+                original_filename: None,
                 sources: vec![],
             },
         )

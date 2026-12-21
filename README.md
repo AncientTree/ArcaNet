@@ -154,7 +154,7 @@ macOS 使用同一份代码构建（Xcode Command Line Tools + Rust），`script
 当前页面：
 
 - **Dashboard**：本地书目/Vault 用量/元数据完整度/加密 Manifest 统计；节点运行状态（GUI 托管 / 附着 CLI）、PeerId（可复制）、实时已连接中继/普通 peer 与 RTT、存储节点 N/4 提示；启动/停止节点与刷新状态
-- **本地书目**：展示书名、作者、读秀 SS 号、大小、MD5，支持按书名/作者/MD5/duxiu_ssid/book_id 实时过滤
+- **本地书目**：以**原始上传文件名**为第一列（主字段），依次展示格式、大小、书名、作者、MD5；书名/作者作为次级信息，优先使用 `metadata.original_filename`（无则回退到来源路径 basename / 书名），支持按文件名/书名/作者/格式/MD5/duxiu_ssid/book_id 实时过滤
 - **获取 / 下载**：输入 `md5:<32hex>` 或 manifest 路径，输出路径可留空（默认 `<data_dir>/downloads/`）
 - **上传 / 分享**：用“选择文件…”按钮通过系统文件选择器选择文件（支持多选，逐个处理；已选路径是可选中复制的只读输入框，也可点“复制路径”）。对任意文件提供两种操作：“上传并分发（需 4 个存储节点）”按 Canonical 编码分散到本机与在线普通 peer 并发布加密 Manifest；“仅导入到本机（不分发）”单节点即可把全部分片与 Manifest 存入本机 Vault/书目并公告本地 provider，无需其他节点在线。另有 **导入 ATor/Anna's Archive 数据包**（可选 metadata 路径恢复标题/作者/duxiu_ssid，同样支持仅本地导入或导入后 Rebalance 分发）
 - **网络维护**：Rebalance 预览 / 执行（配合 Rebalance 复制加密 Manifest；中继不存储数据）

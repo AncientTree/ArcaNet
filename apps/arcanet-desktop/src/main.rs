@@ -31,6 +31,7 @@ const ROW_HEIGHT: Pixels = px(32.);
 
 #[derive(Clone)]
 struct BookRow {
+    original_filename: String,
     title: String,
     author: String,
     format: String,
@@ -38,6 +39,15 @@ struct BookRow {
     md5: String,
     duxiu_ssid: String,
     book_id: String,
+}
+
+fn basename_of_path(path: &str) -> Option<String> {
+    let name = path.rsplit(['/', '\\']).next()?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
 }
 
 const KNOWN_FORMAT_EXTS: &[&str] = &[
@@ -55,6 +65,24 @@ fn plausible_format_ext(ext: &str) -> Option<String> {
 }
 
 fn infer_book_format(metadata: &BookMetadata) -> String {
+    if let Some(format) = &metadata.format {
+        if let Some(ext) = plausible_format_ext(format) {
+            if ext != "bin" {
+                return ext.to_ascii_uppercase();
+            }
+        }
+    }
+    if let Some(original) = &metadata.original_filename {
+        if let Some(ext) = Path::new(original)
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(plausible_format_ext)
+        {
+            if ext != "bin" {
+                return ext.to_ascii_uppercase();
+            }
+        }
+    }
     for source in &metadata.sources {
         if let Some(filepath) = &source.filepath {
             if let Some(ext) = Path::new(filepath)
@@ -139,7 +167,8 @@ fn filter_books(all: &[BookRow], query: &str) -> Vec<BookRow> {
     }
     all.iter()
         .filter(|row| {
-            row.title.to_lowercase().contains(&q)
+            row.original_filename.to_lowercase().contains(&q)
+                || row.title.to_lowercase().contains(&q)
                 || row.author.to_lowercase().contains(&q)
                 || row.md5.to_lowercase().contains(&q)
                 || row.duxiu_ssid.to_lowercase().contains(&q)
@@ -165,7 +194,30 @@ fn load_books(config: &Config) -> Vec<BookRow> {
         };
         if let Ok(env) = ManifestEnvelope::from_json(&text) {
             let format = infer_book_format(&env.metadata);
+            let original_filename = env
+                .metadata
+                .original_filename
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    env.metadata
+                        .sources
+                        .iter()
+                        .find_map(|s| s.filepath.as_deref().and_then(basename_of_path))
+                })
+                .unwrap_or_else(|| {
+                    if env.metadata.title.trim().is_empty() {
+                        format!(
+                            "{}.{}",
+                            &env.core.book_id[..env.core.book_id.len().min(12)],
+                            format.to_lowercase()
+                        )
+                    } else {
+                        env.metadata.title.trim().to_string()
+                    }
+                });
             rows.push(BookRow {
+                original_filename,
                 title: env.metadata.title,
                 author: env.metadata.author,
                 format,
@@ -177,9 +229,9 @@ fn load_books(config: &Config) -> Vec<BookRow> {
         }
     }
     rows.sort_by(|a, b| {
-        a.title
+        a.original_filename
             .to_lowercase()
-            .cmp(&b.title.to_lowercase())
+            .cmp(&b.original_filename.to_lowercase())
             .then_with(|| a.book_id.cmp(&b.book_id))
     });
     rows
@@ -2050,41 +2102,42 @@ impl DesktopApp {
                     .border_color(border_color)
                     .child(
                         div()
-                            .w(px(300.))
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_sm()
-                            .child(row.title.clone()),
+                            .child(row.original_filename.clone()),
                     )
                     .child(
                         div()
-                            .w(px(150.))
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(row.author.clone()),
-                    )
-                    .child(
-                        div()
-                            .w(px(64.))
+                            .w(px(56.))
                             .min_w_0()
                             .truncate()
                             .text_xs()
                             .child(row.format.clone()),
                     )
+                    .child(div().w(px(76.)).text_sm().child(format_size(row.size)))
                     .child(
                         div()
-                            .w(px(84.))
+                            .w(px(160.))
                             .min_w_0()
                             .truncate()
                             .text_xs()
                             .text_color(muted_color)
-                            .child(row.duxiu_ssid.clone()),
+                            .child(row.title.clone()),
                     )
-                    .child(div().w(px(80.)).text_sm().child(format_size(row.size)))
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted_color)
+                            .child(row.author.clone()),
+                    )
                     .child(
                         h_flex()
-                            .flex_1()
+                            .w(px(240.))
                             .min_w_0()
                             .items_center()
                             .gap_1()
@@ -2163,12 +2216,12 @@ impl DesktopApp {
                     .gap_3()
                     .text_xs()
                     .text_color(muted_color)
-                    .child(div().w(px(300.)).child("书名"))
-                    .child(div().w(px(150.)).child("作者"))
-                    .child(div().w(px(64.)).child("格式"))
-                    .child(div().w(px(84.)).child("读秀 SS"))
-                    .child(div().w(px(80.)).child("大小"))
-                    .child(div().flex_1().child("MD5")),
+                    .child(div().flex_1().child("原始文件名"))
+                    .child(div().w(px(56.)).child("格式"))
+                    .child(div().w(px(76.)).child("大小"))
+                    .child(div().w(px(160.)).child("书名"))
+                    .child(div().w(px(110.)).child("作者"))
+                    .child(div().w(px(240.)).child("MD5")),
             )
             .child(
                 div()

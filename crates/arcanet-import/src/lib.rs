@@ -137,13 +137,28 @@ fn expand_metadata_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 fn open_metadata_reader(path: &Path) -> Result<Box<dyn BufRead>> {
     let file =
         File::open(path).with_context(|| format!("打开元数据文件失败: {}", path.display()))?;
-    let file = BufReader::new(file);
-    if path.to_string_lossy().ends_with(".zst") {
-        let decoder = zstd::stream::read::Decoder::new(file)
+    let mut reader = BufReader::new(file);
+    let is_zstd = {
+        let head = reader
+            .fill_buf()
+            .with_context(|| format!("读取元数据文件头失败: {}", path.display()))?;
+        head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+    };
+    if is_zstd {
+        let decoder = zstd::stream::read::Decoder::new(reader)
             .with_context(|| format!("初始化 zstd 解码失败: {}", path.display()))?;
         Ok(Box::new(BufReader::new(decoder)))
     } else {
-        Ok(Box::new(file))
+        Ok(Box::new(reader))
+    }
+}
+
+fn basename_of_path(path: &str) -> Option<String> {
+    let name = path.rsplit(['/', '\\']).next()?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
     }
 }
 
@@ -284,9 +299,25 @@ fn load_metadata(
     let mut duxiu_files: Vec<PathBuf> = Vec::new();
 
     for path in &files {
+        let incomplete = path.to_string_lossy().contains(".xltd");
         let reader = open_metadata_reader(path)?;
-        for line in reader.lines() {
-            let line = line?;
+        let mut lines = reader.lines();
+        loop {
+            let line = match lines.next() {
+                None => break,
+                Some(Ok(line)) => line,
+                Some(Err(_)) if incomplete => {
+                    eprintln!(
+                        "[Import] 元数据文件尚未下载完整，读取到截断处结束: {}",
+                        path.display()
+                    );
+                    break;
+                }
+                Some(Err(e)) => {
+                    return Err(e)
+                        .with_context(|| format!("读取元数据文件失败: {}", path.display()))
+                }
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -369,9 +400,25 @@ fn load_metadata(
         .collect();
     if !needed.is_empty() {
         for path in &duxiu_files {
+            let incomplete = path.to_string_lossy().contains(".xltd");
             let reader = open_metadata_reader(path)?;
-            for line in reader.lines() {
-                let line = line?;
+            let mut lines = reader.lines();
+            loop {
+                let line = match lines.next() {
+                    None => break,
+                    Some(Ok(line)) => line,
+                    Some(Err(_)) if incomplete => {
+                        eprintln!(
+                            "[Import] 元数据文件尚未下载完整，读取到截断处结束: {}",
+                            path.display()
+                        );
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        return Err(e)
+                            .with_context(|| format!("读取元数据文件失败: {}", path.display()))
+                    }
+                };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -784,48 +831,172 @@ fn extract_embedded_metadata(data: &[u8]) -> (Option<String>, Option<String>) {
     (None, None)
 }
 
-fn detect_type_hint(data: &[u8], meta_filepath: Option<&str>) -> String {
-    if let Some(p) = meta_filepath {
-        if let Some(ext) = Path::new(p).extension().and_then(|e| e.to_str()) {
-            if !ext.is_empty() {
-                return ext.to_ascii_lowercase();
-            }
-        }
-    }
-    if data.starts_with(b"AT&TFORM") {
-        "djvu".into()
-    } else if data.starts_with(b"%PDF") {
-        "pdf".into()
-    } else if data.starts_with(b"PK\x03\x04") {
-        "zip".into()
-    } else if data.starts_with(b"\xff\xd8\xff") {
-        "jpg".into()
-    } else if data.starts_with(b"\x89PNG") {
-        "png".into()
-    } else if data.starts_with(b"GIF8") {
-        "gif".into()
-    } else if data.starts_with(b"\xd0\xcf\x11\xe0") {
-        "cfb".into()
-    } else if data.starts_with(b"{\\rtf") {
-        "rtf".into()
-    } else if data.starts_with(b"<html")
-        || data.starts_with(b"<!DOCTYPE")
-        || data.starts_with(b"<?xml")
-    {
-        "html/xml".into()
-    } else if data.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
-        "7z".into()
-    } else if data.starts_with(b"Rar!") {
-        "rar".into()
-    } else if let Some(text) = decode_text_best(data) {
-        if looks_like_text(&text) {
-            "txt".into()
-        } else {
-            "bin".into()
-        }
+fn path_hint_extension(original_path: Option<&str>) -> Option<String> {
+    let ext = Path::new(original_path?)
+        .extension()
+        .and_then(|e| e.to_str())?
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(ext)
     } else {
-        "bin".into()
+        None
     }
+}
+
+/// Detect a book's real format from its bytes. The original path extension is
+/// only used as a hint for container/ambiguous formats (e.g. CBZ vs ZIP,
+/// MOBI vs AZW3, FB2 inside ZIP), never blindly preferred over content.
+pub fn detect_book_format(data: &[u8], original_path: Option<&str>) -> String {
+    let hint = path_hint_extension(original_path);
+    let hint = hint.as_deref().unwrap_or("");
+    if data.is_empty() {
+        return if hint.is_empty() {
+            "bin".to_string()
+        } else {
+            hint.to_string()
+        };
+    }
+
+    // PDF: tolerate a UTF-8 BOM / leading whitespace and a few junk prefix bytes.
+    let mut start = 0usize;
+    if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        start = 3;
+    }
+    while start < data.len() && matches!(data[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
+    }
+    if data[start..].starts_with(b"%PDF-")
+        || find_subslice(&data[..data.len().min(1024)], b"%PDF-").is_some()
+    {
+        return "pdf".into();
+    }
+    if data.starts_with(b"AT&TFORM") && data.len() >= 16 {
+        let form = &data[12..16];
+        if form == b"DJVU" || form == b"DJVM" || form == b"DJVI" || form == b"THUM" {
+            return "djvu".into();
+        }
+    }
+    if data.starts_with(b"ITSF") {
+        return "chm".into();
+    }
+    if data.starts_with(b"ITOLITLS") {
+        return "lit".into();
+    }
+    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        return "jpg".into();
+    }
+    if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return "png".into();
+    }
+    if data.starts_with(b"GIF8") {
+        return "gif".into();
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return "webp".into();
+    }
+    // Kindle PalmDB (MOBI / AZW / AZW3 / PRC).
+    if data.len() >= 68 && &data[60..68] == b"BOOKMOBI" {
+        return match hint {
+            "azw3" | "azw" | "prc" | "mobi" => hint.to_string(),
+            _ => "mobi".to_string(),
+        };
+    }
+    if data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") {
+        let head = &data[..data.len().min(256 * 1024)];
+        if find_subslice(head, b"application/epub+zip").is_some()
+            || (find_subslice(head, b"META-INF/container.xml").is_some()
+                && find_subslice(head, b".opf").is_some())
+        {
+            return "epub".into();
+        }
+        if find_subslice(head, b"word/document.xml").is_some() {
+            return "docx".into();
+        }
+        if find_subslice(head, b"xl/workbook.xml").is_some() {
+            return "xlsx".into();
+        }
+        if find_subslice(head, b"ppt/presentation.xml").is_some() {
+            return "pptx".into();
+        }
+        if find_subslice(head, b"FictionBook").is_some() || hint == "fb2" {
+            return "fb2".into();
+        }
+        if hint == "cbz" {
+            return "cbz".into();
+        }
+        if hint == "epub" {
+            return "epub".into();
+        }
+        return "zip".into();
+    }
+    if data.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
+        return "7z".into();
+    }
+    if data.starts_with(b"Rar!") {
+        return if hint == "cbr" {
+            "cbr".into()
+        } else {
+            "rar".into()
+        };
+    }
+    if data.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) {
+        if matches!(hint, "doc" | "xls" | "ppt" | "msg" | "msi") {
+            return hint.to_string();
+        }
+        return "cfb".into();
+    }
+    if data.starts_with(b"{\\rtf") {
+        return "rtf".into();
+    }
+    if data.starts_with(&[0x1f, 0x8b]) {
+        return "gz".into();
+    }
+    if data.starts_with(b"BZh") {
+        return "bz2".into();
+    }
+    if data.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
+        return "xz".into();
+    }
+    if data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        return "zst".into();
+    }
+
+    if let Some(text) = decode_text_best(data) {
+        if looks_like_text(&text) {
+            let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+            let preview: String = trimmed.chars().take(4096).collect();
+            let lower = preview.to_ascii_lowercase();
+            if lower.contains("<fictionbook") {
+                return "fb2".into();
+            }
+            if lower.starts_with("<!doctype html")
+                || lower.starts_with("<html")
+                || lower.starts_with("<head")
+                || lower.starts_with("<body")
+                || (lower.contains("<html") && lower.contains("</html>"))
+            {
+                return "html".into();
+            }
+            if lower.starts_with("<?xml") {
+                return match hint {
+                    "fb2" => "fb2".into(),
+                    "html" | "xhtml" => "html".into(),
+                    _ => "xml".into(),
+                };
+            }
+            return match hint {
+                "fb2" => "fb2".into(),
+                "md" => "md".into(),
+                _ => "txt".into(),
+            };
+        }
+    }
+    if !hint.is_empty() && hint != "bin" {
+        return hint.to_string();
+    }
+    "bin".into()
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<()> {
@@ -979,10 +1150,31 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
         let filepath = record
             .and_then(|r| r.filepath.clone())
             .or_else(|| file_meta.and_then(|m| m.filepath.clone()));
+        let original_filename = record
+            .and_then(|r| r.filepath.as_deref())
+            .and_then(basename_of_path)
+            .or_else(|| {
+                file_meta
+                    .and_then(|m| m.filepath.as_deref())
+                    .and_then(basename_of_path)
+            })
+            .or_else(|| {
+                if name.starts_with("aacid__") || name.starts_with('.') {
+                    None
+                } else {
+                    Some(name.clone())
+                }
+            });
         let record_title = record.and_then(|r| r.title.clone()).or(embedded_title);
         let record_author = record.and_then(|r| r.author.clone()).or(embedded_author);
         let duxiu_ssid = record.and_then(|r| r.duxiu_ssid.clone());
-        let type_hint = detect_type_hint(&data, filepath.as_deref());
+        let type_hint = detect_book_format(
+            &data,
+            filepath
+                .as_deref()
+                .or(original_filename.as_deref())
+                .or(Some(name.as_str())),
+        );
 
         let mut sources: Vec<SourceRef> = Vec::new();
         if file_meta.is_some() || name.starts_with("aacid__upload_files_") {
@@ -1025,8 +1217,9 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
         }
 
         let meta_title = record_title.clone().or_else(|| {
-            filepath
+            original_filename
                 .as_deref()
+                .or(filepath.as_deref())
                 .and_then(|p| Path::new(p).file_stem())
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
@@ -1056,6 +1249,18 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
                     if let Some(ssid) = &duxiu_ssid {
                         if envelope.metadata.duxiu_ssid.is_none() {
                             envelope.metadata.duxiu_ssid = Some(ssid.clone());
+                            changed = true;
+                        }
+                    }
+                    if envelope.metadata.format.as_deref() != Some(type_hint.as_str()) {
+                        envelope.metadata.format = Some(type_hint.clone());
+                        changed = true;
+                    }
+                    if let Some(original_filename) = &original_filename {
+                        if envelope.metadata.original_filename.as_deref()
+                            != Some(original_filename.as_str())
+                        {
+                            envelope.metadata.original_filename = Some(original_filename.clone());
                             changed = true;
                         }
                     }
@@ -1131,6 +1336,8 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
             md5: Some(md5.clone()),
             sha256: Some(encoded.sha256.clone()),
             duxiu_ssid,
+            format: Some(type_hint.clone()),
+            original_filename,
             sources,
         };
         let envelope = ManifestEnvelope::new(encoded.manifest, metadata_record)?;
@@ -1158,4 +1365,37 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
         vault.quota_bytes()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn detects_common_ebook_formats_from_bytes() {
+        assert_eq!(detect_book_format(b"%PDF-1.7\n...", None), "pdf");
+        assert_eq!(
+            detect_book_format(b"AT&TFORM\x00\x00\x10\x00DJVU", Some("x.bin")),
+            "djvu"
+        );
+        let epub = b"PK\x03\x04\x14\x00\x00\x00mimetypeapplication/epub+zip";
+        assert_eq!(detect_book_format(epub, Some("aacid__duxiu_files")), "epub");
+        let mut mobi = vec![0u8; 68];
+        mobi[60..68].copy_from_slice(b"BOOKMOBI");
+        assert_eq!(detect_book_format(&mobi, None), "mobi");
+        assert_eq!(detect_book_format(&mobi, Some("book.azw3")), "azw3");
+        assert_eq!(detect_book_format(b"ITSF\x00\x00\x00\x00", None), "chm");
+        assert_eq!(
+            detect_book_format(b"<?xml version=\"1.0\"?><FictionBook></FictionBook>", None),
+            "fb2"
+        );
+        assert_eq!(detect_book_format(b"{\\rtf1 hello", Some("a.bin")), "rtf");
+        assert_eq!(
+            detect_book_format("书名\n作者：某人\n正文...".as_bytes(), Some("a.bin")),
+            "txt"
+        );
+        let cbz = b"PK\x03\x04\x14\x00\x00\x00page1.jpg";
+        assert_eq!(detect_book_format(cbz, Some("book.cbz")), "cbz");
+        assert_eq!(detect_book_format(cbz, Some("book.zip")), "zip");
+    }
 }
