@@ -106,7 +106,7 @@ struct UploadArgs {
 struct DownloadArgs {
     /// manifest 文件路径，或 `md5:<32hex>` 通过 DHT 自动获取加密 Manifest
     manifest: PathBuf,
-    /// 还原输出文件路径
+    /// 还原输出文件路径；若为已存在目录则自动生成文件名并选择正确后缀（pdf/epub/djvu 等）
     #[arg(long)]
     output: PathBuf,
     #[command(flatten)]
