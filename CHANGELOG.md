@@ -6,6 +6,10 @@
 
 M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不兼容 v0.2 旧数据/旧 CLI**）。
 
+### Changed
+
+- 默认监听端口由 `4001` 改为 `61216`（纪念 Anna's Archive 被查封的日期 6/12/16）；`network.port` 仍可在 `config.toml` 中自行修改。已有部署需同步更新 peer/relay 配置、`network.bootstraps` 里的端口以及防火墙 TCP/UDP 规则
+
 ### Added
 
 - `arcanet-config`：CLI / daemon / WebUI 共用 `config.toml`

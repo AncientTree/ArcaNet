@@ -17,7 +17,7 @@ pub const DEFAULT_QUOTA_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// Minimum allowed storage quota (relay nodes store no book data; disk cap
 /// may be as small as 1 GiB on small VPS instances).
 pub const MIN_QUOTA_BYTES: u64 = 1024 * 1024 * 1024;
-pub const DEFAULT_PORT: u16 = 4001;
+pub const DEFAULT_PORT: u16 = 61216;
 pub const DEFAULT_DATA_DIR: &str = "./arcanet-data";
 pub const DEFAULT_MANIFEST_DIR: &str = "manifests";
 pub const DEFAULT_API_BIND: &str = "127.0.0.1:17420";
@@ -458,7 +458,7 @@ mod tests {
         let text = toml::to_string_pretty(&config).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed, config);
-        assert_eq!(config.network.port, 4001);
+        assert_eq!(config.network.port, 61216);
         assert_eq!(config.network.quota_bytes, DEFAULT_QUOTA_BYTES);
         assert_eq!(config.api.bind, "127.0.0.1:17420");
     }
@@ -471,7 +471,7 @@ mod tests {
         config
             .set(
                 "network.bootstraps",
-                r#"["/ip4/127.0.0.1/udp/4001/quic-v1/p2p/abc"]"#,
+                r#"["/ip4/127.0.0.1/udp/61216/quic-v1/p2p/abc"]"#,
             )
             .unwrap();
         config
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(config.get("network.mode").unwrap(), "relay");
         assert_eq!(
             config.get("network.bootstraps").unwrap(),
-            r#"["/ip4/127.0.0.1/udp/4001/quic-v1/p2p/abc"]"#
+            r#"["/ip4/127.0.0.1/udp/61216/quic-v1/p2p/abc"]"#
         );
         assert_eq!(config.tasks.upload_targets.len(), 2);
         config.set("volunteer.display_name", "测试员甲").unwrap();

@@ -4,33 +4,37 @@
 [![Rust](https://img.shields.io/badge/rust-1.83%2B-orange.svg)](https://www.rust-lang.org)
 [![Release](https://img.shields.io/github/v/release/AncientTree/ArcaNet?include_prereleases&label=release)](https://github.com/AncientTree/ArcaNet/releases)
 
-> **让每一本书，都有无数个不会被删除的家。**
+> **不要销毁知识**
 >
-> 知识属于所有人，不应因为任何一家公司、一台服务器或一个时代而消失。
-> 只要还有人在乎，每一本书都值得被永远保存、自由传递。
+> 著作、论文和文章的写就，依靠的是全球纳税人的资助、作者家人的支持和作者个人的努力。知识属于所有人，不可因少部分人的特殊利益而销毁。
+
 
 ## 关于 ArcaNet
 
-ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。它以一个纯守护进程二进制运行，同时支持公网 VPS 中继节点与家用宽带对等节点，通过 Circuit Relay v2 + DCUtR 实现跨 NAT 的节点互联。
+ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。它由节点守护进程（`arcanet-node`）与 GPUI 桌面端（`arcanet-desktop`）组成，支持公网 VPS 中继节点与家用宽带对等节点，通过 Circuit Relay v2 + DCUtR 实现跨 NAT 的节点互联。
 
-> **当前状态**：已发布 `v0.2.0-alpha`（M1 多点在线 + M2 分片存储与 P2P 传输）；当前 `master` 正在开发 M3（统一配置、Canonical 编码 v1、迁移导入、**MD5 能力寻址下载**）与 M4 桌面端（GPUI Kit：本地书目、下载/上传/导入、Rebalance、设置、诊断日志）。原 M5 内置全局检索已**取消**，改为外部检索工具（如 Swarmholler）桥接。详见[路线图](#路线图)与 [`docs/后续策划-统一配置与迁移检索.md`](docs/后续策划-统一配置与迁移检索.md)。
+> **当前状态**：已发布 `v0.2.0-alpha`（M1 多点在线 + M2 分片存储与 P2P 传输）；当前 `master` 正在开发 M3（统一配置、Canonical 编码 v1、迁移导入、**MD5 能力寻址下载**）与 M4 桌面端（GPUI Kit：Dashboard、本地书目、下载/上传/Rebalance、设置、诊断；常驻节点托管与 daemon 任务 API 已接入）。原 M5 内置全局检索已**取消**，改为外部检索工具（如 Swarmholler）桥接。详见[路线图](#路线图)与 [`docs/后续策划-统一配置与迁移检索.md`](docs/后续策划-统一配置与迁移检索.md)。
 
 ## 特性
 
 已实现：
 
 - **持久化身份**：Ed25519 密钥保存在 `<data-dir>/identity.key`，重启后 `PeerId` 不变
-- **双传输栈**：QUIC v1（UDP 4001）优先，TCP + Noise + Yamux（TCP 4001）备选
+- **双传输栈**：QUIC v1（UDP 61216）优先，TCP + Noise + Yamux（TCP 61216）备选
 - **节点发现**：Kademlia DHT（`/arcanet/kad/0.1.0`）+ Identify + Ping + AutoNAT
 - **内网穿透**：Circuit Relay v2 中继预约与中继连接，DCUtR 自动打洞升级为 UDP 直连
 - **自动恢复**：15 秒周期重试中继拨号、预约与目标节点拨号
 - **域名支持**：`--bootstrap` 支持 `/dns4/<域名>/...` multiaddr，`--public-ip` 支持 IPv4/IPv6/域名
-- **本地分片仓库**：默认 5 GiB 配额，内容寻址 `vault/<id[0..2]>/<chunk_id>`，LRU 淘汰与哈希校验
+- **本地分片仓库**：默认 5 GiB 配额（最小 1 GiB），内容寻址 `vault/<id[0..2]>/<chunk_id>`，LRU 淘汰与哈希校验
 - **分片 P2P 传输**：`/arcanet/chunk/0.1.0`（CBOR，16 MiB 帧上限）；按条带 K 片重组，容忍任意 2 节点离线
+- **中继/存储职责分离**：relay 仅负责 P2P 发现、中继与记录见过的 PeerId（`seen_peers.json`，上限 4096 条），不创建/不写入 Vault 与 manifest_blobs，并拒绝 `Put`/`PutManifest`；peer 通过 Identify 的 agent version 识别中继，上传/下载/Rebalance 均排除中继
+- **公网节点自动发现**：Identify 在公网连接下只采纳公网监听地址（过滤 `127.0.0.1`/私网地址）；Provider 公告按队列限速（最多 8 个并发），避免启动时大量 `start_providing` 打满中继 Kademlia 入站子流；两个 peer 配置相同 bootstraps 即可自动互相发现，`dial_peer` 仅作可选加速
 - **Canonical 编码 v1（M3，开发中）**：确定性加密（key/nonce 由 `book_id` 派生）、`4 KiB~256 KiB` 自适应分片、`ManifestEnvelope`（`manifest_id = BLAKE3(canonical core)`）
-- **统一配置（M3，开发中）**：CLI 与 WebUI 共用 `config.toml`，`run/upload/download/lookup/config` 子命令，不再重复输入大量参数
-- **MD5 能力寻址（M3，开发中）**：上传/导入时生成并复制加密 Manifest（`AMF1` blob，密钥由 MD5 离线派生），存储节点只见 lookup_key 与密文；`download md5:<32hex>` 通过 peers/DHT provider 取回并解密 Manifest 后拉取分片，最后校验文件 MD5
-- **GPUI 桌面端（M4，开发中）**：共享 `config.toml`，提供本地书目（书名/作者/duxiu_ssid/md5，实时过滤）、获取/下载（md5 或 manifest）、上传/分享、导入数据包、网络维护（Rebalance 预览/执行）、设置编辑与诊断日志；耗时任务调用同目录 `arcanet-node` 一次性 CLI 并在界面显示日志
+- **统一配置（M3，开发中）**：CLI、daemon 与桌面端共用 `config.toml`，`run/upload/download/lookup/config` 子命令，不再重复输入大量参数
+- **MD5 能力寻址（M3，开发中）**：上传/导入时生成并复制加密 Manifest（`AMF1` blob，密钥由 MD5 离线派生），存储节点只见 lookup_key 与密文；`download <32位md5 | md5:<32hex>>` 通过 peers/DHT provider 取回并解密 Manifest 后拉取分片，最后校验文件 MD5
+- **元数据扩展**：`BookMetadata.duxiu_ssid` 可选读秀 SS 号（导入回填），支持 `lookup duxiu:<ssid>`、`list --json` 与桌面书目过滤
+- **常驻节点与本地 API**：`arcanet-node run` 启动本地 Axum API（默认 `127.0.0.1:17420`）与任务通道；`GET /api/v1/status` 返回实时 `daemon` 状态，`POST /api/v1/tasks/{download,upload,rebalance}` 向运行中的节点提交任务，`/api/v1/events` 每秒推送状态
+- **GPUI 桌面端（M4，开发中）**：打开 GUI 自动启动并托管常驻 `arcanet-node run`（或附着已运行的 CLI 节点），关闭 GUI/停止按钮时停止托管节点；Dashboard 显示节点状态、PeerId（可复制）、实时中继/普通 peer 与 RTT、存储节点 N/4 提示；本地书目（书名/作者/duxiu_ssid/md5）、获取/下载、上传/分享、Rebalance、设置与诊断日志；各任务通过 daemon API 提交
 
 ## 下载安装
 
@@ -70,23 +74,25 @@ CLI 临时参数 > 环境变量 > `config.toml` > 内置默认值。
 ./arcanet-node run
 ```
 
-启动日志会输出 `Local PeerId` 与引导地址；请确保放行 **UDP 4001** 与 **TCP 4001**。
+中继启动日志会输出 `Local PeerId` 与引导地址，并明确提示“仅中继/发现模式，不存储书籍分片或 Manifest”。中继磁盘只保留 `identity.key` 与 `seen_peers.json`；旧版本遗留的 `vault/`、`manifest_blobs/` 可手动删除。请确保放行 **UDP 61216** 与 **TCP 61216**。
 
 ### 3. 启动对等节点（PC-A / PC-B，前台运行）
 
 ```powershell
-.\arcanet-node.exe config set network.bootstraps '["/ip4/<RELAY1_IP>/udp/4001/quic-v1/p2p/<RELAY1_PEER_ID>", "/ip4/<RELAY2_IP>/udp/4001/quic-v1/p2p/<RELAY2_PEER_ID>"]'
+# PowerShell 5 会吞掉传给 exe 的双引号，数组值里的双引号需用反引号 ` 转义
+.\arcanet-node.exe config set network.bootstraps "[\`"/ip4/<RELAY1_IP>/udp/61216/quic-v1/p2p/<RELAY1_PEER_ID>\`", \`"/ip4/<RELAY2_IP>/udp/61216/quic-v1/p2p/<RELAY2_PEER_ID>\`"]"
+# 可选：手动指定一个加速直连的目标；不配置也会通过 relay + Kademlia 自动发现
 .\arcanet-node.exe config set network.dial_peer <TARGET_PEER_ID>
 .\arcanet-node.exe run
 ```
 
-确认日志出现 `Listening on .../p2p-circuit/...` 与到目标节点的 `[Connected]`（DCUtR 后可能出现 `Type=DIRECT`）。
+确认日志出现 `Listening on .../p2p-circuit/...` 与到中继/其他 peer 的 `[Connected]`（DCUtR 后可能出现 `Type=DIRECT`）。两个 peer 只需配置相同 bootstraps 并同时在线，不需要 `dial_peer` 即可自动发现。
 
 ### 4. 上传 / 查询 / 下载（M3 CLI）
 
 ```powershell
 # 配置上传目标节点（存储节点 = 本机 + 这些 targets；只能填普通 peer，不能填中继 VPS）
-.\arcanet-node.exe config set tasks.upload_targets '["<PC_B_PEER_ID>", "<PC_C_PEER_ID>", "<PC_D_PEER_ID>"]'
+.\arcanet-node.exe config set tasks.upload_targets "[\`"<PC_B_PEER_ID>\`", \`"<PC_C_PEER_ID>\`", \`"<PC_D_PEER_ID>\`"]"
 
 # 上传（一次性任务，完成后退出；manifest 自动保存到 <data_dir>/manifests/<book_id>.json，可另加 --manifest-out）
 .\arcanet-node.exe upload D:\test\sample.bin --title "Sample" --author "ArcaNet"
@@ -95,7 +101,8 @@ CLI 临时参数 > 环境变量 > `config.toml` > 内置默认值。
 .\arcanet-node.exe lookup md5:<32位md5>
 
 # 只凭 MD5 从网络自动获取加密 Manifest 并下载（无需手工传 manifest 文件）
-.\arcanet-node.exe download md5:<32位md5> --output D:\test\restored.bin
+# 也接受不带前缀的 32 位 MD5
+.\arcanet-node.exe download <32位md5 | md5:<32hex>> --output D:\test\restored.bin
 
 # 也可以继续直接按 manifest 文件下载
 .\arcanet-node.exe download D:\arcanet-data\manifests\<book_id>.json --output D:\test\restored.bin
@@ -144,10 +151,23 @@ cargo build --release -p arcanet-desktop
 - **Dashboard**：本地书目/Vault 用量/元数据完整度/加密 Manifest 统计；节点运行状态（GUI 托管 / 附着 CLI）、PeerId（可复制）、实时已连接中继/普通 peer 与 RTT、存储节点 N/4 提示；启动/停止节点与刷新状态
 - **本地书目**：展示书名、作者、读秀 SS 号、大小、MD5，支持按书名/作者/MD5/duxiu_ssid/book_id 实时过滤
 - **获取 / 下载**：输入 `md5:<32hex>` 或 manifest 路径，输出路径可留空（默认 `<data_dir>/downloads/`）
-- **上传 / 分享**：上传本地文件（目标节点来自 `tasks.upload_targets`），以及导入 ATor/Anna's Archive 数据包（可选 metadata 与 `--share`）
-- **网络维护**：Rebalance 预览 / 执行（配合 Rebalance 复制加密 Manifest）
-- **设置**：编辑并保存 `config.toml` 中的数据目录、存储配额（≥1 GiB）、网络模式/端口/引导地址、上传目标、志愿者署名（开关 + 当前状态文字）、界面语言与日志级别
-- **诊断 / 日志**：显示配置与数据目录，运行 `diagnostics` 导出诊断 JSON 到日志区
+- **上传 / 分享**：上传本地文件（目标节点来自 `tasks.upload_targets`）；导入 ATor/Anna's Archive 数据包目前暂未接入常驻节点 API，按钮标记“待接入”，请使用 CLI `arcanet-node import`
+- **网络维护**：Rebalance 预览 / 执行（配合 Rebalance 复制加密 Manifest；中继不存储数据）
+- **设置**：编辑并保存 `config.toml` 中的数据目录、存储配额（≥1 GiB）、网络模式/端口/引导地址、上传目标、志愿者署名（开关 + 当前状态文字）、界面语言与日志级别；修改数据目录/端口/引导地址后需重启节点生效
+- **诊断 / 日志**：显示配置与数据目录，通过 daemon API 获取诊断 JSON 到日志区
+
+### 本地 API 与任务
+
+`arcanet-node run`（peer 模式）自动启动本地 API（默认 `127.0.0.1:17420`）：
+
+- `GET /api/v1/status`：配置/书目/Vault 统计，以及 `daemon` 实时字段（`running`、`peer_id`、`connected_peers` 含 `is_relay`/`rtt_ms`、`online_peers`、`online_relays`、`current_task`、`last_result`）
+- `GET /api/v1/events`：SSE，每秒推送上述状态
+- `POST /api/v1/tasks/download`：`{ "alias": "md5:<hex> | <manifest路径>", "output"?: "..." }`
+- `POST /api/v1/tasks/upload`：`{ "file": "...", "title"?: "...", "author"?: "..." }`
+- `POST /api/v1/tasks/rebalance`：`{ "dry_run"?: bool }`
+- `GET /api/v1/library`、`GET /api/v1/lookup`、`GET /api/v1/diagnostics`、`GET/PUT /api/v1/config`
+
+同一时间只执行一个 daemon 任务，重复提交返回 `409`。桌面端与运行中的节点共用同一 `identity.key`。
 
 ## 命令行与配置
 
@@ -156,13 +176,13 @@ cargo build --release -p arcanet-desktop
 | `arcanet-node config init [--force]` | 生成默认配置文件 |
 | `arcanet-node config path` / `show` | 打印配置路径 / 当前配置 |
 | `arcanet-node config get <key>` / `set <key> <value>` | 读写配置项 |
-| `arcanet-node run` | 启动节点守护进程（读取 `network.mode`：`peer` / `relay`） |
+| `arcanet-node run` | 启动节点守护进程（读取 `network.mode`：`peer` / `relay`）；peer 模式同时启动本地 API 与任务通道；relay 模式不存书 |
 | `arcanet-node upload <FILE> [--title T] [--author A] [--manifest-out P] [--target PEER]...` | 编码并分发文件，结束后退出 |
-| `arcanet-node download <MANIFEST\|md5:HEX> --output <FILE>` | 按 manifest 文件或 `md5:<32hex>`（经网络解析加密 Manifest）拉取分片并还原，结束后退出 |
+| `arcanet-node download <MANIFEST\|32位MD5\|md5:HEX> --output <FILE>` | 按 manifest 文件或文件 MD5（经网络解析加密 Manifest）拉取分片并还原，结束后退出 |
 | `arcanet-node lookup <md5:...\|aacid:...\|duxiu:...\|book:...>` | 在本地 manifest 库精确查询（`duxiu:<ssid>` 查询可选读秀 SS 号） |
 | `arcanet-node list [--missing-title] [--filter 文本] [--json]` | 列出本地 manifest 库中的书名/作者/size/md5/book_id/duxiu_ssid（按标题排序；`--json` 输出 JSON Lines） |
 | `arcanet-node import <PACK_DIR\|FILE> [--metadata <FILE_OR_DIR>]... [--max-file-size N] [--dry-run] [--share]` | 导入 ATor/AA `upload_files` 数据包到本地规范存储；`--metadata` 自动识别 `upload_files`/`upload_records`/`duxiu_records`（恢复标题/作者/原始路径并校验 md5）；`--share` 导入后立即联网按节点分散分片 |
-| `arcanet-node probe [--wait 5]` | 使用临时身份与随机端口连接引导/中继节点，输出在线状态与 RTT JSON 后退出（供 Dashboard 使用，不影响已运行节点） |
+| `arcanet-node probe [--wait 5]` | 使用与节点相同的 `identity.key` 连接引导/中继节点，输出在线状态与 RTT JSON 后退出；若配置端口已被运行中的节点占用则返回 `{"skipped":"port_in_use"}` 并跳过探测（无 GUI 时的诊断工具，Dashboard 不再使用） |
 | `arcanet-node rebalance [--dry-run] [--limit N]` | 将本地已有分片按 4 节点分散放置重新分配：推送不属于本机的分片并在确认后删除本地副本（本地只留约 1/4） |
 | `arcanet-node diagnostics [--output <FILE>]` | 输出本机诊断 JSON（版本、PeerId、Vault/书目统计、志愿者署名配置；不含私钥），用于测试报告/日志导出 |
 | `arcanet-node api` | 仅启动本地 HTTP/SSE API（`run` 模式也会自动启动；默认 `127.0.0.1:17420`，见 `api.bind`） |
@@ -176,10 +196,10 @@ cargo build --release -p arcanet-desktop
 | `network.port` / `network.quota_bytes` | 监听端口 / Vault 配额（默认 5 GiB，最小 1 GiB；relay 模式不存书，磁盘只放 identity.key 与 seen_peers.json） |
 | `network.public_ip` | relay 模式公网 IPv4/IPv6/域名 |
 | `network.bootstraps` | peer 模式引导/中继 Multiaddr 列表 |
-| `network.dial_peer` | peer 模式经中继主动拨号目标 |
+| `network.dial_peer` | 可选的直连加速目标；不设置时通过 bootstraps + Kademlia 自动发现其他 peer |
 | `tasks.upload_targets` | 默认上传存储节点 PeerId 列表（仅普通 peer；中继节点会被自动排除并拒绝存储请求） |
 | `tasks.manifest_dir` | 相对 `data_dir` 的 manifest 目录（默认 `manifests`） |
-| `api.bind` / `ui.language` / `ui.theme` | 本地 API（未来 WebUI）与界面设置 |
+| `api.bind` / `ui.language` / `ui.theme` | 本地 daemon API 监听地址与桌面端界面设置 |
 | `volunteer.display_name` / `volunteer.consent_attribution` | 志愿者测试署名显示名（可化名）与署名同意开关 |
 | `log.level` | 日志级别 |
 
@@ -192,10 +212,10 @@ cargo build --release -p arcanet-desktop
 ```bash
 git clone https://github.com/AncientTree/ArcaNet.git
 cd ArcaNet
-cargo build --release
+cargo build --release -p arcanet-node -p arcanet-desktop
 ```
 
-产物位于 `target/release/arcanet-node`（Windows 下为 `arcanet-node.exe`）。
+产物位于 `target/release/arcanet-node` 与 `target/release/arcanet-desktop`（Windows 下为 `.exe`）。桌面端需要与 `arcanet-node` 放在同一目录（或设置 `ARCANET_NODE_BIN`）。
 
 ## 打包发布
 
@@ -204,6 +224,11 @@ cargo build --release
 ```powershell
 .\scripts\package-windows.ps1          # 可加 -SkipBuild 跳过编译
 ```
+
+Windows 脚本同时产出：
+
+- `arcanet-node-<version>-<target>.zip`：节点 CLI
+- `arcanet-desktop-<version>-<target>.zip`：桌面端 + 节点二进制（GUI 托管常驻节点依赖同目录 node）
 
 ```bash
 ./scripts/package.sh                   # Linux / WSL，可加 SKIP_BUILD=1
@@ -215,8 +240,8 @@ cargo build --release
 | --- | --- | --- | --- |
 | **M1** | 多点在线与内网穿透 | 中继、DCUtR、四节点联调 | ✅ 已发布 `v0.1.0-alpha` |
 | **M2** | 分片存储与 P2P 传输 | 加密、RS 纠删码、Vault、分片上传下载 | ✅ 已发布 `v0.2.0-alpha` |
-| **M3** | 统一配置 + 规范编码 v1 + 迁移导入 | `config.toml`、Canonical Profile v1、ATor 数据包 `import`、md5 能力寻址下载与加密 Manifest 复制 | 🚧 开发中 |
-| **M4** | 桌面 UI（GPUI Kit） | 设置页共用 config、本地书目、粘贴 md5 下载、上传/导入/Rebalance/诊断、托盘/单实例、志愿者引导 | 开发中（核心页面已实现） |
+| **M3** | 统一配置 + 规范编码 v1 + 迁移导入 | `config.toml`、Canonical Profile v1、ATor 数据包 `import`、md5 能力寻址下载与加密 Manifest 复制；中继不存书、daemon 任务 API | 🚧 开发中 |
+| **M4** | 桌面 UI（GPUI Kit） | Dashboard/本地书目/下载/上传/Rebalance/设置/诊断、常驻节点托管、实时 peer 状态；待完成：导入任务 API、托盘/单实例、志愿者引导 | 开发中（核心页面与常驻节点已实现） |
 | **M5** | 外部检索桥接（原内置 FTS5 索引已取消） | 使用 Swarmholler 等外部工具检索，取其确认的 `md5` 调用 `download md5:<hex>`；ArcaNet 专注哈希寻址的 P2P 存储与分发；本地 `list`/Library 仅管理本机书目 | 调整后方案 |
 
 ## 项目结构
@@ -224,12 +249,12 @@ cargo build --release
 ```text
 ArcaNet/
 ├── apps/
-│   ├── arcanet-node/          # 统一二进制入口（run/upload/download/lookup/list/import/rebalance/diagnostics/config）
+│   ├── arcanet-node/          # 统一二进制入口（run/upload/download/lookup/list/import/rebalance/probe/diagnostics/config）
 │   ├── arcanet-gpui-spike/    # GPUI Kit 技术验证（非默认成员）
-│   └── arcanet-desktop/       # GPUI 桌面端（M4，开发中）
+│   └── arcanet-desktop/       # GPUI 桌面端（M4，常驻节点托管 + Dashboard）
 ├── crates/
-│   ├── arcanet-api/           # 本地 Axum HTTP/SSE API
-│   ├── arcanet-config/        # CLI / daemon / WebUI 共用的 config.toml schema
+│   ├── arcanet-api/           # 本地 Axum HTTP/SSE API（状态、任务提交、书目/查询）
+│   ├── arcanet-config/        # CLI / daemon / 桌面端共用的 config.toml schema
 │   ├── arcanet-core/          # 确定性加密、自适应 RS 纠删码、Canonical Manifest、PaymentProvider
 │   ├── arcanet-storage/       # 本地分片仓库（5 GiB 配额、LRU、哈希分桶）
 │   └── arcanet-p2p/           # libp2p 网络层（QUIC/TCP/Kademlia/Relay/DCUtR/分片协议）

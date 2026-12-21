@@ -3136,10 +3136,10 @@ mod listen_addr_tests {
 
     #[test]
     fn filters_private_addresses_for_wan_peers_but_allows_local() {
-        let public: Multiaddr = "/ip4/198.44.104.4/udp/4001/quic-v1".parse().unwrap();
-        let private: Multiaddr = "/ip4/192.168.1.5/udp/4001/quic-v1".parse().unwrap();
-        let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
-        let unspecified: Multiaddr = "/ip4/0.0.0.0/tcp/4001".parse().unwrap();
+        let public: Multiaddr = "/ip4/198.44.104.4/udp/61216/quic-v1".parse().unwrap();
+        let private: Multiaddr = "/ip4/192.168.1.5/udp/61216/quic-v1".parse().unwrap();
+        let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/61216".parse().unwrap();
+        let unspecified: Multiaddr = "/ip4/0.0.0.0/tcp/61216".parse().unwrap();
         let remote_public: Multiaddr = "/ip4/119.98.224.186/udp/5000/quic-v1".parse().unwrap();
         let remote_local: Multiaddr = "/ip4/127.0.0.1/udp/5301/quic-v1".parse().unwrap();
 
