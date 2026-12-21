@@ -2,3 +2,14 @@
 /arcanet-data
 /dist
 /.env
+
+# 本地工具链与安装器（体积大，不入库）
+/.toolchain/
+/rustup-init.exe
+/hello_test.pdb
+
+# WorkBuddy 工作数据（含提取文本、日志、隐私测试产物）
+/.workbuddy/
+
+# 自动化测试运行产物（含本机 PeerId，不入库）
+/tests/e2e_work/

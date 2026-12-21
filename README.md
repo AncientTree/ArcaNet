@@ -289,9 +289,12 @@ ArcaNet/
 │   ├── arcanet-storage/       # 本地分片仓库（5 GiB 配额、LRU、哈希分桶）
 │   └── arcanet-p2p/           # libp2p 网络层（QUIC/TCP/Kademlia/Relay/DCUtR/分片协议）
 ├── docs/
+│   ├── management/                # 开发文档套系（需求/技术/UI/测试/进度/部署）
 │   ├── 后续策划-统一配置与迁移检索.md   # M3/M4/M5 策划
 │   ├── M1-四节点联调调试文档.md
-│   └── M2-四节点分片传输调试文档.md
+│   ├── M2-四节点分片传输调试文档.md
+│   └── 第一期第一轮测试指南.md
+├── tests/                         # 测试用例矩阵与自动化脚本
 ├── scripts/                   # 打包脚本
 ├── 设计文档.md
 ├── CHANGELOG.md
@@ -300,11 +303,27 @@ ArcaNet/
 
 ## 文档
 
+### 开发文档套系（可审查 / 可测试 / 可追溯）
+
+依据《智能体项目审查与 Windows 内网部署操作手册 V1.0》建立，基于实际代码事实编写：
+
+- [文档套系索引](docs/management/README.md)
+- [需求规格说明书](docs/management/01-需求规格说明书.md)（18 条需求，10 标准字段，P0/P1/P2）
+- [技术设计文档](docs/management/02-技术设计文档.md)（架构、选型、流程、API、安全、部署限制）
+- [UI 设计文档](docs/management/03-UI设计文档.md)（7 个页面）
+- [需求追踪矩阵与测试补充](docs/management/04-需求追踪矩阵与测试补充.md)（REQ→测试追踪）
+- [进度跟踪文档](docs/management/05-进度跟踪文档.md)（功能/问题/风险/版本四表）
+- [Windows 内网部署方案](docs/management/06-Windows内网部署方案.md)（依赖盘点、断网验证、离线包、验收）
+- [测试用例矩阵与自动化脚本](tests/test_cases.md) / [自动化执行脚本](tests/run_tests.py)
+
+### 其他文档
+
 - [设计文档（SDD v0.1）](设计文档.md)
 - [开发日志](docs/开发日志.md)
 - [后续策划：统一配置、规范编码、迁移导入与检索](docs/后续策划-统一配置与迁移检索.md)
 - [M1 四节点联调调试文档](docs/M1-四节点联调调试文档.md)
 - [M2 四节点分片传输调试文档](docs/M2-四节点分片传输调试文档.md)
+- [第一期第一轮测试指南](docs/第一期第一轮测试指南.md)
 - [更新日志](CHANGELOG.md)
 
 ## 许可证
