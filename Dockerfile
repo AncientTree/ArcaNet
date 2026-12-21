@@ -1,11 +1,6 @@
-# syntax=docker/dockerfile:1
-# ArcaNet relay runtime image (no Rust compilation, no binary inside the image).
-# The compiled Linux binary is bind-mounted at runtime by docker-compose.yml.
-
+# 可选：仅当想自己构建一个不含二进制的运行时镜像时使用。
+# 默认 docker-compose.yml 直接使用 debian:trixie-slim 镜像，不执行 docker build。
 FROM debian:trixie-slim
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
 
 COPY scripts/relay-entrypoint.sh /usr/local/bin/relay-entrypoint.sh
 RUN chmod +x /usr/local/bin/relay-entrypoint.sh

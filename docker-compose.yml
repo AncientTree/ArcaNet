@@ -3,22 +3,19 @@
 # 用法（在仓库根目录）：
 #   1) 自行编译 Linux 版 arcanet-node（默认使用 ./target/release/arcanet-node）
 #      如果二进制在其他路径，在 .env 里设置 ARCANET_NODE_BIN=/绝对路径/arcanet-node
-#   2) echo "PUBLIC_IP=<你的服务器公网IP>" >> .env
-#   3) docker compose up -d --build
+#   2) 在 .env 里设置 PUBLIC_IP=<服务器公网IP>
+#   3) docker compose up -d
 #      docker compose logs -f
 #
 # 说明：
-# - Dockerfile 只构建运行时基础环境，不编译 Rust；二进制通过只读挂载进入容器，
-#   因此不需要复制或改名到仓库根目录。
-# - 使用 host 网络模式，容器直接监听宿主机 UDP/TCP 61216（Linux 推荐，避免 Docker NAT 影响 QUIC）。
+# - 直接使用官方 debian:trixie-slim 基础镜像 + 挂载你的二进制和启动脚本，
+#   不做任何 Docker 构建/编译/apt 安装，也不要求复制二进制到仓库根目录。
+# - 使用 host 网络模式，容器直接监听宿主机 UDP/TCP 61216。
 #   阿里云/RN 安全组或防火墙需要放行入方向 TCP 61216 与 UDP 61216。
 # - relay 只保存 identity.key 与 seen_peers.json（持久化在命名卷 arcanet-relay-data），不存储书籍数据。
 services:
   relay:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: arcanet-relay:local
+    image: debian:trixie-slim
     container_name: arcanet-relay
     restart: unless-stopped
     network_mode: host
@@ -27,9 +24,11 @@ services:
       ARCANET_PORT: ${ARCANET_PORT:-61216}
       RUST_LOG: ${RUST_LOG:-info}
       NO_COLOR: "1"
+    entrypoint: ["/bin/sh", "/usr/local/bin/relay-entrypoint.sh"]
     volumes:
       - arcanet-relay-data:/data
       - ${ARCANET_NODE_BIN:-./target/release/arcanet-node}:/usr/local/bin/arcanet-node:ro
+      - ./scripts/relay-entrypoint.sh:/usr/local/bin/relay-entrypoint.sh:ro
 
 volumes:
   arcanet-relay-data:
