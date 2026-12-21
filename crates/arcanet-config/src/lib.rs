@@ -225,13 +225,22 @@ impl Default for LogConfig {
 }
 
 /// Volunteer tester attribution settings (display name + consent).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VolunteerConfig {
     /// Display name used for attribution in the test history (may be a pseudonym).
     pub display_name: String,
-    /// Explicit consent to publish display_name + public PeerId in test history.
+    /// Consent to publish display_name + public PeerId in test history.
     pub consent_attribution: bool,
+}
+
+impl Default for VolunteerConfig {
+    fn default() -> Self {
+        Self {
+            display_name: String::new(),
+            consent_attribution: true,
+        }
+    }
 }
 
 /// Default config file path:

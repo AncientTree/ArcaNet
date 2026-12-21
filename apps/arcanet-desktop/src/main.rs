@@ -2985,7 +2985,7 @@ impl Render for DesktopApp {
                                                         .gap_2()
                                                         .child(format!("版本：{version}"))
                                                         .child(
-                                                            "ArcaNet 是一个基于 Rust 与 libp2p 的去中心化书籍存储与分发网络：让每一本书，都有无数个不会被删除的家。",
+                                                            "ArcaNet 是一个基于 Rust 与 libp2p 的去中心化书籍存储与分发网络。",
                                                         )
                                                         .child(
                                                             div()
@@ -2996,7 +2996,7 @@ impl Render for DesktopApp {
                                                             div()
                                                                 .text_xs()
                                                                 .text_color(muted)
-                                                                .child("MIT OR Apache-2.0 · 本地节点常驻在线 · 中继不存储书籍数据"),
+                                                                .child("MIT OR Apache-2.0"),
                                                         ),
                                                 )
                                         });
