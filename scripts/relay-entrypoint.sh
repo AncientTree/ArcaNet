@@ -19,7 +19,7 @@ if [ ! -f "$CONFIG" ]; then
 fi
 
 # 每次启动通过 CLI 临时覆盖保证环境变量生效（不修改持久化 data_dir / identity.key）
-set -- --config "$CONFIG" run --port "$PORT"
+set -- --config "$CONFIG" run --data-dir "$DATA_DIR" --port "$PORT"
 if [ -n "$PUBLIC_IP" ]; then
   set -- "$@" --public-ip "$PUBLIC_IP"
 fi

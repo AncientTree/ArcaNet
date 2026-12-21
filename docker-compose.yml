@@ -4,6 +4,8 @@
 #   1) 自行编译 Linux 版 arcanet-node（默认使用 ./target/release/arcanet-node）
 #      如果二进制在其他路径，在 .env 里设置 ARCANET_NODE_BIN=/绝对路径/arcanet-node
 #   2) 在 .env 里设置 PUBLIC_IP=<服务器公网IP>
+#      如果已有旧的 relay 数据目录（里面应有 identity.key），在 .env 里设置
+#      ARCANET_RELAY_DATA=/绝对路径/旧数据目录 ，直接挂载到容器 /data，PeerId 保持不变
 #   3) docker compose up -d
 #      docker compose logs -f
 #
@@ -26,7 +28,7 @@ services:
       NO_COLOR: "1"
     entrypoint: ["/bin/sh", "/usr/local/bin/relay-entrypoint.sh"]
     volumes:
-      - arcanet-relay-data:/data
+      - ${ARCANET_RELAY_DATA:-arcanet-relay-data}:/data
       - ${ARCANET_NODE_BIN:-./target/release/arcanet-node}:/usr/local/bin/arcanet-node:ro
       - ./scripts/relay-entrypoint.sh:/usr/local/bin/relay-entrypoint.sh:ro
 
