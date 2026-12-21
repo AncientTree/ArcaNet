@@ -150,6 +150,9 @@ pub struct DaemonStatus {
     pub online_relays: usize,
     pub current_task: Option<String>,
     pub last_result: Option<String>,
+    /// Incremented whenever a task finishes/fails so the GUI can detect
+    /// repeated identical result messages.
+    pub last_result_seq: u64,
 }
 
 /// Control handle used by `arcanet-node run` to accept GUI/API tasks.
@@ -2644,9 +2647,9 @@ fn update_daemon_status(
     relay_peers: &HashSet<PeerId>,
     peer_rtts: &HashMap<PeerId, Duration>,
     boot_ids: &HashSet<PeerId>,
-    task_info: (Option<String>, Option<String>),
+    task_info: (Option<String>, Option<String>, u64),
 ) {
-    let (current_task, last_result) = task_info;
+    let (current_task, last_result, last_result_seq) = task_info;
     let local = local_peer_id;
     let mut list: Vec<PeerSnapshot> = connected_peers
         .filter(|p| *p != local)
@@ -2669,6 +2672,7 @@ fn update_daemon_status(
             online_relays,
             current_task,
             last_result,
+            last_result_seq,
         };
     }
 }
@@ -2720,6 +2724,7 @@ pub async fn run_peer_node(
         Some(task) => Some(task_to_state(task, &manifest_dir)?),
         None => None,
     };
+    let mut last_result_seq: u64 = 0;
     if let Some(status) = &daemon_status {
         update_daemon_status(
             status,
@@ -2728,7 +2733,7 @@ pub async fn run_peer_node(
             &HashSet::new(),
             &HashMap::new(),
             &HashSet::new(),
-            (current_task.clone(), last_result.clone()),
+            (current_task.clone(), last_result.clone(), last_result_seq),
         );
     }
 
@@ -3206,6 +3211,7 @@ pub async fn run_peer_node(
                             error!("[Daemon] 任务启动失败: {:#}", e);
                             current_task = None;
                             last_result = Some(format!("任务启动失败: {e:#}"));
+                            last_result_seq += 1;
                         }
                     }
                     if let Some(status) = &daemon_status {
@@ -3216,7 +3222,7 @@ pub async fn run_peer_node(
                             &relay_peers,
                             &peer_rtts,
                             &boot_ids,
-                            (current_task.clone(), last_result.clone()),
+                            (current_task.clone(), last_result.clone(), last_result_seq),
                         );
                     }
                 }
@@ -3230,7 +3236,7 @@ pub async fn run_peer_node(
                         &relay_peers,
                         &peer_rtts,
                         &boot_ids,
-                        (current_task.clone(), last_result.clone()),
+                        (current_task.clone(), last_result.clone(), last_result_seq),
                     );
                 }
             }
@@ -3260,6 +3266,7 @@ pub async fn run_peer_node(
                             info!("[Daemon] 任务完成");
                             current_task = None;
                             last_result = Some("任务完成".into());
+                            last_result_seq += 1;
                             if let Some(status) = &daemon_status {
                                 update_daemon_status(
                                     status,
@@ -3268,7 +3275,7 @@ pub async fn run_peer_node(
                                     &relay_peers,
                                     &peer_rtts,
                                     &boot_ids,
-                                    (current_task.clone(), last_result.clone()),
+                                    (current_task.clone(), last_result.clone(), last_result_seq),
                                 );
                             }
                         }
@@ -3280,6 +3287,7 @@ pub async fn run_peer_node(
                             }
                             current_task = None;
                             last_result = Some(format!("任务失败: {e:#}"));
+                            last_result_seq += 1;
                             if let Some(status) = &daemon_status {
                                 update_daemon_status(
                                     status,
@@ -3288,7 +3296,7 @@ pub async fn run_peer_node(
                                     &relay_peers,
                                     &peer_rtts,
                                     &boot_ids,
-                                    (current_task.clone(), last_result.clone()),
+                                    (current_task.clone(), last_result.clone(), last_result_seq),
                                 );
                             }
                         }

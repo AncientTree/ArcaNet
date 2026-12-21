@@ -328,6 +328,62 @@ fn short_id(id: &str) -> &str {
     &id[..id.len().min(12)]
 }
 
+/// When started by the desktop GUI (`ARCANET_PARENT_PID` set), exit together
+/// with the GUI process even if the GUI crashes or is force-killed (where
+/// Drop/on_app_quit cannot run). CLI-started nodes have no such env var and
+/// are unaffected.
+fn install_parent_watchdog() {
+    let Some(raw) = std::env::var_os("ARCANET_PARENT_PID") else {
+        return;
+    };
+    let Ok(pid_text) = raw.into_string() else {
+        return;
+    };
+    let Ok(pid) = pid_text.trim().parse::<u32>() else {
+        return;
+    };
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+        };
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return;
+        }
+        let handle = handle as usize;
+        std::thread::spawn(move || {
+            let handle = handle as *mut std::ffi::c_void;
+            unsafe {
+                WaitForSingleObject(handle, INFINITE);
+                CloseHandle(handle);
+            }
+            tracing::warn!("[ParentWatchdog] GUI 主进程已退出，停止托管节点");
+            std::process::exit(0);
+        });
+    }
+
+    #[cfg(unix)]
+    {
+        // Direct child of the GUI: when the GUI dies, the OS reparents us.
+        let initial_parent = unsafe { libc::getppid() };
+        if initial_parent > 1 {
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if unsafe { libc::getppid() } != initial_parent {
+                    tracing::warn!("[ParentWatchdog] GUI 主进程已退出，停止托管节点");
+                    std::process::exit(0);
+                }
+            });
+        }
+    }
+}
+
 fn handle_config_command(config_path_arg: Option<&Path>, args: ConfigArgs) -> Result<()> {
     let (mut config, path) = Config::load(config_path_arg)?;
     match args.action {
@@ -658,6 +714,7 @@ async fn main() -> Result<()> {
 }
 
 async fn run_command(command: Command, config: &Config, config_path: &Path) -> Result<()> {
+    install_parent_watchdog();
     match command {
         Command::Config(_) => unreachable!("handled by caller"),
         Command::Lookup(args) => {

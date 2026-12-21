@@ -250,7 +250,8 @@ fn spawn_node_process(config_path: &Path, data_dir: &Path) -> Result<Child, Stri
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
-        .env("NO_COLOR", "1");
+        .env("NO_COLOR", "1")
+        .env("ARCANET_PARENT_PID", std::process::id().to_string());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -780,6 +781,7 @@ struct DesktopApp {
     node_starting: bool,
     refreshing: bool,
     last_result_seen: Option<String>,
+    last_result_seen_seq: u64,
     busy: bool,
     task_label: String,
     log: String,
@@ -952,6 +954,7 @@ impl DesktopApp {
             node_starting: false,
             refreshing: false,
             last_result_seen: None,
+            last_result_seen_seq: 0,
             busy: false,
             task_label: String::new(),
             log: String::new(),
@@ -1006,6 +1009,10 @@ impl DesktopApp {
                     .get("running")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let last_result_seq = daemon
+                    .get("last_result_seq")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 self.daemon.api_online = true;
                 self.daemon.running = running;
                 if running {
@@ -1051,8 +1058,13 @@ impl DesktopApp {
                 }
                 if let Some(last) = self.daemon.last_result.clone() {
                     let task_finished = was_running_task && self.daemon.current_task.is_none();
-                    if self.last_result_seen.as_deref() != Some(last.as_str()) || task_finished {
+                    let seq_changed = last_result_seq != self.last_result_seen_seq;
+                    if seq_changed
+                        || self.last_result_seen.as_deref() != Some(last.as_str())
+                        || task_finished
+                    {
                         self.last_result_seen = Some(last.clone());
+                        self.last_result_seen_seq = last_result_seq;
                         self.append_log(&format!("[节点任务] {last}"));
                         self.reload_books(cx);
                     }
