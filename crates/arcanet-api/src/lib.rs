@@ -17,7 +17,8 @@ use anyhow::{Context, Result};
 use arcanet_config::Config;
 use arcanet_core::ManifestEnvelope;
 use arcanet_p2p::{
-    DaemonStatus, DownloadByMd5Options, DownloadOptions, PeerTask, RebalanceOptions, UploadOptions,
+    DaemonStatus, DownloadByMd5Options, DownloadOptions, ImportOptions, ImportTaskOptions,
+    PeerTask, RebalanceOptions, UploadOptions,
 };
 use arcanet_storage::Vault;
 use axum::{
@@ -261,7 +262,12 @@ async fn task_download(
 
 #[derive(Debug, Deserialize)]
 struct UploadRequest {
-    file: String,
+    /// Single-file compatibility field.
+    #[serde(default)]
+    file: Option<String>,
+    /// Multi-file upload (GUI file picker supports multi-select).
+    #[serde(default)]
+    files: Vec<String>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -275,23 +281,16 @@ async fn task_upload(
     let Ok((config, _)) = load_config(&state) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "无法读取配置").into_response();
     };
-    let file = PathBuf::from(req.file.trim());
-    if !file.is_file() {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!("文件不存在: {}", file.display()),
-        )
-            .into_response();
+    let mut files: Vec<String> = Vec::new();
+    for raw in req.files.into_iter().chain(req.file) {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() && !files.contains(&trimmed) {
+            files.push(trimmed);
+        }
     }
-    let title = req
-        .title
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            file.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("untitled")
-                .to_string()
-        });
+    if files.is_empty() {
+        return (StatusCode::BAD_REQUEST, "请至少选择一个文件").into_response();
+    }
     let mut targets = Vec::new();
     for raw in &config.tasks.upload_targets {
         let raw = raw.trim();
@@ -309,13 +308,96 @@ async fn task_upload(
             }
         }
     }
-    let task = PeerTask::Upload(UploadOptions {
-        file,
-        title,
-        author: req.author.unwrap_or_default(),
-        manifest_out: None,
-        manifest_store_dir: Some(config.manifest_dir()),
-        targets,
+    let multi = files.len() > 1;
+    let title_field = req
+        .title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let author = req.author.unwrap_or_default();
+    let mut items = Vec::with_capacity(files.len());
+    for raw in files {
+        let file = PathBuf::from(raw);
+        if !file.is_file() {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("文件不存在: {}", file.display()),
+            )
+                .into_response();
+        }
+        let title = match (&title_field, multi) {
+            (Some(title), false) => title.clone(),
+            _ => file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("untitled")
+                .to_string(),
+        };
+        items.push(UploadOptions {
+            file,
+            title,
+            author: author.clone(),
+            manifest_out: None,
+            manifest_store_dir: Some(config.manifest_dir()),
+            targets: targets.clone(),
+        });
+    }
+    let task = if items.len() == 1 {
+        PeerTask::Upload(items.remove(0))
+    } else {
+        PeerTask::UploadBatch(items)
+    };
+    submit_task(&state, task)
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportRequest {
+    path: String,
+    #[serde(default)]
+    metadata: Vec<String>,
+    #[serde(default)]
+    max_file_size: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    dry_run: bool,
+    /// false: local-only import (works with a single online node);
+    /// true: import then Rebalance to network storage nodes.
+    #[serde(default)]
+    share: bool,
+}
+
+async fn task_import(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<ImportRequest>,
+) -> impl IntoResponse {
+    if load_config(&state).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "无法读取配置").into_response();
+    }
+    let path = PathBuf::from(req.path.trim());
+    if !path.exists() {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("导入路径不存在: {}", path.display()),
+        )
+            .into_response();
+    }
+    let metadata: Vec<PathBuf> = req
+        .metadata
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    let options = ImportOptions {
+        path,
+        metadata,
+        max_file_size: req.max_file_size.unwrap_or(32 * 1024 * 1024),
+        limit: req.limit,
+        dry_run: req.dry_run,
+    };
+    let task = PeerTask::Import(ImportTaskOptions {
+        import: options,
+        share: req.share && !req.dry_run,
     });
     submit_task(&state, task)
 }
@@ -506,6 +588,7 @@ pub fn router_with_control(config_path: PathBuf, control: Option<DaemonControl>)
         .route("/api/v1/config", get(get_config).put(put_config))
         .route("/api/v1/tasks/download", post(task_download))
         .route("/api/v1/tasks/upload", post(task_upload))
+        .route("/api/v1/tasks/import", post(task_import))
         .route("/api/v1/tasks/rebalance", post(task_rebalance))
         .with_state(state)
 }

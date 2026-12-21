@@ -439,6 +439,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcanet-import"
+version = "0.2.0-alpha"
+dependencies = [
+ "anyhow",
+ "arcanet-core",
+ "arcanet-storage",
+ "base64 0.22.1",
+ "encoding_rs",
+ "md-5 0.10.6",
+ "serde_json",
+ "zstd",
+]
+
+[[package]]
 name = "arcanet-node"
 version = "0.2.0-alpha"
 dependencies = [
@@ -446,6 +460,7 @@ dependencies = [
  "arcanet-api",
  "arcanet-config",
  "arcanet-core",
+ "arcanet-import",
  "arcanet-p2p",
  "arcanet-storage",
  "base64 0.22.1",
@@ -467,6 +482,7 @@ version = "0.2.0-alpha"
 dependencies = [
  "anyhow",
  "arcanet-core",
+ "arcanet-import",
  "arcanet-storage",
  "async-trait",
  "blake3",

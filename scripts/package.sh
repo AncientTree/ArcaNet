@@ -20,6 +20,10 @@ if [[ "$HOST_TRIPLE" == *windows* ]]; then
     echo "package.sh 仅用于 Linux 宿主；Windows 请使用 scripts/package-windows.ps1" >&2
     exit 1
 fi
+if [[ "$HOST_TRIPLE" == *apple-darwin* ]]; then
+    echo "package.sh 仅用于 Linux 宿主；macOS 请使用 scripts/package-macos.sh" >&2
+    exit 1
+fi
 
 NAME="arcanet-node-${VERSION}-${HOST_TRIPLE}"
 BIN="target/release/arcanet-node"

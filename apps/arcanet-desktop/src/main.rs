@@ -556,9 +556,116 @@ fn pick_folder_dialog() -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&buffer[..len])))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn pick_folder_dialog() -> Option<PathBuf> {
+    // `osascript` ships with macOS; `choose folder` is a native Standard Additions
+    // dialog. Cancel makes osascript exit non-zero, which maps to None.
+    let script = r#"POSIX path of (choose folder with prompt "选择 ArcaNet 数据存放位置")"#;
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let path = raw.trim().trim_end_matches('/');
+    if path.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path))
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn pick_folder_dialog() -> Option<PathBuf> {
     None
+}
+
+#[cfg(windows)]
+fn pick_files_dialog() -> Vec<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let title: Vec<u16> = "选择要上传的文件（可多选）"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buffer = vec![0u16; 32 * 1024];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: std::ptr::null_mut(),
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_HIDEREADONLY
+            | OFN_PATHMUSTEXIST
+            | OFN_ALLOWMULTISELECT,
+        ..Default::default()
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut dialog) };
+    if ok == 0 {
+        return Vec::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    for (i, &c) in buffer.iter().enumerate() {
+        if c == 0 {
+            if i > start {
+                parts.push(String::from_utf16_lossy(&buffer[start..i]));
+            }
+            if i + 1 >= buffer.len() || buffer[i + 1] == 0 {
+                break;
+            }
+            start = i + 1;
+        }
+    }
+    if parts.is_empty() {
+        Vec::new()
+    } else if parts.len() == 1 {
+        vec![PathBuf::from(parts.remove(0))]
+    } else {
+        let dir = PathBuf::from(parts.remove(0));
+        parts.into_iter().map(|name| dir.join(name)).collect()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pick_files_dialog() -> Vec<PathBuf> {
+    let script = r#"set theFiles to choose file with prompt "选择要上传的文件（可多选）" with multiple selections allowed
+set out to ""
+repeat with f in theFiles
+set out to out & POSIX path of f & linefeed
+end repeat
+return out"#;
+    let Ok(output) = Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn pick_files_dialog() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 fn bootstrap_host(addr: &str) -> String {
@@ -595,12 +702,11 @@ struct DesktopApp {
     // Download / upload forms
     download_alias: Entity<InputState>,
     download_output: Entity<InputState>,
-    upload_file: Entity<InputState>,
+    upload_files: Vec<String>,
     upload_title: Entity<InputState>,
     upload_author: Entity<InputState>,
     import_pack: Entity<InputState>,
     import_metadata: Entity<InputState>,
-    import_share: bool,
     // Settings form
     cfg_data_dir: Entity<InputState>,
     cfg_quota_gb: Entity<InputState>,
@@ -632,14 +738,20 @@ struct DesktopApp {
     _subscriptions: Vec<Subscription>,
 }
 
+fn kill_managed_child(slot: &Rc<RefCell<Option<Child>>>) -> bool {
+    if let Ok(mut slot) = slot.try_borrow_mut() {
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return true;
+        }
+    }
+    false
+}
+
 impl Drop for DesktopApp {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.node_child.try_borrow_mut() {
-            if let Some(mut child) = slot.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+        kill_managed_child(&self.node_child);
     }
 }
 
@@ -660,9 +772,9 @@ impl DesktopApp {
             InputState::new(window, cx)
                 .placeholder("输出文件路径（留空保存到 <data_dir>/downloads/）")
         });
-        let upload_file = cx.new(|cx| InputState::new(window, cx).placeholder("本地文件绝对路径"));
-        let upload_title =
-            cx.new(|cx| InputState::new(window, cx).placeholder("标题（留空用文件名）"));
+        let upload_title = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("标题（仅单文件生效，留空用文件名）")
+        });
         let upload_author = cx.new(|cx| InputState::new(window, cx).placeholder("作者（可选）"));
         let import_pack = cx.new(|cx| {
             InputState::new(window, cx)
@@ -765,12 +877,11 @@ impl DesktopApp {
             visible_range: 0..0,
             download_alias,
             download_output,
-            upload_file,
+            upload_files: Vec::new(),
             upload_title,
             upload_author,
             import_pack,
             import_metadata,
-            import_share: false,
             cfg_data_dir,
             cfg_quota_gb,
             cfg_mode,
@@ -798,6 +909,13 @@ impl DesktopApp {
             log: String::new(),
             _subscriptions: subscriptions,
         };
+        // macOS Cmd+Q quits via the app event loop, which may not drop the view;
+        // stop the GUI-managed node explicitly on application quit.
+        let quit_child = app.node_child.clone();
+        app._subscriptions.push(cx.on_app_quit(move |_, _| {
+            kill_managed_child(&quit_child);
+            async {}
+        }));
         app.ensure_node_started(cx);
         app.start_status_poll(cx);
         app
@@ -897,13 +1015,18 @@ impl DesktopApp {
             }
         }
         self.busy = self.daemon.current_task.is_some() || self.node_starting;
-        self.task_label = self.daemon.current_task.clone().unwrap_or_else(|| {
-            if self.node_starting {
-                "启动节点".into()
-            } else {
-                String::new()
-            }
-        });
+        self.task_label = self
+            .daemon
+            .current_task
+            .as_deref()
+            .map(redact_text)
+            .unwrap_or_else(|| {
+                if self.node_starting {
+                    "启动节点".into()
+                } else {
+                    String::new()
+                }
+            });
     }
 
     fn start_status_poll(&mut self, cx: &mut Context<Self>) {
@@ -1003,17 +1126,7 @@ impl DesktopApp {
             cx.notify();
             return;
         }
-        let stopped = if let Ok(mut slot) = self.node_child.try_borrow_mut() {
-            if let Some(mut child) = slot.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let stopped = kill_managed_child(&self.node_child);
         if stopped {
             self.append_log("常驻节点已停止");
         }
@@ -1098,29 +1211,75 @@ impl DesktopApp {
         self.submit_api_task("下载", "/api/v1/tasks/download", body, cx);
     }
 
+    fn choose_upload_files(&mut self, cx: &mut Context<Self>) {
+        let picked = pick_files_dialog();
+        if picked.is_empty() {
+            return;
+        }
+        let mut added = 0usize;
+        for path in picked {
+            let text = path.display().to_string();
+            if !text.is_empty() && !self.upload_files.contains(&text) {
+                self.upload_files.push(text);
+                added += 1;
+            }
+        }
+        self.append_log(&format!(
+            "已选择 {} 个文件（当前待上传 {} 个）",
+            added,
+            self.upload_files.len()
+        ));
+        cx.notify();
+    }
+
+    fn remove_upload_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.upload_files.len() {
+            self.upload_files.remove(index);
+        }
+        cx.notify();
+    }
+
     fn start_upload(&mut self, cx: &mut Context<Self>) {
-        let file = self.upload_file.read(cx).value().trim().to_string();
-        if file.is_empty() {
-            self.append_log("请输入要上传的本地文件路径。");
+        if self.upload_files.is_empty() {
+            self.append_log("请先点击“选择文件…”添加要上传的文件（支持多选）。");
             cx.notify();
             return;
         }
         let title = self.upload_title.read(cx).value().trim().to_string();
         let author = self.upload_author.read(cx).value().trim().to_string();
         let body = serde_json::json!({
-            "file": file,
+            "files": &self.upload_files,
             "title": if title.is_empty() { serde_json::Value::Null } else { serde_json::json!(title) },
             "author": author,
         });
         self.submit_api_task("上传", "/api/v1/tasks/upload", body, cx);
     }
 
-    fn start_import(&mut self, cx: &mut Context<Self>) {
-        let _ = (&self.import_pack, &self.import_metadata, self.import_share);
-        self.append_log(
-            "导入任务暂未接入常驻节点 API：请先停止 GUI 节点后使用 `arcanet-node import`（后续接入 daemon 任务队列）",
-        );
-        cx.notify();
+    fn start_import(&mut self, share: bool, cx: &mut Context<Self>) {
+        let path = self.import_pack.read(cx).value().trim().to_string();
+        if path.is_empty() {
+            self.append_log("请先填写数据包目录或文件路径。");
+            cx.notify();
+            return;
+        }
+        let metadata_raw = self.import_metadata.read(cx).value().trim().to_string();
+        let metadata: Vec<String> = metadata_raw
+            .split([',', ';', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let body = serde_json::json!({
+            "path": path,
+            "metadata": metadata,
+            "share": share,
+        });
+        let label = if share {
+            "导入并分发"
+        } else {
+            "导入到本地"
+        };
+        self.submit_api_task(label, "/api/v1/tasks/import", body, cx);
     }
 
     fn start_rebalance(&mut self, dry_run: bool, cx: &mut Context<Self>) {
@@ -1998,6 +2157,47 @@ impl DesktopApp {
         let border = cx.theme().border;
         let radius = cx.theme().radius_lg;
         let busy = self.busy;
+        let selected_files = self.upload_files.clone();
+        let mut file_rows: Vec<AnyElement> = Vec::new();
+        for (idx, path) in selected_files.iter().enumerate() {
+            file_rows.push(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(border)
+                    .child(div().flex_1().min_w_0().text_sm().child(path.clone()))
+                    .child(
+                        Button::new(("remove-upload-file", idx))
+                            .label("×")
+                            .ghost()
+                            .small()
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.remove_upload_file(idx, cx)),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let files_section: AnyElement = if selected_files.is_empty() {
+            div()
+                .text_sm()
+                .text_color(muted)
+                .child("尚未选择文件")
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap_1()
+                .children(file_rows)
+                .into_any_element()
+        };
         v_flex()
             .id("upload-page")
             .flex_1()
@@ -2015,13 +2215,37 @@ impl DesktopApp {
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child("上传会把文件按 Canonical 编码分片，分散到本机与已连接的存储节点（至少 4 个节点），并自动发布加密 Manifest。目标节点来自设置中的 tasks.upload_targets；留空时使用当前在线节点。"),
+                    .child("上传会把每个文件按 Canonical 编码分片，分散到本机与已连接的存储节点（至少 4 个节点），并自动发布加密 Manifest。点击“选择文件…”可一次选择多个文件，任务会逐个上传；目标节点来自设置中的 tasks.upload_targets，留空时使用当前在线节点。"),
             )
-            .child(div().text_sm().child("本地文件路径"))
-            .child(Input::new(&self.upload_file))
-            .child(div().text_sm().child("标题"))
+            .child(div().text_sm().child("本地文件（可多选）"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("pick-upload-files")
+                            .label("选择文件…（可多选）")
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_upload_files(cx))),
+                    )
+                    .when(!selected_files.is_empty(), |el| {
+                        el.child(
+                            Button::new("clear-upload-files")
+                                .label("清空")
+                                .ghost()
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.upload_files.clear();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(files_section)
+            .child(div().text_sm().child("标题（仅单文件生效）"))
             .child(Input::new(&self.upload_title))
-            .child(div().text_sm().child("作者"))
+            .child(div().text_sm().child("作者（多文件时应用于全部）"))
             .child(Input::new(&self.upload_author))
             .child(
                 Button::new("do-upload")
@@ -2036,7 +2260,7 @@ impl DesktopApp {
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child("导入本地已有数据包到规范存储并按 book_id 去重；可选 metadata 用于恢复标题/作者/duxiu_ssid。常驻节点模式下导入任务尚未接入 API，暂请停止节点后使用 CLI `arcanet-node import`。"),
+                    .child("把本地已有数据包导入本机规范存储（Vault + 书目 manifest，按 book_id 去重）；可选 metadata 用于恢复标题/作者/duxiu_ssid。"),
             )
             .child(div().text_sm().child("数据包目录或文件"))
             .child(Input::new(&self.import_pack))
@@ -2044,28 +2268,29 @@ impl DesktopApp {
             .child(Input::new(&self.import_metadata))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .child(
-                        Button::new("toggle-import-share")
-                            .label(if self.import_share {
-                                "导入后分享到网络：开（点击切换）"
-                            } else {
-                                "导入后分享到网络：关（点击切换）"
-                            })
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_share = !this.import_share;
-                                cx.notify();
-                            })),
+                        Button::new("do-import-local")
+                            .label(if busy { "执行中…" } else { "仅导入到本地（不分发）" })
+                            .primary()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_import(false, cx))),
                     )
                     .child(
-                        Button::new("do-import")
-                            .label("导入数据包（待接入）")
-                            .primary()
-                            .disabled(true)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_import(cx))),
+                        Button::new("do-import-share")
+                            .label(if busy { "执行中…" } else { "导入并分发到网络" })
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_import(true, cx))),
                     ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("仅导入到本地不需要 4 个在线节点，单节点即可导入；运行中的 GUI 节点会把本地分片与加密 Manifest 公告给网络，并响应其他 peer 的下载请求。导入并分发会额外执行 Rebalance（要求本机 + 3 个在线普通 peer）。"),
             )
             .into_any_element()
     }

@@ -1,0 +1,20 @@
+[package]
+name = "arcanet-import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ATor / Anna's Archive data pack importer for ArcaNet (used by the CLI and daemon API)."
+keywords = ["arcanet", "import", "annas-archive"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+anyhow.workspace = true
+arcanet-core = { path = "../arcanet-core" }
+arcanet-storage = { path = "../arcanet-storage" }
+base64.workspace = true
+encoding_rs.workspace = true
+md-5.workspace = true
+serde_json.workspace = true
+zstd.workspace = true

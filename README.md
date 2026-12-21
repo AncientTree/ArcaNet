@@ -42,7 +42,10 @@ ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。�
 
 ```text
 arcanet-node-<版本>-<目标平台>.zip       # Windows
+arcanet-desktop-<版本>-<目标平台>.zip    # Windows（桌面端 + node）
 arcanet-node-<版本>-<目标平台>.tar.gz    # Linux
+arcanet-node-<版本>-<目标平台>.tar.gz    # macOS（CLI/daemon）
+ArcaNet-<版本>-<目标平台>.app.tar.gz     # macOS（ArcaNet.app：桌面端 + node）
 ```
 
 解压后目录包含可执行文件、`README.md`、`CHANGELOG.md`、`LICENSE-MIT` 与 `LICENSE-APACHE`。发布页同时提供 `SHA256SUMS.txt`。
@@ -52,7 +55,7 @@ arcanet-node-<版本>-<目标平台>.tar.gz    # Linux
 ## 快速开始（config 驱动）
 
 以下示例中 `<...>` 为需要替换的占位符（公网 IP、`PeerId` 等）。配置文件默认位于：
-Windows `%APPDATA%\ArcaNet\config.toml`，Linux `~/.config/arcanet/config.toml`；可用 `--config <PATH>` 指定其他路径。
+Windows `%APPDATA%\ArcaNet\config.toml`，macOS `~/Library/Application Support/ArcaNet/config.toml`，Linux `~/.config/arcanet/config.toml`；可用 `--config <PATH>` 指定其他路径。默认数据目录在 Windows/Linux 为当前目录下的 `./arcanet-data`，macOS 为 `~/Library/Application Support/ArcaNet/arcanet-data`。
 
 CLI 临时参数 > 环境变量 > `config.toml` > 内置默认值。
 
@@ -138,6 +141,8 @@ cargo build --release -p arcanet-desktop
 .\target\release\arcanet-desktop.exe
 ```
 
+macOS 使用同一份代码构建（Xcode Command Line Tools + Rust），`scripts/package-macos.sh` 可打包为 `ArcaNet.app`；Windows 与 macOS 的“选择文件夹…”按钮均为系统原生文件夹选择器，Linux 暂未实现该按钮（可手动输入路径）。
+
 桌面端与 `arcanet-node` 共用同一份 `config.toml`、数据目录与 `identity.key`。打开 GUI 时：
 
 - 如果本机没有已运行的节点，GUI 会自动启动并托管 `arcanet-node run`（常驻、同一 PeerId）；关闭 GUI/停止按钮会停止它；
@@ -151,7 +156,7 @@ cargo build --release -p arcanet-desktop
 - **Dashboard**：本地书目/Vault 用量/元数据完整度/加密 Manifest 统计；节点运行状态（GUI 托管 / 附着 CLI）、PeerId（可复制）、实时已连接中继/普通 peer 与 RTT、存储节点 N/4 提示；启动/停止节点与刷新状态
 - **本地书目**：展示书名、作者、读秀 SS 号、大小、MD5，支持按书名/作者/MD5/duxiu_ssid/book_id 实时过滤
 - **获取 / 下载**：输入 `md5:<32hex>` 或 manifest 路径，输出路径可留空（默认 `<data_dir>/downloads/`）
-- **上传 / 分享**：上传本地文件（目标节点来自 `tasks.upload_targets`）；导入 ATor/Anna's Archive 数据包目前暂未接入常驻节点 API，按钮标记“待接入”，请使用 CLI `arcanet-node import`
+- **上传 / 分享**：用“选择文件…”按钮通过系统文件选择器选择文件（支持多选，逐个上传；目标节点来自 `tasks.upload_targets`，需要本机 + 3 个在线普通 peer 共 4 个存储节点）；**导入 ATor/Anna's Archive 数据包**支持两种方式：“仅导入到本地（不分发）”单节点即可执行，写入本地 Vault + 书目并公告本地分片/加密 Manifest（运行中的 GUI 节点会响应其他 peer 的分片与 Manifest 请求）；“导入并分发到网络”在导入后额外执行 Rebalance（要求 4 个存储节点）。支持可选 metadata 路径恢复标题/作者/duxiu_ssid
 - **网络维护**：Rebalance 预览 / 执行（配合 Rebalance 复制加密 Manifest；中继不存储数据）
 - **设置**：编辑并保存 `config.toml` 中的数据目录、存储配额（≥1 GiB）、网络模式/端口、志愿者署名（开关 + 当前状态文字）、界面语言与日志级别；**引导地址（Multiaddr）与上传目标（PeerId）使用标签输入**：输入后下方出现“待添加”候选，按 Enter 或点击“添加”即录入为标签（支持粘贴多个逗号/换行分隔项），可点击 × 删除；保存时自动写成 TOML 数组，无需手输逗号/引号。修改数据目录/端口/引导地址后需重启节点生效
 - **诊断 / 日志**：显示配置与数据目录，通过 daemon API 获取诊断 JSON 到日志区
@@ -163,7 +168,8 @@ cargo build --release -p arcanet-desktop
 - `GET /api/v1/status`：配置/书目/Vault 统计，以及 `daemon` 实时字段（`running`、`peer_id`、`connected_peers` 含 `is_relay`/`rtt_ms`、`online_peers`、`online_relays`、`current_task`、`last_result`）
 - `GET /api/v1/events`：SSE，每秒推送上述状态
 - `POST /api/v1/tasks/download`：`{ "alias": "md5:<hex> | <manifest路径>", "output"?: "..." }`
-- `POST /api/v1/tasks/upload`：`{ "file": "...", "title"?: "...", "author"?: "..." }`
+- `POST /api/v1/tasks/upload`：`{ "files": ["..."], "title"?: "...", "author"?: "..." }`（也兼容单文件 `"file": "..."`；多文件逐个上传）
+- `POST /api/v1/tasks/import`：`{ "path": "数据包目录或文件", "metadata"?: ["..."], "max_file_size"?: 字节, "limit"?: N, "dry_run"?: bool, "share"?: bool }`（`share=false` 仅本地导入，单节点可用；`true` 导入后 Rebalance 分发）
 - `POST /api/v1/tasks/rebalance`：`{ "dry_run"?: bool }`
 - `GET /api/v1/library`、`GET /api/v1/lookup`、`GET /api/v1/diagnostics`、`GET/PUT /api/v1/config`
 
@@ -217,6 +223,21 @@ cargo build --release -p arcanet-node -p arcanet-desktop
 
 产物位于 `target/release/arcanet-node` 与 `target/release/arcanet-desktop`（Windows 下为 `.exe`）。桌面端需要与 `arcanet-node` 放在同一目录（或设置 `ARCANET_NODE_BIN`）。
 
+### macOS
+
+需要先安装 Xcode Command Line Tools（`xcode-select --install`，GPUI 依赖系统框架）与 Rust 1.83+。然后：
+
+```bash
+cargo build --release -p arcanet-node -p arcanet-desktop
+open target/release/arcanet-desktop    # 或直接运行 ./target/release/arcanet-desktop
+```
+
+- Apple Silicon 与 Intel 分别在对应机器上原生构建（产物三元组为 `aarch64-apple-darwin` / `x86_64-apple-darwin`）。
+- 桌面端会自动托管同目录下的 `arcanet-node`；从 Finder 直接启动二进制时请确保两者在同一目录，或使用打包脚本生成的 `ArcaNet.app`（两个二进制都在 `Contents/MacOS/`）。
+- macOS 默认配置与数据位于 `~/Library/Application Support/ArcaNet/`；设置页“选择文件夹…”会调用系统文件夹选择器并在所选目录创建 `arcanet-data`。
+- 未签名/未公证的 `.app` 首次打开可能被 Gatekeeper 拦截：右键 `ArcaNet.app` →“打开”，或执行 `xattr -dr com.apple.quarantine ArcaNet.app`。
+- 如系统防火墙弹出入站提示，请允许 `arcanet-node` 接收连接（TCP/UDP 61216，或你配置的 `network.port`）。
+
 ## 打包发布
 
 仓库提供本地打包脚本，生成带目标平台三元组命名的压缩包与校验和（输出到 `dist/`）：
@@ -233,6 +254,15 @@ Windows 脚本同时产出：
 ```bash
 ./scripts/package.sh                   # Linux / WSL，可加 SKIP_BUILD=1
 ```
+
+macOS 宿主使用：
+
+```bash
+chmod +x scripts/package-macos.sh
+./scripts/package-macos.sh             # 可加 SKIP_BUILD=1
+```
+
+macOS 脚本会产出 `dist/ArcaNet-<version>-<triple>.app.tar.gz`（包含桌面端与同目录 `arcanet-node`，并尝试 ad-hoc `codesign`）以及 `dist/arcanet-node-<version>-<triple>.tar.gz`。
 
 ## 路线图
 

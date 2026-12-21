@@ -1,8 +1,7 @@
-mod import;
-
 use anyhow::{bail, Context, Result};
 use arcanet_config::{Config, NodeMode};
 use arcanet_core::ManifestEnvelope;
+use arcanet_import as import;
 use arcanet_p2p::{
     DownloadByMd5Options, DownloadOptions, ManifestPaths, PeerTask, ProbeOptions, RebalanceOptions,
     UploadOptions,

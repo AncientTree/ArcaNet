@@ -8,6 +8,7 @@ use arcanet_core::{
     open_manifest_blob, seal_manifest_blob, BookMetadata, Chunk, ChunkRequest, CoreManifest,
     ManifestEnvelope, PaymentProvider, ZeroCostPaymentProvider,
 };
+pub use arcanet_import::ImportOptions;
 use arcanet_storage::Vault;
 use futures::StreamExt;
 use libp2p::{
@@ -108,12 +109,22 @@ pub struct ProbeOptions {
     pub wait_secs: u64,
 }
 
+/// Import task options: local-only import or import followed by network rebalance.
+#[derive(Debug, Clone)]
+pub struct ImportTaskOptions {
+    pub import: ImportOptions,
+    pub share: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum PeerTask {
     Upload(UploadOptions),
+    /// Upload several files one after another (GUI multi-select).
+    UploadBatch(Vec<UploadOptions>),
     Download(DownloadOptions),
     DownloadByMd5(DownloadByMd5Options),
     Rebalance(RebalanceOptions),
+    Import(ImportTaskOptions),
     Probe(ProbeOptions),
 }
 
@@ -153,6 +164,7 @@ pub enum PeerRunMode {
 fn task_label(task: &PeerTask) -> String {
     match task {
         PeerTask::Upload(opts) => format!("上传 {}", opts.file.display()),
+        PeerTask::UploadBatch(items) => format!("上传 {} 个文件", items.len()),
         PeerTask::Download(opts) => format!("下载 {}", opts.manifest.display()),
         PeerTask::DownloadByMd5(opts) => format!("下载 md5:{}", opts.md5),
         PeerTask::Rebalance(opts) => {
@@ -160,6 +172,13 @@ fn task_label(task: &PeerTask) -> String {
                 "Rebalance 预览".to_string()
             } else {
                 "Rebalance 执行".to_string()
+            }
+        }
+        PeerTask::Import(opts) => {
+            if opts.share {
+                format!("导入并分发 {}", opts.import.path.display())
+            } else {
+                format!("导入 {}", opts.import.path.display())
             }
         }
         PeerTask::Probe(opts) => format!("探测中继 ({}s)", opts.wait_secs),
@@ -753,6 +772,8 @@ struct UploadSending {
     manifest_blob: Option<(String, Vec<u8>)>,
     manifest_pending: HashMap<PeerId, PendingPut>,
     manifest_in_flight: HashMap<OutboundRequestId, PeerId>,
+    /// Remaining files of a batch upload, processed sequentially.
+    remaining: Vec<UploadOptions>,
 }
 
 struct RebalanceJob {
@@ -941,12 +962,14 @@ enum PeerTaskState {
     UploadWait {
         opts: UploadOptions,
         started: Instant,
+        remaining: Vec<UploadOptions>,
     },
     Uploading(UploadSending),
     /// Resolve an encrypted manifest from `md5:` using connected peers/DHT.
     ResolvingManifest(ManifestResolveRun),
     Downloading(DownloadRun),
     Rebalancing(RebalanceRun),
+    Importing(ImportTaskOptions),
     Probing(ProbeRun),
 }
 
@@ -1189,6 +1212,7 @@ fn handle_chunk_response(
             }
         }
         PeerTaskState::UploadWait { .. } => {}
+        PeerTaskState::Importing(_) => {}
         PeerTaskState::Probing(_) => {}
     }
 }
@@ -1284,6 +1308,7 @@ fn handle_outbound_failure(
             }
         }
         PeerTaskState::UploadWait { .. } => {}
+        PeerTaskState::Importing(_) => {}
         PeerTaskState::Probing(_) => {}
     }
 }
@@ -1291,6 +1316,7 @@ fn handle_outbound_failure(
 struct PeerObservations<'a> {
     rtts: &'a HashMap<PeerId, Duration>,
     relays: &'a HashSet<PeerId>,
+    provider_queue: &'a mut std::collections::VecDeque<String>,
 }
 
 fn drive_task(
@@ -1300,10 +1326,14 @@ fn drive_task(
     manifest_dir: &Path,
     state: &mut PeerTaskState,
     bootstraps: &[Multiaddr],
-    obs: &PeerObservations<'_>,
+    obs: &mut PeerObservations<'_>,
 ) -> Result<TaskDrive> {
     match state {
-        PeerTaskState::UploadWait { opts, started } => {
+        PeerTaskState::UploadWait {
+            opts,
+            started,
+            remaining,
+        } => {
             let explicit_targets: Vec<PeerId> = opts
                 .targets
                 .iter()
@@ -1466,6 +1496,7 @@ fn drive_task(
                 manifest_blob,
                 manifest_pending: HashMap::new(),
                 manifest_in_flight: HashMap::new(),
+                remaining: std::mem::take(remaining),
             });
             Ok(TaskDrive::Continue)
         }
@@ -1616,6 +1647,21 @@ fn drive_task(
                     up.total,
                     up.manifest_targets.len()
                 );
+                let mut remaining = std::mem::take(&mut up.remaining);
+                if !remaining.is_empty() {
+                    let next = remaining.remove(0);
+                    info!(
+                        "[Upload] 批量上传继续下一个文件（剩余 {} 个）: {}",
+                        remaining.len() + 1,
+                        next.file.display()
+                    );
+                    *state = PeerTaskState::UploadWait {
+                        opts: next,
+                        started: Instant::now(),
+                        remaining,
+                    };
+                    return Ok(TaskDrive::Continue);
+                }
                 return Ok(TaskDrive::Finished);
             }
             Ok(TaskDrive::Continue)
@@ -2315,6 +2361,29 @@ fn drive_task(
             }
             Ok(TaskDrive::Continue)
         }
+        PeerTaskState::Importing(opts) => {
+            let import_opts = opts.import.clone();
+            let share = opts.share;
+            let dry_run = import_opts.dry_run;
+            arcanet_import::run_import(manifest_dir, vault, import_opts)?;
+            let chunk_count = enqueue_vault_chunks(vault, obs.provider_queue);
+            let manifest_count =
+                prepare_local_manifest_providers(manifest_dir, manifest_store, obs.provider_queue);
+            info!(
+                "[Import] 已排队公告本地 {} 个分片与 {} 个加密 Manifest（供其他 peer 通过 MD5 下载）",
+                chunk_count, manifest_count
+            );
+            if share && !dry_run {
+                info!("[Import] 导入完成，开始 Rebalance 分发到网络");
+                *state = PeerTaskState::Rebalancing(initial_rebalance_run(RebalanceOptions {
+                    manifests_dir: manifest_dir.to_path_buf(),
+                    dry_run: false,
+                    limit: None,
+                }));
+                return Ok(TaskDrive::Continue);
+            }
+            Ok(TaskDrive::Finished)
+        }
         PeerTaskState::Probing(probe) => {
             let boot_ids: HashSet<PeerId> = bootstraps
                 .iter()
@@ -2369,12 +2438,48 @@ fn drive_task(
     }
 }
 
+fn initial_rebalance_run(opts: RebalanceOptions) -> RebalanceRun {
+    RebalanceRun {
+        opts,
+        initialized: false,
+        jobs: Vec::new(),
+        in_flight: HashMap::new(),
+        manifest_jobs: Vec::new(),
+        manifest_blobs: HashMap::new(),
+        manifest_in_flight: HashMap::new(),
+        keep_local: HashSet::new(),
+        pushed: 0,
+        failed: 0,
+        freed_bytes: 0,
+        wait_logged: None,
+        wait_since: None,
+    }
+}
+
 fn task_to_state(task: PeerTask, manifest_dir: &Path) -> Result<PeerTaskState> {
     Ok(match task {
         PeerTask::Upload(opts) => PeerTaskState::UploadWait {
             opts,
             started: Instant::now(),
+            remaining: Vec::new(),
         },
+        PeerTask::UploadBatch(mut items) => {
+            if items.is_empty() {
+                bail!("批量上传列表为空");
+            }
+            let first = items.remove(0);
+            PeerTaskState::UploadWait {
+                opts: first,
+                started: Instant::now(),
+                remaining: items,
+            }
+        }
+        PeerTask::Import(opts) => {
+            if !opts.import.path.exists() {
+                bail!("导入路径不存在: {}", opts.import.path.display());
+            }
+            PeerTaskState::Importing(opts)
+        }
         PeerTask::DownloadByMd5(opts) => {
             let md5 = normalize_md5(&opts.md5)?;
             let lookup_key = lookup_key_hex_for_md5(&md5)?;
@@ -2459,21 +2564,7 @@ fn task_to_state(task: PeerTask, manifest_dir: &Path) -> Result<PeerTaskState> {
             started: Instant::now(),
             wait: Duration::from_secs(opts.wait_secs.min(60)),
         }),
-        PeerTask::Rebalance(opts) => PeerTaskState::Rebalancing(RebalanceRun {
-            opts,
-            initialized: false,
-            jobs: Vec::new(),
-            in_flight: HashMap::new(),
-            manifest_jobs: Vec::new(),
-            manifest_blobs: HashMap::new(),
-            manifest_in_flight: HashMap::new(),
-            keep_local: HashSet::new(),
-            pushed: 0,
-            failed: 0,
-            freed_bytes: 0,
-            wait_logged: None,
-            wait_since: None,
-        }),
+        PeerTask::Rebalance(opts) => PeerTaskState::Rebalancing(initial_rebalance_run(opts)),
     })
 }
 
@@ -2960,7 +3051,14 @@ pub async fn run_peer_node(
                 }
             }
             _ = provider_tick.tick() => {
-                let mut slots = 8usize.saturating_sub(provider_queries.len());
+                // Keep queued announcements until at least one peer/relay is connected,
+                // otherwise start_providing has nobody to publish to (e.g. solo local import).
+                let connected = swarm.connected_peers().next().is_some();
+                let mut slots = if connected {
+                    8usize.saturating_sub(provider_queries.len())
+                } else {
+                    0
+                };
                 while slots > 0 {
                     let Some(key) = pending_providers.pop_front() else {
                         break;
@@ -3069,6 +3167,11 @@ pub async fn run_peer_node(
             }
             _ = task_tick.tick(), if task_state.is_some() => {
                 if let Some(state) = task_state.as_mut() {
+                    let mut observations = PeerObservations {
+                        rtts: &peer_rtts,
+                        relays: &relay_peers,
+                        provider_queue: &mut pending_providers,
+                    };
                     let outcome = drive_task(
                         &mut swarm,
                         &vault,
@@ -3076,10 +3179,7 @@ pub async fn run_peer_node(
                         &manifest_dir,
                         state,
                         &bootstraps,
-                        &PeerObservations {
-                            rtts: &peer_rtts,
-                            relays: &relay_peers,
-                        },
+                        &mut observations,
                     );
                     match outcome {
                         Ok(TaskDrive::Continue) => {}
@@ -3136,11 +3236,11 @@ mod listen_addr_tests {
 
     #[test]
     fn filters_private_addresses_for_wan_peers_but_allows_local() {
-        let public: Multiaddr = "/ip4/198.44.104.4/udp/61216/quic-v1".parse().unwrap();
+        let public: Multiaddr = "/ip4/203.0.113.10/udp/61216/quic-v1".parse().unwrap();
         let private: Multiaddr = "/ip4/192.168.1.5/udp/61216/quic-v1".parse().unwrap();
         let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/61216".parse().unwrap();
         let unspecified: Multiaddr = "/ip4/0.0.0.0/tcp/61216".parse().unwrap();
-        let remote_public: Multiaddr = "/ip4/119.98.224.186/udp/5000/quic-v1".parse().unwrap();
+        let remote_public: Multiaddr = "/ip4/198.51.100.20/udp/5000/quic-v1".parse().unwrap();
         let remote_local: Multiaddr = "/ip4/127.0.0.1/udp/5301/quic-v1".parse().unwrap();
 
         assert!(allow_listen_addr(Some(&remote_public), &public));

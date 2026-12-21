@@ -109,9 +109,30 @@ pub struct IdentityConfig {
 impl Default for IdentityConfig {
     fn default() -> Self {
         Self {
-            data_dir: PathBuf::from(DEFAULT_DATA_DIR),
+            data_dir: default_data_dir(),
         }
     }
+}
+
+/// Default data directory.
+///
+/// macOS uses an absolute path under `~/Library/Application Support/ArcaNet/`
+/// because a GUI launched from Finder does not have a stable working directory.
+/// Windows and Linux keep the historical relative `./arcanet-data`.
+pub fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("ArcaNet")
+                    .join("arcanet-data");
+            }
+        }
+    }
+    PathBuf::from(DEFAULT_DATA_DIR)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,12 +234,24 @@ pub struct VolunteerConfig {
     pub consent_attribution: bool,
 }
 
-/// Default config file path: `%APPDATA%\ArcaNet\config.toml` on Windows,
-/// `$XDG_CONFIG_HOME/arcanet/config.toml` or `~/.config/arcanet/config.toml` elsewhere.
+/// Default config file path:
+/// - Windows: `%APPDATA%\ArcaNet\config.toml`
+/// - macOS: `~/Library/Application Support/ArcaNet/config.toml`
+/// - Linux/other: `$XDG_CONFIG_HOME/arcanet/config.toml` or `~/.config/arcanet/config.toml`
 pub fn default_config_path() -> PathBuf {
     if cfg!(windows) {
         if let Some(appdata) = std::env::var_os("APPDATA") {
             return PathBuf::from(appdata).join("ArcaNet").join("config.toml");
+        }
+    } else if cfg!(target_os = "macos") {
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("ArcaNet")
+                    .join("config.toml");
+            }
         }
     } else {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
@@ -529,6 +562,14 @@ mod tests {
         let (loaded, loaded_path) = Config::load(Some(&path)).unwrap();
         assert_eq!(loaded, config);
         assert_eq!(loaded_path, path);
+    }
+
+    #[test]
+    fn default_data_dir_is_non_empty() {
+        let dir = default_data_dir();
+        assert!(!dir.as_os_str().is_empty());
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(dir, PathBuf::from(DEFAULT_DATA_DIR));
     }
 
     #[test]
