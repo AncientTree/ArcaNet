@@ -153,7 +153,7 @@ cargo build --release -p arcanet-desktop
 - **获取 / 下载**：输入 `md5:<32hex>` 或 manifest 路径，输出路径可留空（默认 `<data_dir>/downloads/`）
 - **上传 / 分享**：上传本地文件（目标节点来自 `tasks.upload_targets`）；导入 ATor/Anna's Archive 数据包目前暂未接入常驻节点 API，按钮标记“待接入”，请使用 CLI `arcanet-node import`
 - **网络维护**：Rebalance 预览 / 执行（配合 Rebalance 复制加密 Manifest；中继不存储数据）
-- **设置**：编辑并保存 `config.toml` 中的数据目录、存储配额（≥1 GiB）、网络模式/端口/引导地址、上传目标、志愿者署名（开关 + 当前状态文字）、界面语言与日志级别；修改数据目录/端口/引导地址后需重启节点生效
+- **设置**：编辑并保存 `config.toml` 中的数据目录、存储配额（≥1 GiB）、网络模式/端口、志愿者署名（开关 + 当前状态文字）、界面语言与日志级别；**引导地址（Multiaddr）与上传目标（PeerId）使用标签输入**：输入后下方出现“待添加”候选，按 Enter 或点击“添加”即录入为标签（支持粘贴多个逗号/换行分隔项），可点击 × 删除；保存时自动写成 TOML 数组，无需手输逗号/引号。修改数据目录/端口/引导地址后需重启节点生效
 - **诊断 / 日志**：显示配置与数据目录，通过 daemon API 获取诊断 JSON 到日志区
 
 ### 本地 API 与任务

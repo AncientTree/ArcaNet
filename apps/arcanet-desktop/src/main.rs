@@ -1,4 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![recursion_limit = "512"]
 
 extern crate gpui_kit as gpui;
 
@@ -316,13 +317,44 @@ fn default_download_path(config: &Config, alias: &str) -> PathBuf {
     dir.join(format!("{stem}.bin"))
 }
 
-fn join_list(value: SharedString) -> Vec<String> {
+fn split_tag_text(value: &str) -> Vec<String> {
     value
         .split(['\n', ',', ';'])
         .map(str::trim)
         .filter(|item| !item.is_empty())
         .map(String::from)
         .collect()
+}
+
+fn validate_bootstrap_tag(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    trimmed
+        .parse::<multiaddr::Multiaddr>()
+        .map(|_| trimmed.to_string())
+        .map_err(|e| format!("无效中继地址 {trimmed:?}: {e}"))
+}
+
+fn validate_target_tag(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    trimmed
+        .parse::<libp2p_identity::PeerId>()
+        .map(|peer| peer.to_string())
+        .map_err(|e| format!("无效 PeerId {trimmed:?}: {e}"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    Bootstrap,
+    Target,
+}
+
+struct TagEditorData<'a> {
+    title: &'static str,
+    kind: TagKind,
+    tags: &'a [String],
+    draft: &'a Entity<InputState>,
+    draft_text: &'a str,
+    error: Option<&'a str>,
 }
 
 /// Hide the local account name from UI text and logs (e.g. C:\Users\Alice -> HOME).
@@ -520,8 +552,12 @@ struct DesktopApp {
     cfg_mode: Entity<InputState>,
     cfg_port: Entity<InputState>,
     cfg_public_ip: Entity<InputState>,
-    cfg_bootstraps: Entity<InputState>,
-    cfg_upload_targets: Entity<InputState>,
+    bootstrap_tags: Vec<String>,
+    bootstrap_draft: Entity<InputState>,
+    bootstrap_error: Option<String>,
+    target_tags: Vec<String>,
+    target_draft: Entity<InputState>,
+    target_error: Option<String>,
     cfg_volunteer_name: Entity<InputState>,
     cfg_language: Entity<InputState>,
     cfg_log_level: Entity<InputState>,
@@ -596,11 +632,11 @@ impl DesktopApp {
             cx.new(|cx| InputState::new(window, cx).default_value(config.network.port.to_string()));
         let cfg_public_ip = cx
             .new(|cx| InputState::new(window, cx).default_value(config.network.public_ip.clone()));
-        let cfg_bootstraps = cx.new(|cx| {
-            InputState::new(window, cx).default_value(config.network.bootstraps.join(", "))
+        let bootstrap_draft = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入 Multiaddr，按 Enter 或点击下方“添加”录入")
         });
-        let cfg_upload_targets = cx.new(|cx| {
-            InputState::new(window, cx).default_value(config.tasks.upload_targets.join(", "))
+        let target_draft = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入 PeerId，按 Enter 或点击下方“添加”录入")
         });
         let cfg_volunteer_name = cx.new(|cx| {
             InputState::new(window, cx).default_value(config.volunteer.display_name.clone())
@@ -610,7 +646,7 @@ impl DesktopApp {
         let cfg_log_level =
             cx.new(|cx| InputState::new(window, cx).default_value(config.log.level.clone()));
 
-        let subscriptions = vec![cx.subscribe_in(&input_state, window, {
+        let mut subscriptions = vec![cx.subscribe_in(&input_state, window, {
             let input_state = input_state.clone();
             let all_books = all_books.clone();
             move |this: &mut Self, _, ev: &InputEvent, _window, cx| {
@@ -624,9 +660,43 @@ impl DesktopApp {
                 }
             }
         })];
+        subscriptions.push(cx.subscribe_in(&bootstrap_draft, window, {
+            let draft = bootstrap_draft.clone();
+            move |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.commit_bootstrap_tags(window, cx),
+                InputEvent::Change => {
+                    let value = draft.read(cx).value();
+                    if value.chars().any(|c| matches!(c, ',' | ';' | '\n')) {
+                        this.commit_bootstrap_tags(window, cx);
+                    } else {
+                        this.bootstrap_error = None;
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+        }));
+        subscriptions.push(cx.subscribe_in(&target_draft, window, {
+            let draft = target_draft.clone();
+            move |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.commit_target_tags(window, cx),
+                InputEvent::Change => {
+                    let value = draft.read(cx).value();
+                    if value.chars().any(|c| matches!(c, ',' | ';' | '\n')) {
+                        this.commit_target_tags(window, cx);
+                    } else {
+                        this.target_error = None;
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+        }));
 
         let dashboard = compute_dashboard(&config, &all_books);
         let api_bind = config.api.bind.clone();
+        let initial_bootstraps = config.network.bootstraps.clone();
+        let initial_targets = config.tasks.upload_targets.clone();
         let mut app = Self {
             consent: Rc::new(Cell::new(config.volunteer.consent_attribution)),
             config,
@@ -651,8 +721,12 @@ impl DesktopApp {
             cfg_mode,
             cfg_port,
             cfg_public_ip,
-            cfg_bootstraps,
-            cfg_upload_targets,
+            bootstrap_tags: initial_bootstraps,
+            bootstrap_draft,
+            bootstrap_error: None,
+            target_tags: initial_targets,
+            target_draft,
+            target_error: None,
             cfg_volunteer_name,
             cfg_language,
             cfg_log_level,
@@ -1025,14 +1099,84 @@ impl DesktopApp {
         .detach();
     }
 
+    fn commit_tags(
+        &mut self,
+        kind: TagKind,
+        validator: fn(&str) -> Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (draft, tags, error) = match kind {
+            TagKind::Bootstrap => (
+                self.bootstrap_draft.clone(),
+                &mut self.bootstrap_tags,
+                &mut self.bootstrap_error,
+            ),
+            TagKind::Target => (
+                self.target_draft.clone(),
+                &mut self.target_tags,
+                &mut self.target_error,
+            ),
+        };
+        let raw = draft.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let mut parsed = Vec::new();
+        for part in split_tag_text(&raw) {
+            match validator(&part) {
+                Ok(tag) => {
+                    if !tags.contains(&tag) && !parsed.contains(&tag) {
+                        parsed.push(tag);
+                    }
+                }
+                Err(e) => {
+                    *error = Some(e);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        tags.extend(parsed);
+        *error = None;
+        draft.update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn commit_bootstrap_tags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_tags(TagKind::Bootstrap, validate_bootstrap_tag, window, cx);
+    }
+
+    fn commit_target_tags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_tags(TagKind::Target, validate_target_tag, window, cx);
+    }
+
+    fn remove_tag(&mut self, kind: TagKind, index: usize, cx: &mut Context<Self>) {
+        match kind {
+            TagKind::Bootstrap => {
+                if index < self.bootstrap_tags.len() {
+                    self.bootstrap_tags.remove(index);
+                }
+                self.bootstrap_error = None;
+            }
+            TagKind::Target => {
+                if index < self.target_tags.len() {
+                    self.target_tags.remove(index);
+                }
+                self.target_error = None;
+            }
+        }
+        cx.notify();
+    }
+
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         let data_dir = self.cfg_data_dir.read(cx).value().trim().to_string();
         let quota_raw = self.cfg_quota_gb.read(cx).value().trim().to_string();
         let mode_raw = self.cfg_mode.read(cx).value().trim().to_lowercase();
         let port_raw = self.cfg_port.read(cx).value().trim().to_string();
         let public_ip = self.cfg_public_ip.read(cx).value().trim().to_string();
-        let bootstraps = join_list(self.cfg_bootstraps.read(cx).value());
-        let upload_targets = join_list(self.cfg_upload_targets.read(cx).value());
+        let bootstraps = self.bootstrap_tags.clone();
+        let upload_targets = self.target_tags.clone();
         let volunteer_name = self.cfg_volunteer_name.read(cx).value().trim().to_string();
         let language = self.cfg_language.read(cx).value().trim().to_string();
         let log_level = self.cfg_log_level.read(cx).value().trim().to_string();
@@ -1860,12 +2004,116 @@ impl DesktopApp {
             .child(Input::new(input))
     }
 
+    fn render_tag_editor(&self, data: TagEditorData<'_>, cx: &mut Context<Self>) -> AnyElement {
+        let TagEditorData {
+            title,
+            kind,
+            tags,
+            draft,
+            draft_text,
+            error,
+        } = data;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let radius = cx.theme().radius_lg;
+        let chips: Vec<AnyElement> = tags
+            .iter()
+            .enumerate()
+            .map(|(index, tag)| {
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().secondary)
+                    .child(div().text_xs().child(tag.clone()))
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "remove-tag-{}-{index}",
+                            kind as usize
+                        )))
+                        .label("×")
+                        .xsmall()
+                        .ghost()
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.remove_tag(kind, index, cx)),
+                        ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(div().text_sm().child(title))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .p_2()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(border)
+                    .when(!chips.is_empty(), |el| {
+                        el.child(h_flex().flex_wrap().gap_2().children(chips))
+                    })
+                    .child(Input::new(draft))
+                    .when(!draft_text.is_empty(), |el| {
+                        el.child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format!("待添加：{draft_text}")),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "add-tag-{}",
+                                        kind as usize
+                                    )))
+                                    .label("添加")
+                                    .small()
+                                    .primary()
+                                    .on_click(cx.listener(move |this, _, window, cx| match kind {
+                                        TagKind::Bootstrap => {
+                                            this.commit_bootstrap_tags(window, cx)
+                                        }
+                                        TagKind::Target => this.commit_target_tags(window, cx),
+                                    })),
+                                ),
+                        )
+                    })
+                    .when_some(error, |el, err| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err.to_string()),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let config_path = redact_path(&self.config_path);
         let consent_on = self.consent.get();
+        let bootstrap_draft_text = self.bootstrap_draft.read(cx).value().trim().to_string();
+        let target_draft_text = self.target_draft.read(cx).value().trim().to_string();
         v_flex()
+            .id("settings-page")
             .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
             .p_4()
             .gap_3()
             .child(div().text_xl().font_semibold().child("设置"))
@@ -1904,22 +2152,12 @@ impl DesktopApp {
                                 "公网 IP/域名 network.public_ip",
                                 &self.cfg_public_ip,
                                 muted,
-                            ))
-                            .child(Self::settings_field(
-                                "引导/中继地址 network.bootstraps（逗号分隔 Multiaddr）",
-                                &self.cfg_bootstraps,
-                                muted,
                             )),
                     )
                     .child(
                         v_flex()
                             .flex_1()
                             .gap_2()
-                            .child(Self::settings_field(
-                                "上传目标 tasks.upload_targets（逗号分隔 PeerId）",
-                                &self.cfg_upload_targets,
-                                muted,
-                            ))
                             .child(Self::settings_field(
                                 "志愿者署名 volunteer.display_name",
                                 &self.cfg_volunteer_name,
@@ -1966,6 +2204,28 @@ impl DesktopApp {
                             ),
                     ),
             )
+            .child(self.render_tag_editor(
+                TagEditorData {
+                    title: "引导/中继地址 network.bootstraps（输入后按 Enter 或点击“添加”录入，无需手输逗号/引号）",
+                    kind: TagKind::Bootstrap,
+                    tags: &self.bootstrap_tags,
+                    draft: &self.bootstrap_draft,
+                    draft_text: &bootstrap_draft_text,
+                    error: self.bootstrap_error.as_deref(),
+                },
+                cx,
+            ))
+            .child(self.render_tag_editor(
+                TagEditorData {
+                    title: "上传目标 tasks.upload_targets（仅普通 peer 的 PeerId，中继会被自动排除）",
+                    kind: TagKind::Target,
+                    tags: &self.target_tags,
+                    draft: &self.target_draft,
+                    draft_text: &target_draft_text,
+                    error: self.target_error.as_deref(),
+                },
+                cx,
+            ))
             .child(
                 Button::new("save-settings")
                     .label("保存配置")

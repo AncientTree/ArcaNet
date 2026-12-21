@@ -426,6 +426,7 @@ dependencies = [
  "arcanet-core",
  "gpui-kit",
  "libp2p-identity",
+ "multiaddr",
  "serde_json",
 ]
 
