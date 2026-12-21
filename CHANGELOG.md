@@ -14,6 +14,8 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
 - 上传/分享页文件选择改为系统文件选择器（Windows `GetOpenFileNameW` / macOS `osascript`），支持一次选择多个文件并以列表展示、可单项移除或清空；daemon API `POST /api/v1/tasks/upload` 支持 `files` 数组，多文件按顺序逐个上传
 - 新增独立库 `arcanet-import`（原 `arcanet-node` 内 import 模块）供 CLI 与 daemon 共用；daemon 新增 `POST /api/v1/tasks/import` 与 `PeerTask::Import`，桌面端“导入 ATor / Anna's Archive 数据包”接入并区分“仅导入到本地（不分发，单节点可用）”与“导入并分发到网络（Rebalance）”；导入完成后立即把本地分片与加密 Manifest 加入 provider 公告队列
 - 明确 GUI 常驻节点即 peer 在线：`arcanet-node run` 对本机 Vault 分片与 `manifest_blobs` 响应 `Get`/`GetManifest`，导入到本地或上传后其他 peer 可在节点在线期间按 MD5 下载；中继仍不存储、不分发书籍数据
+- 上传/分享页对任意选中的本机文件新增“仅导入到本机（不分发）”按钮（`UploadOptions.local_only` / API `local_only: true`）：全部分片与 Manifest 写入本机 Vault/书目并加入 provider 公告队列，单节点可用，不再要求 4 个在线存储节点；标题/作者输入对单文件本地导入同样生效
+- 已选文件路径改为只读 `Input`（可鼠标选中/键盘复制任意子串）并增加“复制路径”按钮，方便从文件名中间复制标题；修复 Windows 文件/文件夹选择器在 GPUI UI 线程重入导致闪退的问题（改用独立 STA 线程）
 - 新增 `scripts/package-macos.sh`：编译 `arcanet-node` + `arcanet-desktop`，组装 `ArcaNet.app`（Info.plist、同目录双二进制、可选 ad-hoc 签名）并输出 `.app.tar.gz`、节点 `.tar.gz` 与 `SHA256SUMS.txt`；`scripts/package.sh` 遇到 Darwin 会提示改用新脚本
 - README 补充 macOS 构建、运行、Gatekeeper 去隔离、默认路径、防火墙与打包说明
 

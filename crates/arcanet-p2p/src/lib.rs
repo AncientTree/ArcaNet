@@ -74,6 +74,9 @@ pub struct UploadOptions {
     /// The envelope is always saved as `<dir>/<book_id>.json` for local lookup.
     pub manifest_store_dir: Option<PathBuf>,
     pub targets: Vec<PeerId>,
+    /// If true, encode and store all chunks + manifest locally without
+    /// distributing to other storage nodes (works with a single online node).
+    pub local_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -163,7 +166,13 @@ pub enum PeerRunMode {
 
 fn task_label(task: &PeerTask) -> String {
     match task {
+        PeerTask::Upload(opts) if opts.local_only => {
+            format!("本地导入 {}", opts.file.display())
+        }
         PeerTask::Upload(opts) => format!("上传 {}", opts.file.display()),
+        PeerTask::UploadBatch(items) if items.iter().all(|o| o.local_only) => {
+            format!("本地导入 {} 个文件", items.len())
+        }
         PeerTask::UploadBatch(items) => format!("上传 {} 个文件", items.len()),
         PeerTask::Download(opts) => format!("下载 {}", opts.manifest.display()),
         PeerTask::DownloadByMd5(opts) => format!("下载 md5:{}", opts.md5),
@@ -1334,6 +1343,66 @@ fn drive_task(
             started,
             remaining,
         } => {
+            if opts.local_only {
+                let file_data = fs::read(&opts.file)
+                    .with_context(|| format!("读取待导入文件失败: {}", opts.file.display()))?;
+                let encoded = encode_book(&file_data)?;
+                drop(file_data);
+                let metadata = BookMetadata {
+                    title: opts.title.clone(),
+                    author: opts.author.clone(),
+                    md5: Some(encoded.md5.clone()),
+                    sha256: Some(encoded.sha256.clone()),
+                    duxiu_ssid: None,
+                    sources: Vec::new(),
+                };
+                let envelope = ManifestEnvelope::new(encoded.manifest, metadata)?;
+                let sealed = seal_manifest_blob(&envelope)?;
+                manifest_store.put(&sealed.lookup_key, &sealed.blob)?;
+                for chunk in &encoded.chunks {
+                    vault.put_chunk(&chunk.id, &chunk.data).with_context(|| {
+                        format!("写入本地分片 {} 失败（配额不足？）", short_id(&chunk.id))
+                    })?;
+                    obs.provider_queue.push_back(chunk.id.clone());
+                }
+                obs.provider_queue.push_back(sealed.lookup_key.clone());
+                let json = envelope.to_json()?;
+                let manifest_path = opts
+                    .manifest_out
+                    .clone()
+                    .unwrap_or_else(|| default_manifest_path(&opts.file));
+                let write_manifest = |path: &Path| -> Result<()> {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    fs::write(path, &json)
+                        .with_context(|| format!("写入 manifest 失败: {}", path.display()))
+                };
+                write_manifest(&manifest_path)?;
+                if let Some(store_dir) = &opts.manifest_store_dir {
+                    write_manifest(&store_dir.join(format!("{}.json", envelope.core.book_id)))?;
+                }
+                info!(
+                    "[LocalImport] 完成: book_id={} manifest_id={} md5={} chunks={} 仅存储于本机，未分发",
+                    envelope.core.book_id,
+                    envelope.manifest_id,
+                    encoded.md5,
+                    encoded.chunks.len()
+                );
+                let mut remaining_items = std::mem::take(remaining);
+                if !remaining_items.is_empty() {
+                    let next = remaining_items.remove(0);
+                    *state = PeerTaskState::UploadWait {
+                        opts: next,
+                        started: Instant::now(),
+                        remaining: remaining_items,
+                    };
+                    return Ok(TaskDrive::Continue);
+                }
+                return Ok(TaskDrive::Finished);
+            }
             let explicit_targets: Vec<PeerId> = opts
                 .targets
                 .iter()

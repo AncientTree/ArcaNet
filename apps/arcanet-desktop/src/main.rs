@@ -730,6 +730,12 @@ fn bootstrap_host(addr: &str) -> String {
     addr.to_string()
 }
 
+#[derive(Clone)]
+struct UploadFileEntry {
+    path: String,
+    input: Entity<InputState>,
+}
+
 struct DesktopApp {
     config: Config,
     config_path: PathBuf,
@@ -744,7 +750,7 @@ struct DesktopApp {
     // Download / upload forms
     download_alias: Entity<InputState>,
     download_output: Entity<InputState>,
-    upload_files: Vec<String>,
+    upload_files: Vec<UploadFileEntry>,
     upload_title: Entity<InputState>,
     upload_author: Entity<InputState>,
     import_pack: Entity<InputState>,
@@ -1253,7 +1259,7 @@ impl DesktopApp {
         self.submit_api_task("下载", "/api/v1/tasks/download", body, cx);
     }
 
-    fn choose_upload_files(&mut self, cx: &mut Context<Self>) {
+    fn choose_upload_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = pick_files_dialog();
         if picked.is_empty() {
             return;
@@ -1261,8 +1267,10 @@ impl DesktopApp {
         let mut added = 0usize;
         for path in picked {
             let text = path.display().to_string();
-            if !text.is_empty() && !self.upload_files.contains(&text) {
-                self.upload_files.push(text);
+            if !text.is_empty() && !self.upload_files.iter().any(|e| e.path == text) {
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(text.clone()));
+                self.upload_files
+                    .push(UploadFileEntry { path: text, input });
                 added += 1;
             }
         }
@@ -1281,8 +1289,13 @@ impl DesktopApp {
         cx.notify();
     }
 
-    fn start_upload(&mut self, cx: &mut Context<Self>) {
-        if self.upload_files.is_empty() {
+    fn start_upload(&mut self, local_only: bool, cx: &mut Context<Self>) {
+        let files: Vec<String> = self
+            .upload_files
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        if files.is_empty() {
             self.append_log("请先点击“选择文件…”添加要上传的文件（支持多选）。");
             cx.notify();
             return;
@@ -1290,11 +1303,13 @@ impl DesktopApp {
         let title = self.upload_title.read(cx).value().trim().to_string();
         let author = self.upload_author.read(cx).value().trim().to_string();
         let body = serde_json::json!({
-            "files": &self.upload_files,
+            "files": files,
             "title": if title.is_empty() { serde_json::Value::Null } else { serde_json::json!(title) },
             "author": author,
+            "local_only": local_only,
         });
-        self.submit_api_task("上传", "/api/v1/tasks/upload", body, cx);
+        let label = if local_only { "本地导入" } else { "上传" };
+        self.submit_api_task(label, "/api/v1/tasks/upload", body, cx);
     }
 
     fn start_import(&mut self, share: bool, cx: &mut Context<Self>) {
@@ -2201,7 +2216,8 @@ impl DesktopApp {
         let busy = self.busy;
         let selected_files = self.upload_files.clone();
         let mut file_rows: Vec<AnyElement> = Vec::new();
-        for (idx, path) in selected_files.iter().enumerate() {
+        for (idx, entry) in selected_files.iter().enumerate() {
+            let path_copy = entry.path.clone();
             file_rows.push(
                 h_flex()
                     .w_full()
@@ -2213,7 +2229,23 @@ impl DesktopApp {
                     .rounded(radius)
                     .border_1()
                     .border_color(border)
-                    .child(div().flex_1().min_w_0().text_sm().child(path.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&entry.input).readonly(true)),
+                    )
+                    .child(
+                        Button::new(("copy-upload-file", idx))
+                            .label("复制路径")
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
+                                this.append_log(&format!("已复制文件路径: {}", path_copy));
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         Button::new(("remove-upload-file", idx))
                             .label("×")
@@ -2257,7 +2289,7 @@ impl DesktopApp {
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child("上传会把每个文件按 Canonical 编码分片，分散到本机与已连接的存储节点（至少 4 个节点），并自动发布加密 Manifest。点击“选择文件…”可一次选择多个文件，任务会逐个上传；目标节点来自设置中的 tasks.upload_targets，留空时使用当前在线节点。"),
+                    .child("上传并分发会把每个文件按 Canonical 编码分片，分散到本机与已连接的存储节点（至少 4 个节点），并自动发布加密 Manifest；仅导入到本机则把全部分片与 Manifest 存入本机 Vault/书目，不需要其他节点在线。点击“选择文件…”可一次选择多个文件，任务会逐个处理；文件路径可选中复制，也可点击“复制路径”。"),
             )
             .child(div().text_sm().child("本地文件（可多选）"))
             .child(
@@ -2269,7 +2301,9 @@ impl DesktopApp {
                             .label("选择文件…（可多选）")
                             .outline()
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.choose_upload_files(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_upload_files(window, cx)
+                            })),
                     )
                     .when(!selected_files.is_empty(), |el| {
                         el.child(
@@ -2285,16 +2319,43 @@ impl DesktopApp {
                     }),
             )
             .child(files_section)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("文件路径支持鼠标选中并复制（也可点“复制路径”），可把文件名中间的标题部分复制后粘贴到下方标题框。"),
+            )
             .child(div().text_sm().child("标题（仅单文件生效）"))
             .child(Input::new(&self.upload_title))
             .child(div().text_sm().child("作者（多文件时应用于全部）"))
             .child(Input::new(&self.upload_author))
             .child(
-                Button::new("do-upload")
-                    .label(if busy { "执行中…" } else { "上传并分发" })
-                    .primary()
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.start_upload(cx))),
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("do-upload")
+                            .label(if busy {
+                                "执行中…"
+                            } else {
+                                "上传并分发（需 4 个存储节点）"
+                            })
+                            .primary()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_upload(false, cx))),
+                    )
+                    .child(
+                        Button::new("do-import-files-local")
+                            .label(if busy {
+                                "执行中…"
+                            } else {
+                                "仅导入到本机（不分发）"
+                            })
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_upload(true, cx))),
+                    ),
             )
             .child(div().h(px(1.)).w_full().bg(cx.theme().border).my_2())
             .child(div().text_lg().font_semibold().child("导入 ATor / Anna's Archive 数据包"))

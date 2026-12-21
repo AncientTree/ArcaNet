@@ -272,6 +272,9 @@ struct UploadRequest {
     title: Option<String>,
     #[serde(default)]
     author: Option<String>,
+    /// true: store locally only (single node, no network distribution).
+    #[serde(default)]
+    local_only: bool,
 }
 
 async fn task_upload(
@@ -339,6 +342,7 @@ async fn task_upload(
             manifest_out: None,
             manifest_store_dir: Some(config.manifest_dir()),
             targets: targets.clone(),
+            local_only: req.local_only,
         });
     }
     let task = if items.len() == 1 {

@@ -156,7 +156,7 @@ macOS 使用同一份代码构建（Xcode Command Line Tools + Rust），`script
 - **Dashboard**：本地书目/Vault 用量/元数据完整度/加密 Manifest 统计；节点运行状态（GUI 托管 / 附着 CLI）、PeerId（可复制）、实时已连接中继/普通 peer 与 RTT、存储节点 N/4 提示；启动/停止节点与刷新状态
 - **本地书目**：展示书名、作者、读秀 SS 号、大小、MD5，支持按书名/作者/MD5/duxiu_ssid/book_id 实时过滤
 - **获取 / 下载**：输入 `md5:<32hex>` 或 manifest 路径，输出路径可留空（默认 `<data_dir>/downloads/`）
-- **上传 / 分享**：用“选择文件…”按钮通过系统文件选择器选择文件（支持多选，逐个上传；目标节点来自 `tasks.upload_targets`，需要本机 + 3 个在线普通 peer 共 4 个存储节点）；**导入 ATor/Anna's Archive 数据包**支持两种方式：“仅导入到本地（不分发）”单节点即可执行，写入本地 Vault + 书目并公告本地分片/加密 Manifest（运行中的 GUI 节点会响应其他 peer 的分片与 Manifest 请求）；“导入并分发到网络”在导入后额外执行 Rebalance（要求 4 个存储节点）。支持可选 metadata 路径恢复标题/作者/duxiu_ssid
+- **上传 / 分享**：用“选择文件…”按钮通过系统文件选择器选择文件（支持多选，逐个处理；已选路径是可选中复制的只读输入框，也可点“复制路径”）。对任意文件提供两种操作：“上传并分发（需 4 个存储节点）”按 Canonical 编码分散到本机与在线普通 peer 并发布加密 Manifest；“仅导入到本机（不分发）”单节点即可把全部分片与 Manifest 存入本机 Vault/书目并公告本地 provider，无需其他节点在线。另有 **导入 ATor/Anna's Archive 数据包**（可选 metadata 路径恢复标题/作者/duxiu_ssid，同样支持仅本地导入或导入后 Rebalance 分发）
 - **网络维护**：Rebalance 预览 / 执行（配合 Rebalance 复制加密 Manifest；中继不存储数据）
 - **设置**：编辑并保存 `config.toml` 中的数据目录、存储配额（≥1 GiB）、网络模式/端口、志愿者署名（开关 + 当前状态文字）、界面语言与日志级别；**引导地址（Multiaddr）与上传目标（PeerId）使用标签输入**：输入后下方出现“待添加”候选，按 Enter 或点击“添加”即录入为标签（支持粘贴多个逗号/换行分隔项），可点击 × 删除；保存时自动写成 TOML 数组，无需手输逗号/引号。修改数据目录/端口/引导地址后需重启节点生效
 - **诊断 / 日志**：显示配置与数据目录，通过 daemon API 获取诊断 JSON 到日志区

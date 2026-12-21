@@ -885,6 +885,7 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                 manifest_out: args.manifest_out,
                 manifest_store_dir: Some(net.manifest_dir),
                 targets,
+                local_only: false,
             });
             arcanet_p2p::run_peer_node(
                 keypair,
