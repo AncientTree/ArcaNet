@@ -1,0 +1,8 @@
+target
+.git
+.gitignore
+dist
+docs
+*.log
+.env
+arcanet-data

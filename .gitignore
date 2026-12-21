@@ -1,3 +1,4 @@
 /target
 /arcanet-data
 /dist
+/.env

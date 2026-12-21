@@ -1,0 +1,31 @@
+# ArcaNet 公网中继节点（relay）Docker Compose 配置
+#
+# 用法（在仓库根目录）：
+#   echo "PUBLIC_IP=<你的服务器公网IP>" > .env
+#   docker compose up -d --build
+#   docker compose logs -f
+#
+# 说明：
+# - 使用 host 网络模式，容器直接监听宿主机 UDP/TCP 61216（Linux 推荐，避免 Docker NAT 影响 QUIC）。
+#   阿里云安全组需要放行入方向 TCP 61216 与 UDP 61216。
+# - relay 只保存 identity.key 与 seen_peers.json（持久化在命名卷 arcanet-relay-data），不存储书籍数据。
+# - 修改 PUBLIC_IP 或端口后执行 docker compose up -d 重启生效；身份（PeerId）保持不变。
+services:
+  relay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: arcanet-relay:local
+    container_name: arcanet-relay
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      PUBLIC_IP: ${PUBLIC_IP:?请在 .env 中设置 PUBLIC_IP=<服务器公网IP>}
+      ARCANET_PORT: ${ARCANET_PORT:-61216}
+      RUST_LOG: ${RUST_LOG:-info}
+      NO_COLOR: "1"
+    volumes:
+      - arcanet-relay-data:/data
+
+volumes:
+  arcanet-relay-data:
