@@ -17,6 +17,7 @@ M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不�
 - 上传/分享页对任意选中的本机文件新增“仅导入到本机（不分发）”按钮（`UploadOptions.local_only` / API `local_only: true`）：全部分片与 Manifest 写入本机 Vault/书目并加入 provider 公告队列，单节点可用，不再要求 4 个在线存储节点；标题/作者输入对单文件本地导入同样生效
 - 已选文件路径改为只读 `Input`（可鼠标选中/键盘复制任意子串）并增加“复制路径”按钮，方便从文件名中间复制标题；修复 Windows 文件/文件夹选择器在 GPUI UI 线程重入导致闪退的问题（改用独立 STA 线程）
 - `download --output` 支持传入目录：自动按书目标题（脱敏）+ 推断后缀生成文件名；后缀优先取元数据原始 filepath 扩展名，其次按内容魔数识别（PDF/DjVu/EPUB/ZIP/CBZ、图片、文本等），无后缀路径补全后缀，默认 `.bin` 在可识别时自动改为正确扩展名
+- 桌面端本地书目改用普通可滚动列表（修复虚拟列表在数据刷新后表头显示 `2/2` 但表格空白的问题），新增“格式”列（由来源 filepath 扩展名或标题扩展名推断 PDF/EPUB/TXT 等）；上传元数据记录原始文件路径来源以便推断格式
 - 新增 `scripts/package-macos.sh`：编译 `arcanet-node` + `arcanet-desktop`，组装 `ArcaNet.app`（Info.plist、同目录双二进制、可选 ad-hoc 签名）并输出 `.app.tar.gz`、节点 `.tar.gz` 与 `SHA256SUMS.txt`；`scripts/package.sh` 遇到 Darwin 会提示改用新脚本
 - README 补充 macOS 构建、运行、Gatekeeper 去隔离、默认路径、防火墙与打包说明
 

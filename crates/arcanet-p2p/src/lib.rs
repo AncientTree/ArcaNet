@@ -1539,6 +1539,7 @@ fn drive_task(
             if opts.local_only {
                 let file_data = fs::read(&opts.file)
                     .with_context(|| format!("读取待导入文件失败: {}", opts.file.display()))?;
+                let file_size = file_data.len() as u64;
                 let encoded = encode_book(&file_data)?;
                 drop(file_data);
                 let metadata = BookMetadata {
@@ -1547,7 +1548,13 @@ fn drive_task(
                     md5: Some(encoded.md5.clone()),
                     sha256: Some(encoded.sha256.clone()),
                     duxiu_ssid: None,
-                    sources: Vec::new(),
+                    sources: vec![arcanet_core::SourceRef {
+                        source: "local_upload".to_string(),
+                        aacid: None,
+                        filepath: Some(opts.file.display().to_string()),
+                        md5: Some(encoded.md5.clone()),
+                        filesize: Some(file_size),
+                    }],
                 };
                 let envelope = ManifestEnvelope::new(encoded.manifest, metadata)?;
                 let sealed = seal_manifest_blob(&envelope)?;
@@ -1665,6 +1672,7 @@ fn drive_task(
 
             let file_data = fs::read(&opts.file)
                 .with_context(|| format!("读取待上传文件失败: {}", opts.file.display()))?;
+            let file_size = file_data.len() as u64;
             let encoded = encode_book(&file_data)?;
             let metadata = BookMetadata {
                 title: opts.title.clone(),
@@ -1672,7 +1680,13 @@ fn drive_task(
                 md5: Some(encoded.md5.clone()),
                 sha256: Some(encoded.sha256.clone()),
                 duxiu_ssid: None,
-                sources: Vec::new(),
+                sources: vec![arcanet_core::SourceRef {
+                    source: "local_upload".to_string(),
+                    aacid: None,
+                    filepath: Some(opts.file.display().to_string()),
+                    md5: Some(encoded.md5.clone()),
+                    filesize: Some(file_size),
+                }],
             };
             drop(file_data);
 

@@ -7,7 +7,6 @@ use std::{
     cell::{Cell, RefCell},
     io::{Read, Write},
     net::TcpStream,
-    ops::Range,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     rc::Rc,
@@ -15,15 +14,14 @@ use std::{
 };
 
 use arcanet_config::{Config, NodeMode};
-use arcanet_core::ManifestEnvelope;
+use arcanet_core::{BookMetadata, ManifestEnvelope};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
-    scroll::{ScrollableElement, ScrollbarAxis},
+    scroll::ScrollableElement,
     switch::Switch,
-    v_flex, v_virtual_list, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
-    VirtualListScrollHandle, WindowExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::TaskExt as _;
@@ -35,10 +33,51 @@ const ROW_HEIGHT: Pixels = px(32.);
 struct BookRow {
     title: String,
     author: String,
+    format: String,
     size: u64,
     md5: String,
     duxiu_ssid: String,
     book_id: String,
+}
+
+const KNOWN_FORMAT_EXTS: &[&str] = &[
+    "pdf", "epub", "txt", "djvu", "mobi", "azw3", "azw", "zip", "rar", "7z", "cbz", "cbr", "cfb",
+    "doc", "docx", "rtf", "html", "htm", "xml", "jpg", "jpeg", "png", "gif", "bin",
+];
+
+fn plausible_format_ext(ext: &str) -> Option<String> {
+    let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(ext)
+    } else {
+        None
+    }
+}
+
+fn infer_book_format(metadata: &BookMetadata) -> String {
+    for source in &metadata.sources {
+        if let Some(filepath) = &source.filepath {
+            if let Some(ext) = Path::new(filepath)
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(plausible_format_ext)
+            {
+                if ext != "bin" {
+                    return ext.to_ascii_uppercase();
+                }
+            }
+        }
+    }
+    if let Some(ext) = Path::new(metadata.title.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(plausible_format_ext)
+    {
+        if KNOWN_FORMAT_EXTS.contains(&ext.as_str()) && ext != "bin" {
+            return ext.to_ascii_uppercase();
+        }
+    }
+    "未知".to_string()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,9 +164,11 @@ fn load_books(config: &Config) -> Vec<BookRow> {
             continue;
         };
         if let Ok(env) = ManifestEnvelope::from_json(&text) {
+            let format = infer_book_format(&env.metadata);
             rows.push(BookRow {
                 title: env.metadata.title,
                 author: env.metadata.author,
+                format,
                 size: env.core.original_size,
                 md5: env.metadata.md5.unwrap_or_default(),
                 duxiu_ssid: env.metadata.duxiu_ssid.unwrap_or_default(),
@@ -745,9 +786,6 @@ struct DesktopApp {
     input_state: Entity<InputState>,
     all_books: Rc<Vec<BookRow>>,
     rows: Rc<Vec<BookRow>>,
-    item_sizes: Rc<Vec<Size<Pixels>>>,
-    scroll_handle: VirtualListScrollHandle,
-    visible_range: Range<usize>,
     // Download / upload forms
     download_alias: Entity<InputState>,
     download_output: Entity<InputState>,
@@ -810,7 +848,6 @@ impl DesktopApp {
         let (config, config_path) = load_config();
         let all_books = Rc::new(load_books(&config));
         let rows = Rc::new(filter_books(&all_books, ""));
-        let item_sizes = Rc::new(vec![size(px(1000.), ROW_HEIGHT); rows.len()]);
         let input_state = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索书名 / 作者 / md5 / duxiu / book_id")
         });
@@ -870,9 +907,6 @@ impl DesktopApp {
                 if matches!(ev, InputEvent::Change) {
                     let query = input_state.read(cx).value();
                     this.rows = Rc::new(filter_books(&all_books, query.as_str()));
-                    this.item_sizes = Rc::new(vec![size(px(1000.), ROW_HEIGHT); this.rows.len()]);
-                    this.visible_range = 0..0;
-                    this.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
             }
@@ -922,9 +956,6 @@ impl DesktopApp {
             input_state,
             all_books,
             rows,
-            item_sizes,
-            scroll_handle: VirtualListScrollHandle::new(),
-            visible_range: 0..0,
             download_alias,
             download_output,
             upload_files: Vec::new(),
@@ -992,9 +1023,6 @@ impl DesktopApp {
         self.dashboard = compute_dashboard(&self.config, &self.all_books);
         let query = self.input_state.read(cx).value();
         self.rows = Rc::new(filter_books(&self.all_books, query.as_str()));
-        self.item_sizes = Rc::new(vec![size(px(1000.), ROW_HEIGHT); self.rows.len()]);
-        self.visible_range = 0..0;
-        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
     }
 
     fn apply_daemon_status(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
@@ -2004,10 +2032,95 @@ impl DesktopApp {
     fn render_library(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let row_count = self.rows.len();
         let total = self.all_books.len();
-        let scroll_handle = self.scroll_handle.clone();
         let muted_color = cx.theme().muted_foreground;
         let border_color = cx.theme().border;
         let radius = cx.theme().radius_lg;
+        let rows = self.rows.clone();
+        let mut row_elements: Vec<AnyElement> = Vec::new();
+        for (ix, row) in rows.iter().enumerate() {
+            let md5_to_copy = row.md5.clone();
+            row_elements.push(
+                h_flex()
+                    .w_full()
+                    .h(ROW_HEIGHT)
+                    .px_2()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border_color)
+                    .child(
+                        div()
+                            .w(px(300.))
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(row.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(150.))
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(row.author.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .child(row.format.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(84.))
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted_color)
+                            .child(row.duxiu_ssid.clone()),
+                    )
+                    .child(div().w(px(80.)).text_sm().child(format_size(row.size)))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted_color)
+                                    .child(row.md5.clone()),
+                            )
+                            .child(
+                                Button::new(("copy-md5", ix))
+                                    .label("复制")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if md5_to_copy.is_empty() {
+                                            this.append_log("该条目没有 MD5");
+                                        } else {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                md5_to_copy.clone(),
+                                            ));
+                                            this.append_log(&format!(
+                                                "已复制 MD5: {}",
+                                                md5_to_copy
+                                            ));
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
         v_flex()
             .flex_1()
             .min_h_0()
@@ -2052,6 +2165,7 @@ impl DesktopApp {
                     .text_color(muted_color)
                     .child(div().w(px(300.)).child("书名"))
                     .child(div().w(px(150.)).child("作者"))
+                    .child(div().w(px(64.)).child("格式"))
                     .child(div().w(px(84.)).child("读秀 SS"))
                     .child(div().w(px(80.)).child("大小"))
                     .child(div().flex_1().child("MD5")),
@@ -2069,106 +2183,14 @@ impl DesktopApp {
                     })
                     .when(row_count > 0, |el| {
                         el.child(
-                            v_virtual_list(
-                                cx.entity(),
-                                "library-rows",
-                                self.item_sizes.clone(),
-                                move |view, visible_range, _, cx| {
-                                    view.visible_range = visible_range.clone();
-                                    visible_range
-                                        .filter_map(|ix| {
-                                            let row = view.rows.get(ix)?.clone();
-                                            let md5_to_copy = row.md5.clone();
-                                            Some(
-                                                h_flex()
-                                                    .w_full()
-                                                    .h(ROW_HEIGHT)
-                                                    .px_2()
-                                                    .gap_3()
-                                                    .items_center()
-                                                    .border_b_1()
-                                                    .border_color(border_color)
-                                                    .child(
-                                                        div()
-                                                            .w(px(300.))
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_sm()
-                                                            .child(row.title),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .w(px(150.))
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_sm()
-                                                            .child(row.author),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .w(px(84.))
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_xs()
-                                                            .text_color(muted_color)
-                                                            .child(row.duxiu_ssid),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .w(px(80.))
-                                                            .text_sm()
-                                                            .child(format_size(row.size)),
-                                                    )
-                                                    .child(
-                                                        h_flex()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .items_center()
-                                                            .gap_1()
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .truncate()
-                                                                    .text_xs()
-                                                                    .text_color(muted_color)
-                                                                    .child(row.md5),
-                                                            )
-                                                            .child(
-                                                                Button::new(("copy-md5", ix))
-                                                                    .label("复制")
-                                                                    .xsmall()
-                                                                    .ghost()
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            if md5_to_copy.is_empty() {
-                                                                                this.append_log("该条目没有 MD5");
-                                                                            } else {
-                                                                                cx.write_to_clipboard(
-                                                                                    ClipboardItem::new_string(
-                                                                                        md5_to_copy.clone(),
-                                                                                    ),
-                                                                                );
-                                                                                this.append_log(&format!(
-                                                                                    "已复制 MD5: {}",
-                                                                                    md5_to_copy
-                                                                                ));
-                                                                            }
-                                                                            cx.notify();
-                                                                        },
-                                                                    )),
-                                                            ),
-                                                    ),
-                                            )
-                                        })
-                                        .collect()
-                                },
-                            )
-                            .track_scroll(&scroll_handle)
-                            .size_full(),
+                            v_flex()
+                                .id("library-list")
+                                .size_full()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .children(row_elements),
                         )
-                    })
-                    .scrollbar(&scroll_handle, ScrollbarAxis::Vertical),
+                    }),
             )
             .into_any_element()
     }
