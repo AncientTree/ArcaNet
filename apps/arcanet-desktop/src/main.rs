@@ -3,6 +3,12 @@
 
 extern crate gpui_kit as gpui;
 
+mod autostart;
+mod memory;
+mod platform_window;
+mod single_instance;
+mod tray;
+
 use std::{
     cell::{Cell, RefCell},
     io::{Read, Write},
@@ -10,6 +16,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     rc::Rc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -25,7 +35,6 @@ use gpui_kit::component::{
     v_flex, ActiveTheme as _, Icon, Sizable as _, StyledExt as _, Theme, ThemeMode, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::TaskExt as _;
 use gpui_kit::*;
 
 const ROW_HEIGHT: Pixels = px(32.);
@@ -394,6 +403,34 @@ fn load_config() -> (Config, PathBuf) {
         .unwrap_or_else(|_| (Config::default(), arcanet_config::default_config_path()))
 }
 
+/// Load the desktop config. For `--minimized` launches (including login
+/// autostart) or when the CWD is the Windows system directory, a relative data
+/// directory is resolved against the executable directory so it can never land
+/// in System32. A normal manual launch keeps the historical CWD-relative rule.
+fn load_desktop_config(minimized: bool) -> (Config, PathBuf) {
+    let (mut config, path) = load_config();
+    let cwd_is_system_dir = std::env::current_dir()
+        .map(|dir| {
+            let normalized = dir
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            cfg!(windows)
+                && (normalized.contains("\\windows\\system32") || normalized.ends_with("\\windows"))
+        })
+        .unwrap_or(true);
+    if config.identity.data_dir.is_relative() && (minimized || cwd_is_system_dir) {
+        let base = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        config.identity.data_dir = base.join(&config.identity.data_dir);
+    }
+    (config, path)
+}
+
 fn filter_books(all: &[BookRow], query: &str) -> Vec<BookRow> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -608,6 +645,73 @@ struct DaemonView {
     online_relays: usize,
     current_task: Option<String>,
     last_result: Option<String>,
+}
+
+enum AppEvent {
+    ShowWindow,
+    Quit,
+    Memory(memory::MemorySample),
+    NodeStarted {
+        owned: bool,
+        child: Option<Child>,
+        pid: u32,
+        body: Option<String>,
+        error: Option<String>,
+    },
+}
+
+#[derive(Clone)]
+struct Shared {
+    config_path: PathBuf,
+    config: Rc<RefCell<Config>>,
+    api_addr: Rc<RefCell<String>>,
+    node_child: Rc<RefCell<Option<Child>>>,
+    node_owned: Rc<Cell<bool>>,
+    node_starting: Rc<Cell<bool>>,
+    node_pid: Arc<AtomicU32>,
+    close_to_tray: Rc<Cell<bool>>,
+    window_hidden: Rc<Cell<bool>>,
+    quitting: Rc<Cell<bool>>,
+    tray: Rc<RefCell<Option<tray::TrayHandle>>>,
+    status: Arc<Mutex<tray::TrayStatus>>,
+    memory: Rc<Cell<Option<memory::MemorySample>>>,
+    window_handle: Rc<RefCell<Option<AnyWindowHandle>>>,
+    window_opening: Rc<Cell<bool>>,
+    view: Rc<RefCell<Option<Entity<DesktopApp>>>>,
+    cmd_tx: mpsc::Sender<AppEvent>,
+    _instance_guard: Rc<single_instance::InstanceGuard>,
+}
+
+impl Shared {
+    fn new(
+        config: Config,
+        config_path: PathBuf,
+        cmd_tx: mpsc::Sender<AppEvent>,
+        instance_guard: single_instance::InstanceGuard,
+    ) -> Self {
+        let api_addr = api_connect_addr(&config.api.bind);
+        let close_to_tray = config.ui.close_to_tray;
+        Self {
+            config_path,
+            config: Rc::new(RefCell::new(config)),
+            api_addr: Rc::new(RefCell::new(api_addr)),
+            node_child: Rc::new(RefCell::new(None)),
+            node_owned: Rc::new(Cell::new(false)),
+            node_starting: Rc::new(Cell::new(false)),
+            node_pid: Arc::new(AtomicU32::new(0)),
+            close_to_tray: Rc::new(Cell::new(close_to_tray)),
+            window_hidden: Rc::new(Cell::new(false)),
+            quitting: Rc::new(Cell::new(false)),
+            tray: Rc::new(RefCell::new(None)),
+            status: Arc::new(Mutex::new(tray::TrayStatus::default())),
+            memory: Rc::new(Cell::new(None)),
+            window_handle: Rc::new(RefCell::new(None)),
+            window_opening: Rc::new(Cell::new(false)),
+            view: Rc::new(RefCell::new(None)),
+            cmd_tx,
+            _instance_guard: Rc::new(instance_guard),
+        }
+    }
 }
 
 fn normalize_download_alias(input: &str) -> String {
@@ -1074,14 +1178,17 @@ struct DesktopApp {
     cfg_language: String,
     cfg_log_level: String,
     cfg_theme: String,
+    cfg_auto_start: Rc<Cell<bool>>,
+    cfg_close_to_tray: Rc<Cell<bool>>,
     consent: Rc<Cell<bool>>,
+    shared: Shared,
     // Runtime state
     dashboard: DashboardStats,
     daemon: DaemonView,
     api_addr: String,
     node_child: Rc<RefCell<Option<Child>>>,
-    node_owned: bool,
-    node_starting: bool,
+    node_owned: Rc<Cell<bool>>,
+    node_starting: Rc<Cell<bool>>,
     refreshing: bool,
     last_result_seen: Option<String>,
     last_result_seen_seq: u64,
@@ -1112,8 +1219,11 @@ impl Drop for DesktopApp {
 }
 
 impl DesktopApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (config, config_path) = load_config();
+    fn new(window: &mut Window, cx: &mut Context<Self>, shared: Shared) -> Self {
+        let (config, config_path) = {
+            let config = shared.config.borrow().clone();
+            (config, shared.config_path.clone())
+        };
         apply_app_theme(theme_mode_for(&config.ui.theme), Some(window), cx);
         let all_books = Rc::new(load_books(&config));
         let rows = Rc::new(filter_books(&all_books, ""));
@@ -1216,6 +1326,29 @@ impl DesktopApp {
         let api_bind = config.api.bind.clone();
         let initial_bootstraps = config.network.bootstraps.clone();
         let initial_targets = config.tasks.upload_targets.clone();
+        let initial_auto_start = config.system.auto_start;
+        let initial_close_to_tray = config.ui.close_to_tray;
+        let initial_status = shared
+            .status
+            .lock()
+            .map(|status| status.clone())
+            .unwrap_or_default();
+        let initial_daemon = DaemonView {
+            api_online: initial_status.online,
+            running: initial_status.online,
+            online_peers: initial_status.online_peers,
+            ..Default::default()
+        };
+        let close_shared = shared.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            if close_shared.close_to_tray.get() {
+                platform_window::hide_window(window, cx);
+                close_shared.window_hidden.set(true);
+                false
+            } else {
+                true
+            }
+        });
         let mut app = Self {
             consent: Rc::new(Cell::new(config.volunteer.consent_attribution)),
             config,
@@ -1246,12 +1379,15 @@ impl DesktopApp {
             cfg_language: initial_language,
             cfg_log_level: initial_log_level,
             cfg_theme: initial_theme,
+            cfg_auto_start: Rc::new(Cell::new(initial_auto_start)),
+            cfg_close_to_tray: Rc::new(Cell::new(initial_close_to_tray)),
+            shared: shared.clone(),
             dashboard,
-            daemon: DaemonView::default(),
+            daemon: initial_daemon,
             api_addr: api_connect_addr(&api_bind),
-            node_child: Rc::new(RefCell::new(None)),
-            node_owned: false,
-            node_starting: false,
+            node_child: shared.node_child.clone(),
+            node_owned: shared.node_owned.clone(),
+            node_starting: shared.node_starting.clone(),
             refreshing: false,
             last_result_seen: None,
             last_result_seen_seq: 0,
@@ -1378,14 +1514,14 @@ impl DesktopApp {
                 self.daemon = DaemonView::default();
             }
         }
-        self.busy = self.daemon.current_task.is_some() || self.node_starting;
+        self.busy = self.daemon.current_task.is_some() || self.node_starting.get();
         self.task_label = self
             .daemon
             .current_task
             .as_deref()
             .map(redact_text)
             .unwrap_or_else(|| {
-                if self.node_starting {
+                if self.node_starting.get() {
                     "启动节点".into()
                 } else {
                     String::new()
@@ -1396,7 +1532,15 @@ impl DesktopApp {
     fn start_status_poll(&mut self, cx: &mut Context<Self>) {
         let addr = self.api_addr.clone();
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let hidden = this
+                .update(cx, |app, _| app.shared.window_hidden.get())
+                .unwrap_or(false);
+            let interval = if hidden {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(1)
+            };
+            cx.background_executor().timer(interval).await;
             let target = addr.clone();
             let result = cx
                 .background_executor()
@@ -1406,7 +1550,9 @@ impl DesktopApp {
                 .update(cx, |app, cx| {
                     app.refreshing = false;
                     app.apply_daemon_status(result, cx);
-                    cx.notify();
+                    if !app.shared.window_hidden.get() {
+                        cx.notify();
+                    }
                 })
                 .is_ok();
             if !alive {
@@ -1417,10 +1563,10 @@ impl DesktopApp {
     }
 
     fn ensure_node_started(&mut self, cx: &mut Context<Self>) {
-        if self.node_starting || self.daemon.running {
+        if self.node_starting.get() || self.daemon.running || self.node_child.borrow().is_some() {
             return;
         }
-        self.node_starting = true;
+        self.node_starting.set(true);
         self.busy = true;
         cx.notify();
         let addr = self.api_addr.clone();
@@ -1458,11 +1604,14 @@ impl DesktopApp {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
-                app.node_starting = false;
+                app.node_starting.set(false);
                 match result {
                     Ok((owned, child, body)) => {
-                        app.node_owned = owned;
+                        app.node_owned.set(owned);
                         if let Some(child) = child {
+                            app.shared
+                                .node_pid
+                                .store(child.id(), std::sync::atomic::Ordering::Relaxed);
                             *app.node_child.borrow_mut() = Some(child);
                         }
                         if owned {
@@ -1473,7 +1622,7 @@ impl DesktopApp {
                         app.apply_daemon_status(Ok(body), cx);
                     }
                     Err(e) => {
-                        app.node_owned = false;
+                        app.node_owned.set(false);
                         app.append_log(&format!("节点启动失败: {e}"));
                         app.busy = false;
                     }
@@ -1485,7 +1634,7 @@ impl DesktopApp {
     }
 
     fn stop_node(&mut self, cx: &mut Context<Self>) {
-        if !self.node_owned {
+        if !self.node_owned.get() {
             self.append_log("当前节点不是 GUI 启动的（CLI 节点），请在对应终端停止");
             cx.notify();
             return;
@@ -1494,7 +1643,10 @@ impl DesktopApp {
         if stopped {
             self.append_log("常驻节点已停止");
         }
-        self.node_owned = false;
+        self.node_owned.set(false);
+        self.shared
+            .node_pid
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         self.daemon.running = false;
         self.daemon.api_online = false;
         self.busy = false;
@@ -1834,6 +1986,8 @@ impl DesktopApp {
         let language = self.cfg_language.clone();
         let log_level = self.cfg_log_level.clone();
         let theme_setting = self.cfg_theme.clone();
+        let auto_start = self.cfg_auto_start.get();
+        let close_to_tray = self.cfg_close_to_tray.get();
 
         let port: u16 = match port_raw.parse() {
             Ok(port) => port,
@@ -1854,7 +2008,17 @@ impl DesktopApp {
             }
         };
         let mut next = self.config.clone();
-        next.identity.data_dir = PathBuf::from(data_dir);
+        let data_dir_path = PathBuf::from(data_dir);
+        next.identity.data_dir = if data_dir_path.is_relative() {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(|dir| dir.join(&data_dir_path))
+                .unwrap_or(data_dir_path)
+        } else {
+            data_dir_path
+        };
         next.network.quota_bytes = (quota_gb * 1024.0 * 1024.0 * 1024.0).round() as u64;
         next.network.mode = mode;
         next.network.port = port;
@@ -1865,18 +2029,37 @@ impl DesktopApp {
         next.volunteer.consent_attribution = self.consent.get();
         next.ui.language = language;
         next.ui.theme = theme_setting.clone();
+        next.ui.close_to_tray = close_to_tray;
+        next.system.auto_start = auto_start;
         next.log.level = log_level;
+        let auto_start_changed = next.system.auto_start != self.config.system.auto_start;
         match next.save(&self.config_path) {
             Ok(()) => {
                 let msg = format!(
                     "配置已保存：{}（修改数据目录/端口/引导地址后，请停止并重新启动节点生效）",
                     self.config_path.display()
                 );
-                self.config = next;
+                let autostart_result = if auto_start || auto_start_changed {
+                    autostart::sync(auto_start)
+                } else {
+                    Ok(())
+                };
+                let tray_available = self.shared.tray.borrow().is_some();
+                self.config = next.clone();
+                self.shared
+                    .close_to_tray
+                    .set(close_to_tray && tray_available);
+                self.shared.config.replace(next);
                 apply_app_theme(theme_mode_for(&theme_setting), Some(window), cx);
                 self.reload_books(cx);
                 self.log.clear();
                 self.append_log(&msg);
+                if close_to_tray && !tray_available {
+                    self.append_log("警告：当前系统托盘不可用，关闭窗口不会隐藏到托盘");
+                }
+                if let Err(e) = autostart_result {
+                    self.append_log(&e);
+                }
             }
             Err(e) => {
                 self.append_log(&format!("保存配置失败：{e}"));
@@ -1963,8 +2146,8 @@ impl DesktopApp {
         let radius = cx.theme().radius_lg;
         let stats = self.dashboard.clone();
         let daemon = self.daemon.clone();
-        let node_owned = self.node_owned;
-        let node_starting = self.node_starting;
+        let node_owned = self.node_owned.get();
+        let node_starting = self.node_starting.get();
         let refreshing = self.refreshing;
         let mode = self.config.network.mode.to_string();
         let port = self.config.network.port;
@@ -3377,6 +3560,8 @@ impl DesktopApp {
         let radius = cx.theme().radius_lg;
         let config_path = redact_path(&self.config_path);
         let consent_on = self.consent.get();
+        let auto_start_on = self.cfg_auto_start.get();
+        let close_to_tray_on = self.cfg_close_to_tray.get();
         let bootstrap_draft_text = self.bootstrap_draft.read(cx).value().trim().to_string();
         let target_draft_text = self.target_draft.read(cx).value().trim().to_string();
         let is_dark = cx.theme().is_dark();
@@ -3580,6 +3765,57 @@ impl DesktopApp {
                                 &self.cfg_quota_gb,
                                 is_dark,
                             )),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_4()
+                            .gap_3()
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(div().text_lg().font_semibold().child("系统与托盘"))
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child({
+                                        let auto_state = self.cfg_auto_start.clone();
+                                        Switch::new("cfg-auto-start")
+                                            .checked(auto_start_on)
+                                            .label("开机自动启动")
+                                            .on_change(move |checked, _window, cx| {
+                                                auto_state.set(*checked);
+                                                cx.refresh_windows();
+                                            })
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("开启后随系统启动并静默驻留托盘，不弹出主界面（保存配置后生效）"),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child({
+                                        let tray_state = self.cfg_close_to_tray.clone();
+                                        Switch::new("cfg-close-to-tray")
+                                            .checked(close_to_tray_on)
+                                            .label("关闭窗口时最小化到托盘")
+                                            .on_change(move |checked, _window, cx| {
+                                                tray_state.set(*checked);
+                                                cx.refresh_windows();
+                                            })
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("开启后点击关闭按钮隐藏到托盘，托管的节点继续保持在线；保存配置后生效"),
+                                    ),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -3816,13 +4052,13 @@ impl DesktopApp {
         } else if daemon.running {
             (
                 success,
-                if self.node_owned {
+                if self.node_owned.get() {
                     "节点运行中（GUI 托管）".to_string()
                 } else {
                     "节点运行中（附着 CLI）".to_string()
                 },
             )
-        } else if self.node_starting {
+        } else if self.node_starting.get() {
             (link, "节点启动中…".to_string())
         } else {
             (danger, "节点未运行".to_string())
@@ -4004,18 +4240,347 @@ impl Render for DesktopApp {
     }
 }
 
+fn status_is_running(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.pointer("/daemon/running").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+fn cleanup_resources(shared: &Shared) {
+    shared.node_owned.set(false);
+    shared.node_pid.store(0, Ordering::Relaxed);
+    kill_managed_child(&shared.node_child);
+    drop(shared.tray.borrow_mut().take());
+}
+
+fn request_quit(cx: &mut App, shared: &Shared) {
+    if shared.quitting.replace(true) {
+        return;
+    }
+    cleanup_resources(shared);
+    cx.quit();
+}
+
+fn update_tray(shared: &Shared) {
+    let status = shared
+        .status
+        .lock()
+        .map(|status| status.clone())
+        .unwrap_or_default();
+    if let Some(tray) = shared.tray.borrow().as_ref() {
+        tray.update(&status, shared.memory.get());
+    }
+}
+
+fn start_headless_node(shared: &Shared) {
+    if shared.node_starting.get() || shared.node_owned.get() || shared.node_child.borrow().is_some()
+    {
+        return;
+    }
+    shared.node_starting.set(true);
+    let config_path = shared.config_path.clone();
+    let data_dir = shared.config.borrow().identity.data_dir.clone();
+    let addr = shared.api_addr.borrow().clone();
+    let tx = shared.cmd_tx.clone();
+    std::thread::Builder::new()
+        .name("arcanet-node-start".into())
+        .spawn(move || {
+            if let Ok(body) = http_call(&addr, "GET", "/api/v1/status", None) {
+                if status_is_running(&body) {
+                    let _ = tx.send(AppEvent::NodeStarted {
+                        owned: false,
+                        child: None,
+                        pid: 0,
+                        body: Some(body),
+                        error: None,
+                    });
+                    return;
+                }
+            }
+            let mut child = match spawn_node_process(&config_path, &data_dir) {
+                Ok(child) => child,
+                Err(error) => {
+                    let _ = tx.send(AppEvent::NodeStarted {
+                        owned: false,
+                        child: None,
+                        pid: 0,
+                        body: None,
+                        error: Some(error),
+                    });
+                    return;
+                }
+            };
+            let pid = child.id();
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(500));
+                if let Ok(body) = http_call(&addr, "GET", "/api/v1/status", None) {
+                    if status_is_running(&body) {
+                        let _ = tx.send(AppEvent::NodeStarted {
+                            owned: true,
+                            child: Some(child),
+                            pid,
+                            body: Some(body),
+                            error: None,
+                        });
+                        return;
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = tx.send(AppEvent::NodeStarted {
+                owned: false,
+                child: None,
+                pid: 0,
+                body: None,
+                error: Some("等待常驻节点上线超时，请查看 data_dir/node.log".into()),
+            });
+        })
+        .ok();
+}
+
+fn start_tray_status_poller(shared: Shared) {
+    let addr = shared.api_addr.borrow().clone();
+    let status_slot = shared.status.clone();
+    std::thread::Builder::new()
+        .name("arcanet-tray-status".into())
+        .spawn(move || loop {
+            let next = match http_call(&addr, "GET", "/api/v1/status", None) {
+                Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .map(|value| {
+                        let daemon = value.get("daemon").cloned().unwrap_or_default();
+                        let running = daemon
+                            .get("running")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let online_peers = daemon
+                            .get("online_peers")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as usize;
+                        tray::TrayStatus {
+                            online: running,
+                            online_peers,
+                        }
+                    })
+                    .unwrap_or_default(),
+                Err(_) => tray::TrayStatus::default(),
+            };
+            if let Ok(mut guard) = status_slot.lock() {
+                *guard = next;
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        })
+        .ok();
+}
+
+fn start_memory_sampler(node_pid: Arc<AtomicU32>, tx: mpsc::Sender<AppEvent>) {
+    std::thread::Builder::new()
+        .name("arcanet-memory-sample".into())
+        .spawn(move || loop {
+            let sample = memory::sample_memory(node_pid.load(Ordering::Relaxed));
+            if tx.send(AppEvent::Memory(sample)).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        })
+        .ok();
+}
+
+fn show_existing_window(cx: &mut App, shared: &Shared, handle: AnyWindowHandle) {
+    let _ = handle.update(cx, |_root, window, cx| {
+        platform_window::show_window(window, cx);
+    });
+    shared.window_hidden.set(false);
+    if let Some(view) = shared.view.borrow().as_ref().cloned() {
+        view.update(cx, |app, cx| {
+            app.refreshing = false;
+            app.refresh_node_now(cx);
+            cx.notify();
+        });
+    }
+    cx.refresh_windows();
+}
+
+fn open_main_window(cx: &mut App, shared: &Shared) {
+    if let Some(handle) = *shared.window_handle.borrow() {
+        show_existing_window(cx, shared, handle);
+        return;
+    }
+    if shared.window_opening.replace(true) {
+        return;
+    }
+    let window_options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(800.)), cx)),
+        ..Default::default()
+    };
+    let build_shared = shared.clone();
+    let task = gpui_kit::open_window(window_options, cx, move |window, cx| {
+        let view = cx.new(|cx| DesktopApp::new(window, cx, build_shared.clone()));
+        *build_shared.view.borrow_mut() = Some(view.clone());
+        *build_shared.window_handle.borrow_mut() = Some(window.window_handle());
+        build_shared.window_hidden.set(false);
+        view
+    });
+    let task_shared = shared.clone();
+    cx.spawn(async move |cx| match task.await {
+        Ok((handle, _view)) => {
+            cx.update(|cx| {
+                task_shared.window_opening.set(false);
+                show_existing_window(cx, &task_shared, handle);
+            });
+        }
+        Err(e) => {
+            task_shared.window_opening.set(false);
+            eprintln!("打开主窗口失败: {e}");
+        }
+    })
+    .detach();
+}
+
+fn process_events(cx: &mut App, shared: &Shared, rx: &mpsc::Receiver<AppEvent>) {
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AppEvent::ShowWindow => {
+                if let Some(handle) = *shared.window_handle.borrow() {
+                    show_existing_window(cx, shared, handle);
+                } else {
+                    open_main_window(cx, shared);
+                }
+            }
+            AppEvent::Quit => request_quit(cx, shared),
+            AppEvent::Memory(sample) => {
+                shared.memory.set(Some(sample));
+                update_tray(shared);
+            }
+            AppEvent::NodeStarted {
+                owned,
+                child,
+                pid,
+                body,
+                error,
+            } => {
+                shared.node_starting.set(false);
+                if let Some(error) = error {
+                    eprintln!("常驻节点启动失败: {error}");
+                    if let Some(view) = shared.view.borrow().as_ref().cloned() {
+                        view.update(cx, |app, cx| {
+                            app.append_log(&format!("节点启动失败: {error}"));
+                            app.busy = false;
+                            cx.notify();
+                        });
+                    }
+                    continue;
+                }
+                shared.node_owned.set(owned);
+                if owned {
+                    if let Some(child) = child {
+                        shared.node_pid.store(pid, Ordering::Relaxed);
+                        *shared.node_child.borrow_mut() = Some(child);
+                    }
+                }
+                if let Some(view) = shared.view.borrow().as_ref().cloned() {
+                    view.update(cx, |app, cx| {
+                        if owned {
+                            app.append_log("常驻节点已启动（GUI 托管，同一 identity.key）");
+                        } else {
+                            app.append_log("已附着到正在运行的 CLI 节点（同一 identity.key）");
+                        }
+                        if let Some(body) = body {
+                            app.apply_daemon_status(Ok(body), cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn main() {
+    let minimized = std::env::args().any(|arg| arg == "--minimized");
+    let (tx, rx) = mpsc::channel::<AppEvent>();
+    let guard = match single_instance::acquire(tx.clone()) {
+        Ok(single_instance::AcquireResult::Primary(guard)) => guard,
+        Ok(single_instance::AcquireResult::AlreadyRunning) => return,
+        Err(e) => {
+            eprintln!("单实例检查失败，已退出以避免重复启动: {e}");
+            return;
+        }
+    };
+    let run_tx = tx.clone();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
-            let window_options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(800.)), cx)),
-                ..Default::default()
-            };
-            gpui_kit::open_window(window_options, cx, |window, cx| {
-                cx.new(|cx| DesktopApp::new(window, cx))
+            cx.set_quit_mode(QuitMode::Explicit);
+            let (config, config_path) = load_desktop_config(minimized);
+            let shared = Shared::new(config, config_path, run_tx.clone(), guard);
+
+            // Must be created on the GPUI main thread.
+            let mut minimized_mode = minimized;
+            match tray::build(run_tx.clone(), &tray::TrayStatus::default()) {
+                Ok(handle) => *shared.tray.borrow_mut() = Some(handle),
+                Err(e) => {
+                    eprintln!("警告：{e}（将继续以无托盘模式运行）");
+                    shared.close_to_tray.set(false);
+                    minimized_mode = false;
+                }
+            }
+
+            start_headless_node(&shared);
+            start_tray_status_poller(shared.clone());
+            start_memory_sampler(shared.node_pid.clone(), run_tx.clone());
+
+            let closed_shared = shared.clone();
+            cx.on_window_closed(move |cx, _window_id| {
+                *closed_shared.window_handle.borrow_mut() = None;
+                closed_shared.view.borrow_mut().take();
+                closed_shared.window_opening.set(false);
+                closed_shared.window_hidden.set(false);
+                if cx.windows().is_empty() && !closed_shared.quitting.get() {
+                    let shared = closed_shared.clone();
+                    cx.defer(move |cx| request_quit(cx, &shared));
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
+
+            let quit_shared = shared.clone();
+            cx.on_app_quit(move |_| {
+                let shared = quit_shared.clone();
+                async move {
+                    shared.quitting.set(true);
+                    cleanup_resources(&shared);
+                }
+            })
+            .detach();
+
+            let loop_shared = shared.clone();
+            cx.spawn(async move |cx| {
+                let mut last_tray: Option<Instant> = None;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    cx.update(|cx| {
+                        process_events(cx, &loop_shared, &rx);
+                        let should_update_tray =
+                            last_tray.is_none_or(|last| last.elapsed() >= Duration::from_secs(5));
+                        if should_update_tray && !loop_shared.quitting.get() {
+                            update_tray(&loop_shared);
+                            last_tray = Some(Instant::now());
+                        }
+                    });
+                    if loop_shared.quitting.get() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
+            if !minimized_mode {
+                open_main_window(cx, &shared);
+            }
         });
 }

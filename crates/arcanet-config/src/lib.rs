@@ -22,7 +22,7 @@ pub const DEFAULT_DATA_DIR: &str = "./arcanet-data";
 pub const DEFAULT_MANIFEST_DIR: &str = "manifests";
 pub const DEFAULT_API_BIND: &str = "127.0.0.1:17420";
 pub const DEFAULT_UI_LANGUAGE: &str = "zh-CN";
-pub const DEFAULT_UI_THEME: &str = "dark";
+pub const DEFAULT_UI_THEME: &str = "light";
 pub const DEFAULT_LOG_LEVEL: &str = "info";
 
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +83,7 @@ pub struct Config {
     pub ui: UiConfig,
     pub log: LogConfig,
     pub volunteer: VolunteerConfig,
+    pub system: SystemConfig,
 }
 
 impl Default for Config {
@@ -96,6 +97,7 @@ impl Default for Config {
             ui: UiConfig::default(),
             log: LogConfig::default(),
             volunteer: VolunteerConfig::default(),
+            system: SystemConfig::default(),
         }
     }
 }
@@ -199,6 +201,8 @@ impl Default for ApiConfig {
 pub struct UiConfig {
     pub language: String,
     pub theme: String,
+    /// Hiding the main window to the tray when the close button is clicked.
+    pub close_to_tray: bool,
 }
 
 impl Default for UiConfig {
@@ -206,8 +210,17 @@ impl Default for UiConfig {
         Self {
             language: DEFAULT_UI_LANGUAGE.to_string(),
             theme: DEFAULT_UI_THEME.to_string(),
+            close_to_tray: true,
         }
     }
+}
+
+/// Desktop system-integration settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SystemConfig {
+    /// Start the desktop app minimized to the system tray on login.
+    pub auto_start: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +409,24 @@ impl Config {
             "api.bind" => self.api.bind = value.to_string(),
             "ui.language" => self.ui.language = value.to_string(),
             "ui.theme" => self.ui.theme = value.to_string(),
+            "ui.close_to_tray" => {
+                self.ui.close_to_tray =
+                    value
+                        .parse::<bool>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "system.auto_start" => {
+                self.system.auto_start =
+                    value
+                        .parse::<bool>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
             "log.level" => self.log.level = value.to_string(),
             "volunteer.display_name" => self.volunteer.display_name = value.to_string(),
             "volunteer.consent_attribution" => {
@@ -428,6 +459,8 @@ impl Config {
             "api.bind" => self.api.bind.clone(),
             "ui.language" => self.ui.language.clone(),
             "ui.theme" => self.ui.theme.clone(),
+            "ui.close_to_tray" => self.ui.close_to_tray.to_string(),
+            "system.auto_start" => self.system.auto_start.to_string(),
             "log.level" => self.log.level.clone(),
             "volunteer.display_name" => self.volunteer.display_name.clone(),
             "volunteer.consent_attribution" => self.volunteer.consent_attribution.to_string(),
@@ -536,6 +569,28 @@ mod tests {
         assert!(config
             .set("volunteer.consent_attribution", "maybe")
             .is_err());
+        assert_eq!(config.get("system.auto_start").unwrap(), "false");
+        assert_eq!(config.get("ui.close_to_tray").unwrap(), "true");
+        config.set("system.auto_start", "true").unwrap();
+        config.set("ui.close_to_tray", "false").unwrap();
+        assert!(config.system.auto_start);
+        assert!(!config.ui.close_to_tray);
+    }
+
+    #[test]
+    fn desktop_system_defaults_and_toml_compat() {
+        let config = Config::default();
+        assert!(!config.system.auto_start);
+        assert!(config.ui.close_to_tray);
+        let old = r#"
+version = 1
+[ui]
+language = "zh-CN"
+theme = "dark"
+"#;
+        let parsed: Config = toml::from_str(old).unwrap();
+        assert!(!parsed.system.auto_start);
+        assert!(parsed.ui.close_to_tray);
     }
 
     #[test]

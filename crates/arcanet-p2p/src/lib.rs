@@ -47,6 +47,18 @@ pub const RELAY_MAX_CIRCUIT_DURATION: Duration = Duration::from_secs(10 * 60);
 
 /// Retry interval for peer network maintenance (M1 behavior).
 const NETWORK_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+/// Daemon heartbeat interval used to detect suspend/resume time jumps.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// A positive wall-clock gap above this threshold triggers relay recovery.
+const SLEEP_WAKE_GAP_THRESHOLD: Duration = Duration::from_secs(25);
+
+/// Returns the positive wall-clock gap when it exceeds the suspend threshold.
+/// Clock rollback (`Err`) returns `None` so callers only reset their baseline.
+fn sleep_wake_gap(last: SystemTime, now: SystemTime) -> Option<Duration> {
+    now.duration_since(last)
+        .ok()
+        .filter(|elapsed| *elapsed > SLEEP_WAKE_GAP_THRESHOLD)
+}
 /// Task state machine tick.
 const TASK_TICK: Duration = Duration::from_secs(2);
 /// Maximum send attempts per chunk before an upload fails.
@@ -3115,6 +3127,8 @@ pub async fn run_peer_node(
     let mut retry = tokio::time::interval(NETWORK_RETRY_INTERVAL);
     let mut task_tick = tokio::time::interval(TASK_TICK);
     let mut status_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
+    let mut last_heartbeat_wall = SystemTime::now();
     let boot_ids: HashSet<PeerId> = bootstraps
         .iter()
         .filter_map(|addr| match addr.iter().last() {
@@ -3597,6 +3611,40 @@ pub async fn run_peer_node(
                     }
                 }
             }
+            _ = heartbeat_tick.tick() => {
+                let now = SystemTime::now();
+                if let Some(gap) = sleep_wake_gap(last_heartbeat_wall, now) {
+                    warn!(
+                        "[Heartbeat] 检测到休眠/时间跳跃 {:.1}s，重新连接引导节点并刷新 Relay 预约",
+                        gap.as_secs_f64()
+                    );
+                    // Drop stale circuit listeners/reservations and reconnect relays.
+                    let listeners: Vec<_> = circuit_listeners.drain().map(|(id, _)| id).collect();
+                    for listener_id in listeners {
+                        swarm.remove_listener(listener_id);
+                    }
+                    reserved_relays.clear();
+                    last_kad_bootstrap = None;
+                    last_peer_redial.clear();
+                    let relay_ids: Vec<PeerId> = boot_ids.iter().copied().collect();
+                    for relay_id in relay_ids {
+                        if swarm.is_connected(&relay_id) {
+                            let _ = swarm.disconnect_peer_id(relay_id);
+                        }
+                    }
+                    for addr in &bootstraps {
+                        if let Err(e) = swarm.dial(addr.clone()) {
+                            warn!("[Heartbeat] 重连 {} 失败: {}", addr, e);
+                        }
+                    }
+                    match swarm.behaviour_mut().kademlia.bootstrap() {
+                        Ok(_) => info!("[Heartbeat] 已触发 Kademlia bootstrap"),
+                        Err(e) => warn!("[Heartbeat] Kademlia bootstrap 跳过: {}", e),
+                    }
+                }
+                // Also runs for clock rollback (`Err`): only reset the baseline.
+                last_heartbeat_wall = now;
+            }
             _ = status_tick.tick() => {
                 if let Some(status) = &daemon_status {
                     update_daemon_status(
@@ -3674,6 +3722,24 @@ pub async fn run_peer_node(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn sleep_gap_detects_large_forward_jump_and_ignores_rollback() {
+        let base = UNIX_EPOCH + Duration::from_secs(1_000);
+        assert_eq!(
+            sleep_wake_gap(base, base + Duration::from_secs(26)),
+            Some(Duration::from_secs(26))
+        );
+        assert_eq!(sleep_wake_gap(base, base + Duration::from_secs(25)), None);
+        assert_eq!(sleep_wake_gap(base, base + Duration::from_secs(5)), None);
+        assert_eq!(sleep_wake_gap(base, base - Duration::from_secs(5)), None);
     }
 }
 
