@@ -17,7 +17,7 @@ use arcanet_config::{Config, NodeMode};
 use arcanet_core::{BookMetadata, ManifestEnvelope};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _, Toggle, ToggleGroup},
+    button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement,
@@ -30,6 +30,154 @@ use gpui_kit::TaskExt as _;
 use gpui_kit::*;
 
 const ROW_HEIGHT: Pixels = px(32.);
+
+fn hex_color(value: u32) -> Hsla {
+    rgb(value).into()
+}
+
+fn apply_app_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut Context<DesktopApp>) {
+    Theme::change(mode, window, cx);
+    if mode.is_dark() {
+        Theme::update(cx, |theme| {
+            theme.colors.background = hex_color(0x181818);
+            theme.colors.secondary = hex_color(0x202023);
+            theme.colors.border = hex_color(0x323238);
+            theme.colors.input = hex_color(0x45454f);
+            theme.colors.ring = hex_color(0x007acc);
+            theme.colors.primary = hex_color(0x007acc);
+            theme.colors.primary_hover = hex_color(0x118ad8);
+            theme.colors.primary_active = hex_color(0x0062a3);
+            theme.colors.primary_foreground = hex_color(0xffffff);
+            theme.colors.button = hex_color(0x313138);
+            theme.colors.button_hover = hex_color(0x3d3d46);
+            theme.colors.button_active = hex_color(0x45454f);
+            theme.colors.button_foreground = hex_color(0xe5e5e5);
+            theme.colors.button_primary = hex_color(0x007acc);
+            theme.colors.button_primary_hover = hex_color(0x118ad8);
+            theme.colors.button_primary_active = hex_color(0x0062a3);
+            theme.colors.button_primary_foreground = hex_color(0xffffff);
+            theme.colors.button_secondary = hex_color(0x313138);
+            theme.colors.button_secondary_hover = hex_color(0x3d3d46);
+            theme.colors.button_secondary_active = hex_color(0x45454f);
+            theme.colors.button_secondary_foreground = hex_color(0xe5e5e5);
+            theme.colors.secondary_foreground = hex_color(0xd4d4d8);
+            theme.colors.secondary_hover = hex_color(0x2a2a31);
+            theme.colors.secondary_active = hex_color(0x313138);
+            theme.colors.foreground = hex_color(0xe5e5e5);
+            theme.colors.muted_foreground = hex_color(0xa1a1aa);
+            theme.colors.muted = hex_color(0x2a2a31);
+            theme.colors.link = hex_color(0x3794ff);
+            theme.colors.success = hex_color(0x4ec9b0);
+            theme.colors.danger = hex_color(0xf44747);
+            theme.colors.accent = hex_color(0x2a2a31);
+            theme.colors.accent_foreground = hex_color(0xffffff);
+            theme.colors.list_hover = hex_color(0x2a2a31);
+            theme.colors.sidebar = hex_color(0x181818);
+            theme.colors.sidebar_border = hex_color(0x323238);
+            theme.colors.status_bar = hex_color(0x202023);
+            theme.colors.status_bar_border = hex_color(0x323238);
+            theme.colors.selection = hex_color(0x264f78);
+        });
+    }
+}
+
+fn styled_input(state: &Entity<InputState>, theme: &Theme) -> Input {
+    let input = Input::new(state);
+    if theme.is_dark() {
+        input.bg(hex_color(0x2b2b30))
+    } else {
+        input
+    }
+}
+
+fn secondary_button(
+    theme: &Theme,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    let (bg, hover, border, fg) = if theme.is_dark() {
+        (
+            hex_color(0x313138),
+            hex_color(0x3d3d46),
+            hex_color(0x4f4f5c),
+            hex_color(0xe5e5e5),
+        )
+    } else {
+        (
+            theme.button,
+            theme.button_hover,
+            theme.border,
+            theme.button_foreground,
+        )
+    };
+    div()
+        .id(id)
+        .h(px(28.))
+        .px(px(10.))
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_xs()
+        .text_color(fg)
+        .child(label)
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(disabled, |el| el.opacity(0.5))
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(on_click)
+        })
+        .into_any_element()
+}
+
+fn primary_button(
+    theme: &Theme,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    let (bg, hover, fg) = if theme.is_dark() {
+        (
+            hex_color(0x007acc),
+            hex_color(0x118ad8),
+            hex_color(0xffffff),
+        )
+    } else {
+        (
+            theme.button_primary,
+            theme.button_primary_hover,
+            theme.button_primary_foreground,
+        )
+    };
+    div()
+        .id(id)
+        .h(px(32.))
+        .px(px(16.))
+        .rounded(theme.radius)
+        .bg(bg)
+        .text_sm()
+        .font_semibold()
+        .text_color(fg)
+        .child(label)
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(disabled, |el| el.opacity(0.5))
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(on_click)
+        })
+        .into_any_element()
+}
 
 #[derive(Clone)]
 struct BookRow {
@@ -864,6 +1012,7 @@ struct DesktopApp {
     task_label: String,
     log: String,
     log_drawer_open: bool,
+    language_dropdown_open: bool,
     copied_md5: Option<(String, Instant)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -888,7 +1037,7 @@ impl Drop for DesktopApp {
 impl DesktopApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (config, config_path) = load_config();
-        Theme::change(theme_mode_for(&config.ui.theme), Some(window), cx);
+        apply_app_theme(theme_mode_for(&config.ui.theme), Some(window), cx);
         let all_books = Rc::new(load_books(&config));
         let rows = Rc::new(filter_books(&all_books, ""));
         let input_state = cx.new(|cx| {
@@ -1033,6 +1182,7 @@ impl DesktopApp {
             task_label: String::new(),
             log: String::new(),
             log_drawer_open: false,
+            language_dropdown_open: false,
             copied_md5: None,
             _subscriptions: subscriptions,
         };
@@ -1632,7 +1782,7 @@ impl DesktopApp {
                     self.config_path.display()
                 );
                 self.config = next;
-                Theme::change(theme_mode_for(&theme_setting), Some(window), cx);
+                apply_app_theme(theme_mode_for(&theme_setting), Some(window), cx);
                 self.reload_books(cx);
                 self.log.clear();
                 self.append_log(&msg);
@@ -1862,26 +2012,25 @@ impl DesktopApp {
             .rounded(radius)
             .border_1()
             .border_color(border)
-            .bg(cx.theme().background)
+            .bg(cx.theme().secondary)
             .child(
                 h_flex()
                     .items_center()
                     .justify_between()
                     .child(div().text_xl().font_semibold().child("Dashboard"))
-                    .child(
-                        Button::new("dashboard-refresh")
-                            .label(if refreshing || node_starting {
-                                "刷新中…"
-                            } else if daemon.running {
-                                "刷新状态"
-                            } else {
-                                "启动节点"
-                            })
-                            .small()
-                            .outline()
-                            .disabled(refreshing || node_starting)
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_node_now(cx))),
-                    ),
+                    .child(secondary_button(
+                        cx.theme(),
+                        "dashboard-refresh",
+                        if refreshing || node_starting {
+                            "刷新中…"
+                        } else if daemon.running {
+                            "刷新状态"
+                        } else {
+                            "启动节点"
+                        },
+                        refreshing || node_starting,
+                        cx.listener(|this, _, _, cx| this.refresh_node_now(cx)),
+                    )),
             )
             .child(
                 h_flex()
@@ -2072,56 +2221,56 @@ impl DesktopApp {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        Button::new("dash-download")
-                            .label("获取 / 下载")
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Download;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("dash-upload")
-                            .label("上传 / 分享")
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Upload;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("dash-library")
-                            .label("本地书目")
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Library;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("dash-settings")
-                            .label("设置")
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Settings;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("dash-diagnostics")
-                            .label("诊断")
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Diagnostics;
-                                cx.notify();
-                            })),
-                    ),
+                    .child(secondary_button(
+                        cx.theme(),
+                        "dash-download",
+                        "获取 / 下载",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.page = Page::Download;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(secondary_button(
+                        cx.theme(),
+                        "dash-upload",
+                        "上传 / 分享",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.page = Page::Upload;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(secondary_button(
+                        cx.theme(),
+                        "dash-library",
+                        "本地书目",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.page = Page::Library;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(secondary_button(
+                        cx.theme(),
+                        "dash-settings",
+                        "设置",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.page = Page::Settings;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(secondary_button(
+                        cx.theme(),
+                        "dash-diagnostics",
+                        "诊断",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.page = Page::Diagnostics;
+                            cx.notify();
+                        }),
+                    )),
             )
             .into_any_element()
     }
@@ -2198,47 +2347,44 @@ impl DesktopApp {
                                     .text_color(muted_color)
                                     .child(row.md5.clone()),
                             )
-                            .child(
-                                Button::new(("copy-md5", ix))
-                                    .label(if copied { "已复制" } else { "复制" })
-                                    .small()
-                                    .outline()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if md5_to_copy.is_empty() {
-                                            this.append_log("该条目没有 MD5");
-                                        } else {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                md5_to_copy.clone(),
-                                            ));
-                                            this.append_log(&format!(
-                                                "已复制 MD5: {}",
-                                                md5_to_copy
-                                            ));
-                                            this.copied_md5 =
-                                                Some((md5_to_copy.clone(), Instant::now()));
-                                            let target_md5 = md5_to_copy.clone();
-                                            let task = cx.background_spawn(async move {
-                                                std::thread::sleep(Duration::from_millis(1200));
-                                                target_md5
+                            .child(secondary_button(
+                                cx.theme(),
+                                ("copy-md5", ix),
+                                if copied { "已复制" } else { "复制" },
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    if md5_to_copy.is_empty() {
+                                        this.append_log("该条目没有 MD5");
+                                    } else {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            md5_to_copy.clone(),
+                                        ));
+                                        this.append_log(&format!("已复制 MD5: {}", md5_to_copy));
+                                        this.copied_md5 =
+                                            Some((md5_to_copy.clone(), Instant::now()));
+                                        let target_md5 = md5_to_copy.clone();
+                                        let task = cx.background_spawn(async move {
+                                            std::thread::sleep(Duration::from_millis(1200));
+                                            target_md5
+                                        });
+                                        cx.spawn(async move |this, cx| {
+                                            let md5 = task.await;
+                                            let _ = this.update(cx, |app, cx| {
+                                                if app
+                                                    .copied_md5
+                                                    .as_ref()
+                                                    .is_some_and(|(m, _)| *m == md5)
+                                                {
+                                                    app.copied_md5 = None;
+                                                    cx.notify();
+                                                }
                                             });
-                                            cx.spawn(async move |this, cx| {
-                                                let md5 = task.await;
-                                                let _ = this.update(cx, |app, cx| {
-                                                    if app
-                                                        .copied_md5
-                                                        .as_ref()
-                                                        .is_some_and(|(m, _)| *m == md5)
-                                                    {
-                                                        app.copied_md5 = None;
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            })
-                                            .detach();
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
+                                        })
+                                        .detach();
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
                     )
                     .into_any_element(),
             );
@@ -2252,7 +2398,7 @@ impl DesktopApp {
             .rounded(radius)
             .border_1()
             .border_color(border_color)
-            .bg(cx.theme().background)
+            .bg(cx.theme().secondary)
             .child(
                 h_flex()
                     .w_full()
@@ -2268,23 +2414,23 @@ impl DesktopApp {
                         div()
                             .w(px(320.))
                             .min_w_0()
-                            .child(Input::new(&self.input_state)),
+                            .child(styled_input(&self.input_state, cx.theme())),
                     )
                     .child(div().flex_1())
-                    .child(
-                        Button::new("refresh-library")
-                            .label("刷新书目")
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reload_books(cx);
-                                this.append_log(&format!(
-                                    "已刷新本地书目：{} 本",
-                                    this.all_books.len()
-                                ));
-                                cx.notify();
-                            })),
-                    ),
+                    .child(secondary_button(
+                        cx.theme(),
+                        "refresh-library",
+                        "刷新书目",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.reload_books(cx);
+                            this.append_log(&format!(
+                                "已刷新本地书目：{} 本",
+                                this.all_books.len()
+                            ));
+                            cx.notify();
+                        }),
+                    )),
             )
             .child(
                 h_flex()
@@ -2338,7 +2484,7 @@ impl DesktopApp {
             .rounded(radius)
             .border_1()
             .border_color(border)
-            .bg(cx.theme().background)
+            .bg(cx.theme().secondary)
             .child(div().text_xl().font_semibold().child("获取 / 下载"))
             .child(
                 div()
@@ -2347,9 +2493,9 @@ impl DesktopApp {
                     .child("输入外部检索工具（如 Swarmholler）给出的 32 位 MD5（可带 md5: 前缀）或本地 manifest.json 路径；文件需已在 ArcaNet 网络中发布且分片在线。"),
             )
             .child(div().text_sm().child("MD5 / Manifest 路径"))
-            .child(Input::new(&self.download_alias))
+            .child(styled_input(&self.download_alias, cx.theme()))
             .child(div().text_sm().child("输出路径（可选）"))
-            .child(Input::new(&self.download_output))
+            .child(styled_input(&self.download_output, cx.theme()))
             .child(
                 h_flex()
                     .gap_2()
@@ -2397,7 +2543,7 @@ impl DesktopApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&entry.input).readonly(true)),
+                            .child(styled_input(&entry.input, cx.theme()).readonly(true)),
                     )
                     .child(
                         Button::new(("copy-upload-file", idx))
@@ -2446,7 +2592,7 @@ impl DesktopApp {
             .rounded(radius)
             .border_1()
             .border_color(border)
-            .bg(cx.theme().background)
+            .bg(cx.theme().secondary)
             .overflow_y_scrollbar()
             .child(div().text_xl().font_semibold().child("上传 / 分享"))
             .child(
@@ -2460,15 +2606,15 @@ impl DesktopApp {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        Button::new("pick-upload-files")
-                            .label("选择文件…（可多选）")
-                            .outline()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose_upload_files(window, cx)
-                            })),
-                    )
+                    .child(secondary_button(
+                        cx.theme(),
+                        "pick-upload-files",
+                        "选择文件…（可多选）",
+                        busy,
+                        cx.listener(|this, _, window, cx| {
+                            this.choose_upload_files(window, cx)
+                        }),
+                    ))
                     .when(!selected_files.is_empty(), |el| {
                         el.child(
                             Button::new("clear-upload-files")
@@ -2490,9 +2636,9 @@ impl DesktopApp {
                     .child("文件路径支持鼠标选中并复制（也可点“复制路径”），可把文件名中间的标题部分复制后粘贴到下方标题框。"),
             )
             .child(div().text_sm().child("标题（仅单文件生效）"))
-            .child(Input::new(&self.upload_title))
+            .child(styled_input(&self.upload_title, cx.theme()))
             .child(div().text_sm().child("作者（多文件时应用于全部）"))
-            .child(Input::new(&self.upload_author))
+            .child(styled_input(&self.upload_author, cx.theme()))
             .child(
                 h_flex()
                     .flex_wrap()
@@ -2509,17 +2655,17 @@ impl DesktopApp {
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.start_upload(false, cx))),
                     )
-                    .child(
-                        Button::new("do-import-files-local")
-                            .label(if busy {
-                                "执行中…"
-                            } else {
-                                "仅导入到本机（不分发）"
-                            })
-                            .outline()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_upload(true, cx))),
-                    ),
+                    .child(secondary_button(
+                        cx.theme(),
+                        "do-import-files-local",
+                        if busy {
+                            "执行中…"
+                        } else {
+                            "仅导入到本机（不分发）"
+                        },
+                        busy,
+                        cx.listener(|this, _, _, cx| this.start_upload(true, cx)),
+                    )),
             )
             .child(div().h(px(1.)).w_full().bg(cx.theme().border).my_2())
             .child(div().text_lg().font_semibold().child("导入外部归档数据包（AAC / ATor）"))
@@ -2535,17 +2681,21 @@ impl DesktopApp {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.import_pack)))
                     .child(
-                        Button::new("pick-import-pack")
-                            .label("选择目录…")
-                            .small()
-                            .outline()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose_import_pack(window, cx)
-                            })),
-                    ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(styled_input(&self.import_pack, cx.theme())),
+                    )
+                    .child(secondary_button(
+                        cx.theme(),
+                        "pick-import-pack",
+                        "选择目录…",
+                        busy,
+                        cx.listener(|this, _, window, cx| {
+                            this.choose_import_pack(window, cx)
+                        }),
+                    )),
             )
             .child(div().text_sm().child("Metadata 路径（可选，逗号分隔）"))
             .child(
@@ -2553,17 +2703,21 @@ impl DesktopApp {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.import_metadata)))
                     .child(
-                        Button::new("pick-import-metadata")
-                            .label("选择文件…（可多选）")
-                            .small()
-                            .outline()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose_import_metadata(window, cx)
-                            })),
-                    ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(styled_input(&self.import_metadata, cx.theme())),
+                    )
+                    .child(secondary_button(
+                        cx.theme(),
+                        "pick-import-metadata",
+                        "选择文件…（可多选）",
+                        busy,
+                        cx.listener(|this, _, window, cx| {
+                            this.choose_import_metadata(window, cx)
+                        }),
+                    )),
             )
             .child(
                 h_flex()
@@ -2577,13 +2731,13 @@ impl DesktopApp {
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.start_import(false, cx))),
                     )
-                    .child(
-                        Button::new("do-import-share")
-                            .label(if busy { "执行中…" } else { "导入并分发到网络" })
-                            .outline()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_import(true, cx))),
-                    ),
+                    .child(secondary_button(
+                        cx.theme(),
+                        "do-import-share",
+                        if busy { "执行中…" } else { "导入并分发到网络" },
+                        busy,
+                        cx.listener(|this, _, _, cx| this.start_import(true, cx)),
+                    )),
             )
             .child(
                 div()
@@ -2611,7 +2765,7 @@ impl DesktopApp {
             .rounded(radius)
             .border_1()
             .border_color(border)
-            .bg(cx.theme().background)
+            .bg(cx.theme().secondary)
             .child(div().text_xl().font_semibold().child("网络维护"))
             .child(
                 div()
@@ -2630,13 +2784,13 @@ impl DesktopApp {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        Button::new("rebalance-dry")
-                            .label("预览 Rebalance")
-                            .outline()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_rebalance(true, cx))),
-                    )
+                    .child(secondary_button(
+                        cx.theme(),
+                        "rebalance-dry",
+                        "预览 Rebalance",
+                        busy,
+                        cx.listener(|this, _, _, cx| this.start_rebalance(true, cx)),
+                    ))
                     .child(
                         Button::new("rebalance-run")
                             .label(if busy { "执行中…" } else { "执行 Rebalance" })
@@ -2660,12 +2814,18 @@ impl DesktopApp {
     fn settings_field<'a>(
         label: &'static str,
         input: &'a Entity<InputState>,
-        _muted: Hsla,
+        is_dark: bool,
     ) -> impl IntoElement + 'a {
+        let input = Input::new(input);
+        let input = if is_dark {
+            input.bg(hex_color(0x2b2b30))
+        } else {
+            input
+        };
         v_flex()
             .gap_1()
             .child(div().text_sm().child(label))
-            .child(Input::new(input))
+            .child(input)
     }
 
     fn render_tag_editor(&self, data: TagEditorData<'_>, cx: &mut Context<Self>) -> AnyElement {
@@ -2687,13 +2847,26 @@ impl DesktopApp {
                 h_flex()
                     .items_center()
                     .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded(radius)
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
                     .border_1()
-                    .border_color(border)
-                    .bg(cx.theme().secondary)
-                    .child(div().text_xs().child(tag.clone()))
+                    .border_color(if cx.theme().is_dark() {
+                        hex_color(0x484856)
+                    } else {
+                        border
+                    })
+                    .bg(if cx.theme().is_dark() {
+                        hex_color(0x2c2c35)
+                    } else {
+                        cx.theme().secondary
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(tag.clone()),
+                    )
                     .child(
                         Button::new(SharedString::from(format!(
                             "remove-tag-{}-{index}",
@@ -2724,7 +2897,7 @@ impl DesktopApp {
                     .when(!chips.is_empty(), |el| {
                         el.child(h_flex().flex_wrap().gap_2().children(chips))
                     })
-                    .child(Input::new(draft))
+                    .child(styled_input(draft, cx.theme()))
                     .when(!draft_text.is_empty(), |el| {
                         el.child(
                             h_flex()
@@ -2767,6 +2940,159 @@ impl DesktopApp {
             .into_any_element()
     }
 
+    fn segmented_control(
+        &self,
+        id_prefix: &'static str,
+        options: &[(&'static str, &'static str)],
+        selected: &str,
+        on_select: fn(&mut Self, &str, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let (outer_bg, outer_border, selected_bg, selected_fg, unselected_fg, hover_bg) =
+            if theme.is_dark() {
+                (
+                    hex_color(0x141416),
+                    hex_color(0x3a3a42),
+                    hex_color(0x007acc),
+                    hex_color(0xffffff),
+                    hex_color(0xa1a1aa),
+                    hex_color(0x2a2a31),
+                )
+            } else {
+                (
+                    theme.secondary,
+                    theme.border,
+                    theme.primary,
+                    theme.primary_foreground,
+                    theme.muted_foreground,
+                    theme.muted,
+                )
+            };
+        let mut items = Vec::new();
+        for (idx, (value, label)) in options.iter().enumerate() {
+            let value = *value;
+            let is_selected = selected.eq_ignore_ascii_case(value);
+            items.push(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-{idx}")))
+                    .h(px(26.))
+                    .px(px(12.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .when(is_selected, |el| el.bg(selected_bg).text_color(selected_fg))
+                    .when(!is_selected, |el| {
+                        el.text_color(unselected_fg)
+                            .hover(move |style| style.bg(hover_bg))
+                    })
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| on_select(this, value, window, cx)),
+                    )
+                    .child(*label)
+                    .into_any_element(),
+            );
+        }
+        h_flex()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(6.))
+            .bg(outer_bg)
+            .border_1()
+            .border_color(outer_border)
+            .children(items)
+            .into_any_element()
+    }
+
+    fn on_mode_select(&mut self, value: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cfg_mode = if value.eq_ignore_ascii_case("relay") {
+            NodeMode::Relay
+        } else {
+            NodeMode::Peer
+        };
+        cx.notify();
+    }
+
+    fn on_language_select(&mut self, value: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cfg_language = if value.eq_ignore_ascii_case("en-US") {
+            "en-US".to_string()
+        } else {
+            "zh-CN".to_string()
+        };
+        self.language_dropdown_open = false;
+        cx.notify();
+    }
+
+    fn on_log_level_select(&mut self, value: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cfg_log_level = value.to_ascii_lowercase();
+        cx.notify();
+    }
+
+    fn on_theme_select(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.cfg_theme = if value.eq_ignore_ascii_case("light") {
+            "light".to_string()
+        } else {
+            "dark".to_string()
+        };
+        apply_app_theme(theme_mode_for(&self.cfg_theme), Some(window), cx);
+        cx.notify();
+    }
+
+    fn render_language_option(
+        &self,
+        value: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self.cfg_language.eq_ignore_ascii_case(value);
+        let theme = cx.theme().clone();
+        let (fg, bg, hover) = if theme.is_dark() {
+            (
+                if selected {
+                    hex_color(0xffffff)
+                } else {
+                    hex_color(0xe5e5e5)
+                },
+                if selected {
+                    hex_color(0x094771)
+                } else {
+                    hex_color(0x202023)
+                },
+                hex_color(0x2a2a31),
+            )
+        } else {
+            (
+                theme.foreground,
+                if selected {
+                    theme.secondary
+                } else {
+                    theme.background
+                },
+                theme.muted,
+            )
+        };
+        div()
+            .id(SharedString::from(format!("cfg-language-{value}")))
+            .h(px(28.))
+            .px(px(8.))
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .text_sm()
+            .text_color(fg)
+            .when(selected, |el| el.bg(bg))
+            .when(!selected, |el| el.hover(move |style| style.bg(hover)))
+            .cursor_pointer()
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.on_language_select(value, window, cx)),
+            )
+            .child(label)
+            .into_any_element()
+    }
+
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
@@ -2776,6 +3102,7 @@ impl DesktopApp {
         let consent_on = self.consent.get();
         let bootstrap_draft_text = self.bootstrap_draft.read(cx).value().trim().to_string();
         let target_draft_text = self.target_draft.read(cx).value().trim().to_string();
+        let is_dark = cx.theme().is_dark();
         let bootstrap_editor = self.render_tag_editor(
             TagEditorData {
                 title: "引导/中继地址 network.bootstraps（输入后按 Enter 或点击“添加”录入）",
@@ -2798,82 +3125,117 @@ impl DesktopApp {
             },
             cx,
         );
-        let mode_peer = self.cfg_mode == NodeMode::Peer;
-        let theme_light = self.cfg_theme.eq_ignore_ascii_case("light");
-        let current_log = self.cfg_log_level.to_ascii_lowercase();
-        let levels = ["trace", "debug", "info", "warn", "error"];
-        let mode_group = ToggleGroup::new("cfg-mode")
-            .segmented()
-            .single()
-            .small()
-            .child(
-                Toggle::new("mode-peer")
-                    .label("peer（普通节点）")
-                    .checked(mode_peer),
+        let mode_options = [
+            ("peer", "peer（普通节点）"),
+            ("relay", "relay（中继/引导）"),
+        ];
+        let mode_current = match self.cfg_mode {
+            NodeMode::Peer => "peer",
+            NodeMode::Relay => "relay",
+        };
+        let mode_group = self.segmented_control(
+            "cfg-mode",
+            &mode_options,
+            mode_current,
+            Self::on_mode_select,
+            cx,
+        );
+        let theme_options = [("dark", "深色"), ("light", "浅色")];
+        let theme_current = if self.cfg_theme.eq_ignore_ascii_case("light") {
+            "light"
+        } else {
+            "dark"
+        };
+        let theme_group = self.segmented_control(
+            "cfg-theme",
+            &theme_options,
+            theme_current,
+            Self::on_theme_select,
+            cx,
+        );
+        let log_options = [
+            ("trace", "trace"),
+            ("debug", "debug"),
+            ("info", "info"),
+            ("warn", "warn"),
+            ("error", "error"),
+        ];
+        let log_current = self.cfg_log_level.to_ascii_lowercase();
+        let log_group = self.segmented_control(
+            "cfg-log-level",
+            &log_options,
+            &log_current,
+            Self::on_log_level_select,
+            cx,
+        );
+
+        let theme_snapshot = cx.theme().clone();
+        let lang_code = if self.cfg_language.eq_ignore_ascii_case("en-US") {
+            "en-US"
+        } else {
+            "zh-CN"
+        };
+        let lang_label = if lang_code == "en-US" {
+            "English (en-US)"
+        } else {
+            "简体中文 (zh-CN)"
+        };
+        let (lang_bg, lang_border, lang_menu_bg) = if theme_snapshot.is_dark() {
+            (
+                hex_color(0x2b2b30),
+                hex_color(0x45454f),
+                hex_color(0x202023),
             )
-            .child(
-                Toggle::new("mode-relay")
-                    .label("relay（中继/引导）")
-                    .checked(!mode_peer),
+        } else {
+            (
+                theme_snapshot.background,
+                theme_snapshot.border,
+                theme_snapshot.popover,
             )
-            .on_click(cx.listener(|this, next: &Vec<bool>, _, cx| {
-                if let Some(ix) = next.iter().position(|checked| *checked) {
-                    this.cfg_mode = if ix == 0 {
-                        NodeMode::Peer
-                    } else {
-                        NodeMode::Relay
-                    };
-                    cx.notify();
-                }
-            }));
-        let language_group = ToggleGroup::new("cfg-language")
-            .segmented()
-            .single()
-            .small()
-            .child(
-                Toggle::new("lang-zh")
-                    .label("简体中文 (zh-CN)")
-                    .checked(true),
-            )
-            .on_click(cx.listener(|this, _next: &Vec<bool>, _, cx| {
-                this.cfg_language = "zh-CN".to_string();
+        };
+        let language_trigger = h_flex()
+            .id("cfg-language-trigger")
+            .w(px(280.))
+            .h(px(32.))
+            .px(px(10.))
+            .items_center()
+            .justify_between()
+            .rounded(px(6.))
+            .bg(lang_bg)
+            .border_1()
+            .border_color(lang_border)
+            .text_sm()
+            .text_color(theme_snapshot.foreground)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.language_dropdown_open = !this.language_dropdown_open;
                 cx.notify();
-            }));
-        let theme_group = ToggleGroup::new("cfg-theme")
-            .segmented()
-            .single()
-            .small()
-            .child(
-                Toggle::new("theme-dark")
-                    .label("深色")
-                    .checked(!theme_light),
-            )
-            .child(
-                Toggle::new("theme-light")
-                    .label("浅色")
-                    .checked(theme_light),
-            )
-            .on_click(cx.listener(|this, next: &Vec<bool>, _, cx| {
-                if let Some(ix) = next.iter().position(|checked| *checked) {
-                    this.cfg_theme = if ix == 0 { "dark" } else { "light" }.to_string();
-                    cx.notify();
-                }
-            }));
-        let log_group = ToggleGroup::new("cfg-log-level")
-            .segmented()
-            .single()
-            .small()
-            .children(levels.iter().enumerate().map(|(ix, level)| {
-                Toggle::new(("log-level", ix))
-                    .label(*level)
-                    .checked(current_log == *level)
             }))
-            .on_click(cx.listener(move |this, next: &Vec<bool>, _, cx| {
-                if let Some(ix) = next.iter().position(|checked| *checked) {
-                    this.cfg_log_level = levels[ix].to_string();
-                    cx.notify();
-                }
-            }));
+            .child(div().child(lang_label))
+            .child(div().text_color(theme_snapshot.muted_foreground).child("▾"));
+        let language_menu = if self.language_dropdown_open {
+            Some(
+                v_flex()
+                    .w(px(280.))
+                    .mt(px(4.))
+                    .p(px(4.))
+                    .gap(px(2.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(lang_border)
+                    .bg(lang_menu_bg)
+                    .child(self.render_language_option("zh-CN", "简体中文 (zh-CN)", cx))
+                    .child(self.render_language_option("en-US", "English (en-US)", cx))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        let language_control = v_flex()
+            .gap(px(2.))
+            .child(language_trigger)
+            .when_some(language_menu, |el, menu| el.child(menu))
+            .into_any_element();
 
         v_flex()
             .id("settings-page")
@@ -2885,7 +3247,7 @@ impl DesktopApp {
             .rounded(radius)
             .border_1()
             .border_color(border)
-            .bg(cx.theme().background)
+            .bg(card_bg)
             .child(
                 v_flex()
                     .w_full()
@@ -2917,17 +3279,17 @@ impl DesktopApp {
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .child(Input::new(&self.cfg_data_dir)),
+                                                    .child(styled_input(&self.cfg_data_dir, cx.theme())),
                                             )
-                                            .child(
-                                                Button::new("pick-data-dir")
-                                                    .label("选择文件夹…")
-                                                    .small()
-                                                    .outline()
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.choose_data_dir(window, cx)
-                                                    })),
-                                            ),
+                                            .child(secondary_button(
+                                                cx.theme(),
+                                                "pick-data-dir",
+                                                "选择文件夹…",
+                                                false,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.choose_data_dir(window, cx)
+                                                }),
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -2939,7 +3301,7 @@ impl DesktopApp {
                             .child(Self::settings_field(
                                 "存储配额 network.quota_bytes（GiB，至少 1；relay 不存书）",
                                 &self.cfg_quota_gb,
-                                muted,
+                                is_dark,
                             )),
                     )
                     .child(
@@ -2961,12 +3323,12 @@ impl DesktopApp {
                             .child(Self::settings_field(
                                 "监听端口 network.port",
                                 &self.cfg_port,
-                                muted,
+                                is_dark,
                             ))
                             .child(Self::settings_field(
                                 "公网 IP/域名 network.public_ip",
                                 &self.cfg_public_ip,
-                                muted,
+                                is_dark,
                             ))
                             .child(bootstrap_editor)
                             .child(target_editor),
@@ -2985,7 +3347,7 @@ impl DesktopApp {
                                 v_flex()
                                     .gap_1()
                                     .child(div().text_sm().child("界面语言 ui.language"))
-                                    .child(language_group),
+                                    .child(language_control),
                             )
                             .child(
                                 v_flex()
@@ -3002,7 +3364,7 @@ impl DesktopApp {
                             .child(Self::settings_field(
                                 "志愿者署名 volunteer.display_name",
                                 &self.cfg_volunteer_name,
-                                muted,
+                                is_dark,
                             ))
                             .child(
                                 h_flex()
@@ -3036,12 +3398,13 @@ impl DesktopApp {
                             ),
                     )
                     .child(
-                        Button::new("save-settings")
-                            .label("保存配置")
-                            .primary()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.save_settings(window, cx)),
-                            ),
+                        h_flex().w_full().justify_start().child(primary_button(
+                            cx.theme(),
+                            "save-settings",
+                            "保存配置",
+                            false,
+                            cx.listener(|this, _, window, cx| this.save_settings(window, cx)),
+                        )),
                     ),
             )
             .into_any_element()
@@ -3064,7 +3427,7 @@ impl DesktopApp {
             .rounded(radius)
             .border_1()
             .border_color(border)
-            .bg(cx.theme().background)
+            .bg(cx.theme().secondary)
             .child(div().text_xl().font_semibold().child("诊断 / 日志"))
             .child(div().text_sm().child(format!("配置：{config_path}")))
             .child(div().text_sm().child(format!("数据目录：{data_dir}")))
@@ -3080,17 +3443,17 @@ impl DesktopApp {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        Button::new("run-diagnostics")
-                            .label(if busy {
-                                "执行中…"
-                            } else {
-                                "运行 diagnostics"
-                            })
-                            .outline()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_diagnostics(cx))),
-                    )
+                    .child(secondary_button(
+                        cx.theme(),
+                        "run-diagnostics",
+                        if busy {
+                            "执行中…"
+                        } else {
+                            "运行 diagnostics"
+                        },
+                        busy,
+                        cx.listener(|this, _, _, cx| this.start_diagnostics(cx)),
+                    ))
                     .child(Button::new("clear-log").label("清空日志").ghost().on_click(
                         cx.listener(|this, _, _, cx| {
                             this.log.clear();
