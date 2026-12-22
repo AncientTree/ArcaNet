@@ -138,6 +138,8 @@ pub struct PeerSnapshot {
     pub is_relay: bool,
     pub is_bootstrap: bool,
     pub rtt_ms: Option<u64>,
+    /// True when the current connection goes through a relay circuit.
+    pub via_relay: bool,
 }
 
 /// Status shared between the long-running peer loop and the local HTTP API.
@@ -2937,7 +2939,7 @@ fn task_to_state(task: PeerTask, manifest_dir: &Path) -> Result<PeerTaskState> {
 fn update_daemon_status(
     status: &Arc<Mutex<DaemonStatus>>,
     local_peer_id: PeerId,
-    connected_peers: impl Iterator<Item = PeerId>,
+    connected_peers: impl Iterator<Item = (PeerId, bool)>,
     relay_peers: &HashSet<PeerId>,
     peer_rtts: &HashMap<PeerId, Duration>,
     boot_ids: &HashSet<PeerId>,
@@ -2946,12 +2948,13 @@ fn update_daemon_status(
     let (current_task, last_result, last_result_seq) = task_info;
     let local = local_peer_id;
     let mut list: Vec<PeerSnapshot> = connected_peers
-        .filter(|p| *p != local)
-        .map(|peer| PeerSnapshot {
+        .filter(|(p, _)| *p != local)
+        .map(|(peer, via_relay)| PeerSnapshot {
             peer_id: peer.to_string(),
             is_relay: relay_peers.contains(&peer),
             is_bootstrap: boot_ids.contains(&peer),
             rtt_ms: peer_rtts.get(&peer).map(|d| d.as_millis() as u64),
+            via_relay,
         })
         .collect();
     list.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
@@ -3023,7 +3026,7 @@ pub async fn run_peer_node(
         update_daemon_status(
             status,
             local_peer_id,
-            std::iter::empty(),
+            std::iter::empty::<(PeerId, bool)>(),
             &HashSet::new(),
             &HashMap::new(),
             &HashSet::new(),
@@ -3094,6 +3097,7 @@ pub async fn run_peer_node(
         HashMap::new();
     let mut reserved_relays: HashSet<PeerId> = HashSet::new();
     let mut peer_rtts: HashMap<PeerId, Duration> = HashMap::new();
+    let mut peer_relayed: HashMap<PeerId, bool> = HashMap::new();
     let mut relay_peers: HashSet<PeerId> = HashSet::new();
     let mut peer_addrs: HashMap<PeerId, Multiaddr> = HashMap::new();
     let mut pending_providers: std::collections::VecDeque<String> =
@@ -3149,7 +3153,8 @@ pub async fn run_peer_node(
                         warn!("[Incoming Connection Error] from={} err={}", send_back_addr, error);
                     }
                     SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
-                        let is_relayed = endpoint.get_remote_address().to_string().contains("/p2p-circuit");
+                        let is_relayed = endpoint.is_relayed();
+                        peer_relayed.insert(peer_id, is_relayed);
                         info!(
                             "[Connected] Peer={} | Type={} | Addr={}",
                             peer_id,
@@ -3197,6 +3202,7 @@ pub async fn run_peer_node(
                     }
                     SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
                         peer_addrs.remove(&peer_id);
+                        peer_relayed.remove(&peer_id);
                         info!("[Disconnected] Peer={} cause={:?}", peer_id, cause);
                     }
                     SwarmEvent::Behaviour(PeerBehaviourEvent::Identify(identify::Event::Received {
@@ -3582,7 +3588,7 @@ pub async fn run_peer_node(
                         update_daemon_status(
                             status,
                             local_peer_id,
-                            swarm.connected_peers().copied(),
+                            swarm.connected_peers().map(|p| (*p, peer_relayed.get(p).copied().unwrap_or(false))),
                             &relay_peers,
                             &peer_rtts,
                             &boot_ids,
@@ -3596,7 +3602,7 @@ pub async fn run_peer_node(
                     update_daemon_status(
                         status,
                         local_peer_id,
-                        swarm.connected_peers().copied(),
+                        swarm.connected_peers().map(|p| (*p, peer_relayed.get(p).copied().unwrap_or(false))),
                         &relay_peers,
                         &peer_rtts,
                         &boot_ids,
@@ -3635,7 +3641,7 @@ pub async fn run_peer_node(
                                 update_daemon_status(
                                     status,
                                     local_peer_id,
-                                    swarm.connected_peers().copied(),
+                                    swarm.connected_peers().map(|p| (*p, peer_relayed.get(p).copied().unwrap_or(false))),
                                     &relay_peers,
                                     &peer_rtts,
                                     &boot_ids,
@@ -3656,7 +3662,7 @@ pub async fn run_peer_node(
                                 update_daemon_status(
                                     status,
                                     local_peer_id,
-                                    swarm.connected_peers().copied(),
+                                    swarm.connected_peers().map(|p| (*p, peer_relayed.get(p).copied().unwrap_or(false))),
                                     &relay_peers,
                                     &peer_rtts,
                                     &boot_ids,

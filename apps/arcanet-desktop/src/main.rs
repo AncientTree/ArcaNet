@@ -10,18 +10,20 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arcanet_config::{Config, NodeMode};
 use arcanet_core::{BookMetadata, ManifestEnvelope};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonVariants as _, Toggle, ToggleGroup},
     h_flex,
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement,
     switch::Switch,
-    v_flex, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, Theme,
+    ThemeMode, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::TaskExt as _;
@@ -142,16 +144,23 @@ impl Page {
         }
     }
 
-    fn icon(self) -> &'static str {
+    fn icon(self) -> IconName {
         match self {
-            Page::Dashboard => "◉",
-            Page::Library => "▤",
-            Page::Download => "↓",
-            Page::Upload => "↑",
-            Page::Network => "⇄",
-            Page::Settings => "⚙",
-            Page::Diagnostics => "◎",
+            Page::Dashboard => IconName::LayoutDashboard,
+            Page::Library => IconName::BookOpen,
+            Page::Download => IconName::Download,
+            Page::Upload => IconName::Upload,
+            Page::Network => IconName::ArrowLeftRight,
+            Page::Settings => IconName::Settings,
+            Page::Diagnostics => IconName::Terminal,
         }
+    }
+}
+
+fn theme_mode_for(value: &str) -> ThemeMode {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "light" => ThemeMode::Light,
+        _ => ThemeMode::Dark,
     }
 }
 
@@ -361,6 +370,7 @@ struct PeerView {
     peer_id: String,
     is_relay: bool,
     rtt_ms: Option<u64>,
+    via_relay: bool,
 }
 
 #[derive(Clone, Default)]
@@ -826,7 +836,7 @@ struct DesktopApp {
     // Settings form
     cfg_data_dir: Entity<InputState>,
     cfg_quota_gb: Entity<InputState>,
-    cfg_mode: Entity<InputState>,
+    cfg_mode: NodeMode,
     cfg_port: Entity<InputState>,
     cfg_public_ip: Entity<InputState>,
     bootstrap_tags: Vec<String>,
@@ -836,8 +846,9 @@ struct DesktopApp {
     target_draft: Entity<InputState>,
     target_error: Option<String>,
     cfg_volunteer_name: Entity<InputState>,
-    cfg_language: Entity<InputState>,
-    cfg_log_level: Entity<InputState>,
+    cfg_language: String,
+    cfg_log_level: String,
+    cfg_theme: String,
     consent: Rc<Cell<bool>>,
     // Runtime state
     dashboard: DashboardStats,
@@ -852,6 +863,8 @@ struct DesktopApp {
     busy: bool,
     task_label: String,
     log: String,
+    log_drawer_open: bool,
+    copied_md5: Option<(String, Instant)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -875,10 +888,12 @@ impl Drop for DesktopApp {
 impl DesktopApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (config, config_path) = load_config();
+        Theme::change(theme_mode_for(&config.ui.theme), Some(window), cx);
         let all_books = Rc::new(load_books(&config));
         let rows = Rc::new(filter_books(&all_books, ""));
         let input_state = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索书名 / 作者 / md5 / duxiu / book_id")
+            InputState::new(window, cx)
+                .placeholder("搜索文件名 / 书名 / 作者 / MD5 / duxiu / book_id")
         });
         let download_alias = cx.new(|cx| {
             InputState::new(window, cx)
@@ -894,7 +909,7 @@ impl DesktopApp {
         let upload_author = cx.new(|cx| InputState::new(window, cx).placeholder("作者（可选）"));
         let import_pack = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("数据包目录或文件绝对路径（如 ATor/AA upload_files 解包目录）")
+                .placeholder("数据包目录或文件绝对路径（如 ATor/AAC upload_files 解包目录）")
         });
         let import_metadata = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
@@ -909,8 +924,6 @@ impl DesktopApp {
         let cfg_quota_gb = cx.new(|cx| {
             InputState::new(window, cx).default_value(format_gib(config.network.quota_bytes))
         });
-        let cfg_mode =
-            cx.new(|cx| InputState::new(window, cx).default_value(config.network.mode.to_string()));
         let cfg_port =
             cx.new(|cx| InputState::new(window, cx).default_value(config.network.port.to_string()));
         let cfg_public_ip = cx
@@ -924,10 +937,10 @@ impl DesktopApp {
         let cfg_volunteer_name = cx.new(|cx| {
             InputState::new(window, cx).default_value(config.volunteer.display_name.clone())
         });
-        let cfg_language =
-            cx.new(|cx| InputState::new(window, cx).default_value(config.ui.language.clone()));
-        let cfg_log_level =
-            cx.new(|cx| InputState::new(window, cx).default_value(config.log.level.clone()));
+        let initial_mode = config.network.mode;
+        let initial_language = config.ui.language.clone();
+        let initial_log_level = config.log.level.clone();
+        let initial_theme = config.ui.theme.clone();
 
         let mut subscriptions = vec![cx.subscribe_in(&input_state, window, {
             let input_state = input_state.clone();
@@ -994,7 +1007,7 @@ impl DesktopApp {
             import_metadata,
             cfg_data_dir,
             cfg_quota_gb,
-            cfg_mode,
+            cfg_mode: initial_mode,
             cfg_port,
             cfg_public_ip,
             bootstrap_tags: initial_bootstraps,
@@ -1004,8 +1017,9 @@ impl DesktopApp {
             target_draft,
             target_error: None,
             cfg_volunteer_name,
-            cfg_language,
-            cfg_log_level,
+            cfg_language: initial_language,
+            cfg_log_level: initial_log_level,
+            cfg_theme: initial_theme,
             dashboard,
             daemon: DaemonView::default(),
             api_addr: api_connect_addr(&api_bind),
@@ -1018,6 +1032,8 @@ impl DesktopApp {
             busy: false,
             task_label: String::new(),
             log: String::new(),
+            log_drawer_open: false,
+            copied_md5: None,
             _subscriptions: subscriptions,
         };
         // macOS Cmd+Q quits via the app event loop, which may not drop the view;
@@ -1107,6 +1123,10 @@ impl DesktopApp {
                                             .and_then(|v| v.as_bool())
                                             .unwrap_or(false),
                                         rtt_ms: item.get("rtt_ms").and_then(|v| v.as_u64()),
+                                        via_relay: item
+                                            .get("via_relay")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false),
                                     })
                                 })
                                 .collect()
@@ -1410,6 +1430,31 @@ impl DesktopApp {
         self.submit_api_task(label, "/api/v1/tasks/import", body, cx);
     }
 
+    fn choose_import_pack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(base) = pick_folder_dialog() else {
+            return;
+        };
+        let path = base.display().to_string();
+        let pack = self.import_pack.clone();
+        pack.update(cx, |state, cx| state.set_value(path.clone(), window, cx));
+        cx.notify();
+    }
+
+    fn choose_import_metadata(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = pick_files_dialog();
+        if picked.is_empty() {
+            return;
+        }
+        let paths = picked
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let metadata = self.import_metadata.clone();
+        metadata.update(cx, |state, cx| state.set_value(paths, window, cx));
+        cx.notify();
+    }
+
     fn start_rebalance(&mut self, dry_run: bool, cx: &mut Context<Self>) {
         let label = if dry_run {
             "Rebalance 预览"
@@ -1536,29 +1581,19 @@ impl DesktopApp {
         }
     }
 
-    fn save_settings(&mut self, cx: &mut Context<Self>) {
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let data_dir = self.cfg_data_dir.read(cx).value().trim().to_string();
         let quota_raw = self.cfg_quota_gb.read(cx).value().trim().to_string();
-        let mode_raw = self.cfg_mode.read(cx).value().trim().to_lowercase();
+        let mode = self.cfg_mode;
         let port_raw = self.cfg_port.read(cx).value().trim().to_string();
         let public_ip = self.cfg_public_ip.read(cx).value().trim().to_string();
         let bootstraps = self.bootstrap_tags.clone();
         let upload_targets = self.target_tags.clone();
         let volunteer_name = self.cfg_volunteer_name.read(cx).value().trim().to_string();
-        let language = self.cfg_language.read(cx).value().trim().to_string();
-        let log_level = self.cfg_log_level.read(cx).value().trim().to_string();
+        let language = self.cfg_language.clone();
+        let log_level = self.cfg_log_level.clone();
+        let theme_setting = self.cfg_theme.clone();
 
-        let mode = match mode_raw.as_str() {
-            "peer" => NodeMode::Peer,
-            "relay" => NodeMode::Relay,
-            other => {
-                self.append_log(&format!(
-                    "设置失败：network.mode 只能是 peer 或 relay，收到 {other:?}"
-                ));
-                cx.notify();
-                return;
-            }
-        };
         let port: u16 = match port_raw.parse() {
             Ok(port) => port,
             Err(_) => {
@@ -1588,6 +1623,7 @@ impl DesktopApp {
         next.volunteer.display_name = volunteer_name;
         next.volunteer.consent_attribution = self.consent.get();
         next.ui.language = language;
+        next.ui.theme = theme_setting.clone();
         next.log.level = log_level;
         match next.save(&self.config_path) {
             Ok(()) => {
@@ -1596,6 +1632,7 @@ impl DesktopApp {
                     self.config_path.display()
                 );
                 self.config = next;
+                Theme::change(theme_mode_for(&theme_setting), Some(window), cx);
                 self.reload_books(cx);
                 self.log.clear();
                 self.append_log(&msg);
@@ -1610,11 +1647,25 @@ impl DesktopApp {
     fn nav_button(&self, page: Page, cx: &mut Context<Self>) -> Button {
         let active = self.page == page;
         Button::new(("nav", page as usize))
-            .label(format!("{}  {}", page.icon(), page.title()))
             .small()
             .when(active, |b| b.primary())
             .when(!active, |b| b.ghost())
             .w_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(page.icon()).small()),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(page.title())),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.page = page;
                 cx.notify();
@@ -1768,7 +1819,22 @@ impl DesktopApp {
                                 .child(peer_id_badge(&peer.peer_id, muted, cx.theme().link))
                                 .when(!rtt.is_empty(), |el| {
                                     el.child(div().text_xs().text_color(muted).child(rtt))
-                                }),
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(if peer.via_relay {
+                                            cx.theme().link
+                                        } else {
+                                            cx.theme().success
+                                        })
+                                        .child(if peer.via_relay {
+                                            "[RELAY]"
+                                        } else {
+                                            "[DIRECT]"
+                                        }),
+                                ),
                         )
                         .into_any_element(),
                 );
@@ -2070,6 +2136,9 @@ impl DesktopApp {
         let mut row_elements: Vec<AnyElement> = Vec::new();
         for (ix, row) in rows.iter().enumerate() {
             let md5_to_copy = row.md5.clone();
+            let copied = self.copied_md5.as_ref().is_some_and(|(md5, at)| {
+                *md5 == row.md5 && at.elapsed() < Duration::from_millis(1200)
+            });
             row_elements.push(
                 h_flex()
                     .w_full()
@@ -2131,9 +2200,9 @@ impl DesktopApp {
                             )
                             .child(
                                 Button::new(("copy-md5", ix))
-                                    .label("复制")
-                                    .xsmall()
-                                    .ghost()
+                                    .label(if copied { "已复制" } else { "复制" })
+                                    .small()
+                                    .outline()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if md5_to_copy.is_empty() {
                                             this.append_log("该条目没有 MD5");
@@ -2145,6 +2214,27 @@ impl DesktopApp {
                                                 "已复制 MD5: {}",
                                                 md5_to_copy
                                             ));
+                                            this.copied_md5 =
+                                                Some((md5_to_copy.clone(), Instant::now()));
+                                            let target_md5 = md5_to_copy.clone();
+                                            let task = cx.background_spawn(async move {
+                                                std::thread::sleep(Duration::from_millis(1200));
+                                                target_md5
+                                            });
+                                            cx.spawn(async move |this, cx| {
+                                                let md5 = task.await;
+                                                let _ = this.update(cx, |app, cx| {
+                                                    if app
+                                                        .copied_md5
+                                                        .as_ref()
+                                                        .is_some_and(|(m, _)| *m == md5)
+                                                    {
+                                                        app.copied_md5 = None;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
                                         }
                                         cx.notify();
                                     })),
@@ -2165,14 +2255,22 @@ impl DesktopApp {
             .bg(cx.theme().background)
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
-                    .justify_between()
+                    .gap_3()
                     .child(
                         div()
                             .text_xl()
                             .font_semibold()
                             .child(format!("本地书目 ({row_count}/{total})")),
                     )
+                    .child(
+                        div()
+                            .w(px(320.))
+                            .min_w_0()
+                            .child(Input::new(&self.input_state)),
+                    )
+                    .child(div().flex_1())
                     .child(
                         Button::new("refresh-library")
                             .label("刷新书目")
@@ -2424,17 +2522,49 @@ impl DesktopApp {
                     ),
             )
             .child(div().h(px(1.)).w_full().bg(cx.theme().border).my_2())
-            .child(div().text_lg().font_semibold().child("导入 ATor / Anna's Archive 数据包"))
+            .child(div().text_lg().font_semibold().child("导入外部归档数据包（AAC / ATor）"))
             .child(
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child("把本地已有数据包导入本机规范存储（Vault + 书目 manifest，按 book_id 去重）；可选 metadata 用于恢复标题/作者/duxiu_ssid。"),
+                    .child("导入本地外部归档数据包到规范存储（Vault + 书目 manifest，按 book_id 去重）；可选 metadata 用于恢复标题/作者/duxiu_ssid。"),
             )
             .child(div().text_sm().child("数据包目录或文件"))
-            .child(Input::new(&self.import_pack))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.import_pack)))
+                    .child(
+                        Button::new("pick-import-pack")
+                            .label("选择目录…")
+                            .small()
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_import_pack(window, cx)
+                            })),
+                    ),
+            )
             .child(div().text_sm().child("Metadata 路径（可选，逗号分隔）"))
-            .child(Input::new(&self.import_metadata))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.import_metadata)))
+                    .child(
+                        Button::new("pick-import-metadata")
+                            .label("选择文件…（可多选）")
+                            .small()
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_import_metadata(window, cx)
+                            })),
+                    ),
+            )
             .child(
                 h_flex()
                     .flex_wrap()
@@ -2459,7 +2589,7 @@ impl DesktopApp {
                 div()
                     .text_xs()
                     .text_color(muted)
-                    .child("仅导入到本地不需要 4 个在线节点，单节点即可导入；运行中的 GUI 节点会把本地分片与加密 Manifest 公告给网络，并响应其他 peer 的下载请求。导入并分发会额外执行 Rebalance（要求本机 + 3 个在线普通 peer）。"),
+                    .child("仅导入到本地不需要 4 个在线节点，单节点即可导入；运行中的 GUI 节点会把本地分片与加密 Manifest 公告给网络，并响应其他 peer 的下载请求。仅在本机保存并向网络提供分片，不做多节点分发；正式分享建议使用分发选项（需 4 个存储节点）。"),
             )
             .into_any_element()
     }
@@ -2640,11 +2770,111 @@ impl DesktopApp {
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
+        let card_bg = cx.theme().secondary;
         let radius = cx.theme().radius_lg;
         let config_path = redact_path(&self.config_path);
         let consent_on = self.consent.get();
         let bootstrap_draft_text = self.bootstrap_draft.read(cx).value().trim().to_string();
         let target_draft_text = self.target_draft.read(cx).value().trim().to_string();
+        let bootstrap_editor = self.render_tag_editor(
+            TagEditorData {
+                title: "引导/中继地址 network.bootstraps（输入后按 Enter 或点击“添加”录入）",
+                kind: TagKind::Bootstrap,
+                tags: &self.bootstrap_tags,
+                draft: &self.bootstrap_draft,
+                draft_text: &bootstrap_draft_text,
+                error: self.bootstrap_error.as_deref(),
+            },
+            cx,
+        );
+        let target_editor = self.render_tag_editor(
+            TagEditorData {
+                title: "上传目标 tasks.upload_targets（仅普通 peer 的 PeerId，中继会被自动排除）",
+                kind: TagKind::Target,
+                tags: &self.target_tags,
+                draft: &self.target_draft,
+                draft_text: &target_draft_text,
+                error: self.target_error.as_deref(),
+            },
+            cx,
+        );
+        let mode_peer = self.cfg_mode == NodeMode::Peer;
+        let theme_light = self.cfg_theme.eq_ignore_ascii_case("light");
+        let current_log = self.cfg_log_level.to_ascii_lowercase();
+        let levels = ["trace", "debug", "info", "warn", "error"];
+        let mode_group = ToggleGroup::new("cfg-mode")
+            .segmented()
+            .single()
+            .small()
+            .child(
+                Toggle::new("mode-peer")
+                    .label("peer（普通节点）")
+                    .checked(mode_peer),
+            )
+            .child(
+                Toggle::new("mode-relay")
+                    .label("relay（中继/引导）")
+                    .checked(!mode_peer),
+            )
+            .on_click(cx.listener(|this, next: &Vec<bool>, _, cx| {
+                if let Some(ix) = next.iter().position(|checked| *checked) {
+                    this.cfg_mode = if ix == 0 {
+                        NodeMode::Peer
+                    } else {
+                        NodeMode::Relay
+                    };
+                    cx.notify();
+                }
+            }));
+        let language_group = ToggleGroup::new("cfg-language")
+            .segmented()
+            .single()
+            .small()
+            .child(
+                Toggle::new("lang-zh")
+                    .label("简体中文 (zh-CN)")
+                    .checked(true),
+            )
+            .on_click(cx.listener(|this, _next: &Vec<bool>, _, cx| {
+                this.cfg_language = "zh-CN".to_string();
+                cx.notify();
+            }));
+        let theme_group = ToggleGroup::new("cfg-theme")
+            .segmented()
+            .single()
+            .small()
+            .child(
+                Toggle::new("theme-dark")
+                    .label("深色")
+                    .checked(!theme_light),
+            )
+            .child(
+                Toggle::new("theme-light")
+                    .label("浅色")
+                    .checked(theme_light),
+            )
+            .on_click(cx.listener(|this, next: &Vec<bool>, _, cx| {
+                if let Some(ix) = next.iter().position(|checked| *checked) {
+                    this.cfg_theme = if ix == 0 { "dark" } else { "light" }.to_string();
+                    cx.notify();
+                }
+            }));
+        let log_group = ToggleGroup::new("cfg-log-level")
+            .segmented()
+            .single()
+            .small()
+            .children(levels.iter().enumerate().map(|(ix, level)| {
+                Toggle::new(("log-level", ix))
+                    .label(*level)
+                    .checked(current_log == *level)
+            }))
+            .on_click(cx.listener(move |this, next: &Vec<bool>, _, cx| {
+                if let Some(ix) = next.iter().position(|checked| *checked) {
+                    this.cfg_log_level = levels[ix].to_string();
+                    cx.notify();
+                }
+            }));
+
         v_flex()
             .id("settings-page")
             .flex_1()
@@ -2652,23 +2882,29 @@ impl DesktopApp {
             .m_3()
             .overflow_y_scrollbar()
             .p_4()
-            .gap_3()
             .rounded(radius)
             .border_1()
             .border_color(border)
             .bg(cx.theme().background)
-            .child(div().text_xl().font_semibold().child("设置"))
-            .child(div().text_xs().text_color(muted).child(format!(
-                "与 CLI 共用配置文件：{config_path}（保存后立即生效于后续命令）"
-            )))
             .child(
-                h_flex()
-                    .gap_6()
-                    .items_start()
+                v_flex()
+                    .w_full()
+                    .max_w(px(760.))
+                    .gap_3()
+                    .child(div().text_xl().font_semibold().child("设置"))
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "与 CLI 共用配置文件：{config_path}（保存后立即生效于后续命令）"
+                    )))
                     .child(
                         v_flex()
-                            .flex_1()
-                            .gap_2()
+                            .w_full()
+                            .p_4()
+                            .gap_3()
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(div().text_lg().font_semibold().child("基础存储"))
                             .child(
                                 v_flex()
                                     .gap_1()
@@ -2704,12 +2940,24 @@ impl DesktopApp {
                                 "存储配额 network.quota_bytes（GiB，至少 1；relay 不存书）",
                                 &self.cfg_quota_gb,
                                 muted,
-                            ))
-                            .child(Self::settings_field(
-                                "节点模式 network.mode（peer / relay）",
-                                &self.cfg_mode,
-                                muted,
-                            ))
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_4()
+                            .gap_3()
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(div().text_lg().font_semibold().child("网络连接"))
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_sm().child("节点模式 network.mode"))
+                                    .child(mode_group),
+                            )
                             .child(Self::settings_field(
                                 "监听端口 network.port",
                                 &self.cfg_port,
@@ -2719,29 +2967,46 @@ impl DesktopApp {
                                 "公网 IP/域名 network.public_ip",
                                 &self.cfg_public_ip,
                                 muted,
-                            )),
+                            ))
+                            .child(bootstrap_editor)
+                            .child(target_editor),
                     )
                     .child(
                         v_flex()
-                            .flex_1()
-                            .gap_2()
+                            .w_full()
+                            .p_4()
+                            .gap_3()
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(div().text_lg().font_semibold().child("界面与署名"))
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_sm().child("界面语言 ui.language"))
+                                    .child(language_group),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_sm().child("界面主题 ui.theme"))
+                                    .child(theme_group),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_sm().child("日志级别 log.level"))
+                                    .child(log_group),
+                            )
                             .child(Self::settings_field(
                                 "志愿者署名 volunteer.display_name",
                                 &self.cfg_volunteer_name,
                                 muted,
                             ))
-                            .child(Self::settings_field(
-                                "界面语言 ui.language",
-                                &self.cfg_language,
-                                muted,
-                            ))
-                            .child(Self::settings_field(
-                                "日志级别 log.level",
-                                &self.cfg_log_level,
-                                muted,
-                            ))
                             .child(
                                 h_flex()
+                                    .w_full()
                                     .items_center()
                                     .gap_3()
                                     .child({
@@ -2769,35 +3034,15 @@ impl DesktopApp {
                                             }),
                                     ),
                             ),
+                    )
+                    .child(
+                        Button::new("save-settings")
+                            .label("保存配置")
+                            .primary()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_settings(window, cx)),
+                            ),
                     ),
-            )
-            .child(self.render_tag_editor(
-                TagEditorData {
-                    title: "引导/中继地址 network.bootstraps（输入后按 Enter 或点击“添加”录入，无需手输逗号/引号）",
-                    kind: TagKind::Bootstrap,
-                    tags: &self.bootstrap_tags,
-                    draft: &self.bootstrap_draft,
-                    draft_text: &bootstrap_draft_text,
-                    error: self.bootstrap_error.as_deref(),
-                },
-                cx,
-            ))
-            .child(self.render_tag_editor(
-                TagEditorData {
-                    title: "上传目标 tasks.upload_targets（仅普通 peer 的 PeerId，中继会被自动排除）",
-                    kind: TagKind::Target,
-                    tags: &self.target_tags,
-                    draft: &self.target_draft,
-                    draft_text: &target_draft_text,
-                    error: self.target_error.as_deref(),
-                },
-                cx,
-            ))
-            .child(
-                Button::new("save-settings")
-                    .label("保存配置")
-                    .primary()
-                    .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
             )
             .into_any_element()
     }
@@ -2855,6 +3100,120 @@ impl DesktopApp {
             )
             .into_any_element()
     }
+
+    fn render_log_drawer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let log_text = if self.log.trim().is_empty() {
+            "任务输出会显示在这里。".to_string()
+        } else {
+            self.log.clone()
+        };
+        let log_color = if self.log.trim().is_empty() {
+            muted
+        } else {
+            cx.theme().foreground
+        };
+        v_flex()
+            .h(px(150.))
+            .w_full()
+            .p_2()
+            .gap_1()
+            .border_t_1()
+            .border_color(border)
+            .bg(cx.theme().secondary)
+            .child(div().text_xs().text_color(muted).child("运行日志"))
+            .child(
+                div()
+                    .id("task-log")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .text_xs()
+                    .text_color(log_color)
+                    .child(log_text),
+            )
+            .into_any_element()
+    }
+
+    fn render_status_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let success = cx.theme().success;
+        let danger = cx.theme().danger;
+        let link = cx.theme().link;
+        let daemon = &self.daemon;
+        let stats = &self.dashboard;
+        let peer_id = if daemon.peer_id.is_empty() {
+            stats.peer_id.clone().unwrap_or_default()
+        } else {
+            daemon.peer_id.clone()
+        };
+        let peer_short = if peer_id.is_empty() {
+            "PeerId —".to_string()
+        } else {
+            let (prefix, tail) = peer_id_display_parts(&peer_id);
+            format!("PeerId {prefix}{tail}")
+        };
+        let (dot_color, status_text) = if self.busy {
+            (link, format!("任务执行中：{}", self.task_label))
+        } else if daemon.running {
+            (
+                success,
+                if self.node_owned {
+                    "节点运行中（GUI 托管）".to_string()
+                } else {
+                    "节点运行中（附着 CLI）".to_string()
+                },
+            )
+        } else if self.node_starting {
+            (link, "节点启动中…".to_string())
+        } else {
+            (danger, "节点未运行".to_string())
+        };
+        let storage_nodes = 1 + daemon.online_peers;
+        let vault_text = format!(
+            "Vault {}/{}",
+            format_size(stats.vault_bytes),
+            format_size(stats.quota_bytes)
+        );
+        let log_label = if self.log_drawer_open {
+            "日志 ▼"
+        } else {
+            "日志 ▲"
+        };
+        h_flex()
+            .h(px(24.))
+            .w_full()
+            .px_3()
+            .gap_3()
+            .items_center()
+            .border_t_1()
+            .border_color(border)
+            .bg(cx.theme().secondary)
+            .text_xs()
+            .child(div().text_color(dot_color).child("●"))
+            .child(div().text_color(muted).child(status_text))
+            .child(
+                div()
+                    .text_color(muted)
+                    .child(format!("存储节点 {storage_nodes}/4")),
+            )
+            .child(div().text_color(muted).child(vault_text))
+            .child(div().text_color(muted).child(peer_short))
+            .child(div().flex_1())
+            .child(
+                Button::new("toggle-log-drawer")
+                    .label(log_label)
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.log_drawer_open = !this.log_drawer_open;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for DesktopApp {
@@ -2862,19 +3221,6 @@ impl Render for DesktopApp {
         let muted_color = cx.theme().muted_foreground;
         let border_color = cx.theme().border;
         let book_count = self.all_books.len();
-        let busy_text = if self.busy {
-            format!("任务执行中：{}", self.task_label)
-        } else if self.daemon.running {
-            if self.node_owned {
-                "节点：运行中（GUI 托管）".to_string()
-            } else {
-                "节点：运行中（附着 CLI）".to_string()
-            }
-        } else if self.node_starting {
-            "节点：启动中…".to_string()
-        } else {
-            "节点：未运行".to_string()
-        };
         let page = self.page;
         let nav_buttons: Vec<Button> = Page::ALL
             .into_iter()
@@ -2889,16 +3235,12 @@ impl Render for DesktopApp {
             Page::Settings => self.render_settings(cx),
             Page::Diagnostics => self.render_diagnostics(cx),
         };
-        let log_text = if self.log.trim().is_empty() {
-            "任务输出会显示在这里。".to_string()
+        let log_drawer = if self.log_drawer_open {
+            Some(self.render_log_drawer(cx))
         } else {
-            self.log.clone()
+            None
         };
-        let log_color = if self.log.trim().is_empty() {
-            muted_color
-        } else {
-            cx.theme().foreground
-        };
+        let status_bar = self.render_status_bar(cx);
 
         h_flex()
             .size_full()
@@ -2922,8 +3264,7 @@ impl Render for DesktopApp {
                     )
                     .child(div().h(px(6.)))
                     .children(nav_buttons)
-                    .child(div().flex_1())
-                    .child(div().text_xs().text_color(muted_color).child(busy_text)),
+                    .child(div().flex_1()),
             )
             .child(
                 v_flex()
@@ -2982,28 +3323,15 @@ impl Render for DesktopApp {
                                     })),
                             ),
                     )
-                    .child(h_flex().flex_1().min_h_0().child(content))
                     .child(
-                        v_flex()
-                            .h(px(140.))
-                            .w_full()
-                            .p_2()
-                            .gap_1()
-                            .border_t_1()
-                            .border_color(border_color)
-                            .bg(cx.theme().secondary)
-                            .child(div().text_xs().text_color(muted_color).child("运行日志"))
-                            .child(
-                                div()
-                                    .id("task-log")
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scrollbar()
-                                    .text_xs()
-                                    .text_color(log_color)
-                                    .child(log_text),
-                            ),
-                    ),
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .items_stretch()
+                            .child(content),
+                    )
+                    .when_some(log_drawer, |el, drawer| el.child(drawer))
+                    .child(status_bar),
             )
     }
 }
