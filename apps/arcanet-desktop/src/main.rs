@@ -22,8 +22,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement,
     switch::Switch,
-    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, Theme,
-    ThemeMode, WindowExt as _,
+    v_flex, ActiveTheme as _, Icon, Sizable as _, StyledExt as _, Theme, ThemeMode, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::TaskExt as _;
@@ -78,6 +77,48 @@ fn apply_app_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut Contex
             theme.colors.status_bar_border = hex_color(0x323238);
             theme.colors.selection = hex_color(0x264f78);
         });
+    } else {
+        Theme::update(cx, |theme| {
+            theme.colors.background = hex_color(0xf3f4f6);
+            theme.colors.secondary = hex_color(0xffffff);
+            theme.colors.border = hex_color(0xd4d4d8);
+            theme.colors.input = hex_color(0xbdbdc7);
+            theme.colors.ring = hex_color(0x0066b8);
+            theme.colors.primary = hex_color(0x0066b8);
+            theme.colors.primary_hover = hex_color(0x118ad8);
+            theme.colors.primary_active = hex_color(0x005a9e);
+            theme.colors.primary_foreground = hex_color(0xffffff);
+            theme.colors.button = hex_color(0xf4f4f5);
+            theme.colors.button_hover = hex_color(0xe4e4e7);
+            theme.colors.button_active = hex_color(0xd4d4d8);
+            theme.colors.button_foreground = hex_color(0x18181b);
+            theme.colors.button_primary = hex_color(0x0066b8);
+            theme.colors.button_primary_hover = hex_color(0x118ad8);
+            theme.colors.button_primary_active = hex_color(0x005a9e);
+            theme.colors.button_primary_foreground = hex_color(0xffffff);
+            theme.colors.button_secondary = hex_color(0xf4f4f5);
+            theme.colors.button_secondary_hover = hex_color(0xe4e4e7);
+            theme.colors.button_secondary_active = hex_color(0xd4d4d8);
+            theme.colors.button_secondary_foreground = hex_color(0x18181b);
+            theme.colors.secondary_foreground = hex_color(0x374151);
+            theme.colors.secondary_hover = hex_color(0xe5e7eb);
+            theme.colors.secondary_active = hex_color(0xd4d4d8);
+            theme.colors.foreground = hex_color(0x18181b);
+            theme.colors.muted_foreground = hex_color(0x4b5563);
+            theme.colors.muted = hex_color(0xe5e7eb);
+            theme.colors.link = hex_color(0x0066b8);
+            theme.colors.success = hex_color(0x0f766e);
+            theme.colors.danger = hex_color(0xdc2626);
+            theme.colors.accent = hex_color(0xe0effc);
+            theme.colors.accent_foreground = hex_color(0x005a9e);
+            theme.colors.list_hover = hex_color(0xe5e7eb);
+            theme.colors.sidebar = hex_color(0xeceef1);
+            theme.colors.sidebar_border = hex_color(0xd4d4d8);
+            theme.colors.status_bar = hex_color(0xe5e7eb);
+            theme.colors.status_bar_border = hex_color(0xcbd5e1);
+            theme.colors.popover = hex_color(0xffffff);
+            theme.colors.selection = hex_color(0xcfe4f8);
+        });
     }
 }
 
@@ -86,7 +127,7 @@ fn styled_input(state: &Entity<InputState>, theme: &Theme) -> Input {
     if theme.is_dark() {
         input.bg(hex_color(0x2b2b30))
     } else {
-        input
+        input.bg(hex_color(0xffffff))
     }
 }
 
@@ -107,26 +148,27 @@ fn secondary_button(
         )
     } else {
         (
-            theme.button,
-            theme.button_hover,
-            theme.border,
-            theme.button_foreground,
+            hex_color(0xf4f4f5),
+            hex_color(0xe4e4e7),
+            hex_color(0xc4c4cc),
+            hex_color(0x18181b),
         )
     };
     div()
         .id(id)
-        .h(px(28.))
-        .px(px(10.))
+        .h(px(30.))
+        .px(px(12.))
         .rounded(theme.radius)
         .border_1()
         .border_color(border)
         .bg(bg)
         .text_xs()
+        .line_height(relative(1.0))
         .text_color(fg)
-        .child(label)
         .flex()
         .items_center()
         .justify_center()
+        .child(div().line_height(relative(1.0)).pb(px(1.)).child(label))
         .when(disabled, |el| el.opacity(0.5))
         .when(!disabled, |el| {
             el.cursor_pointer()
@@ -152,9 +194,9 @@ fn primary_button(
         )
     } else {
         (
-            theme.button_primary,
-            theme.button_primary_hover,
-            theme.button_primary_foreground,
+            hex_color(0x0066b8),
+            hex_color(0x005a9e),
+            hex_color(0xffffff),
         )
     };
     div()
@@ -165,11 +207,46 @@ fn primary_button(
         .bg(bg)
         .text_sm()
         .font_semibold()
+        .line_height(relative(1.0))
         .text_color(fg)
-        .child(label)
         .flex()
         .items_center()
         .justify_center()
+        .child(div().line_height(relative(1.0)).pb(px(1.)).child(label))
+        .when(disabled, |el| el.opacity(0.5))
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(on_click)
+        })
+        .into_any_element()
+}
+
+fn ghost_button(
+    theme: &Theme,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    let (fg, hover) = if theme.is_dark() {
+        (hex_color(0xa1a1aa), hex_color(0x2a2a31))
+    } else {
+        (hex_color(0x4b5563), hex_color(0xe5e7eb))
+    };
+    div()
+        .id(id)
+        .h(px(30.))
+        .px(px(10.))
+        .rounded(theme.radius)
+        .text_xs()
+        .line_height(relative(1.0))
+        .text_color(fg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().line_height(relative(1.0)).pb(px(1.)).child(label))
         .when(disabled, |el| el.opacity(0.5))
         .when(!disabled, |el| {
             el.cursor_pointer()
@@ -1706,6 +1783,20 @@ impl DesktopApp {
         cx.notify();
     }
 
+    fn clear_tags(&mut self, kind: TagKind, cx: &mut Context<Self>) {
+        match kind {
+            TagKind::Bootstrap => {
+                self.bootstrap_tags.clear();
+                self.bootstrap_error = None;
+            }
+            TagKind::Target => {
+                self.target_tags.clear();
+                self.target_error = None;
+            }
+        }
+        cx.notify();
+    }
+
     fn choose_data_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(base) = pick_folder_dialog() else {
             return;
@@ -1794,32 +1885,75 @@ impl DesktopApp {
         cx.notify();
     }
 
-    fn nav_button(&self, page: Page, cx: &mut Context<Self>) -> Button {
+    fn nav_button(&self, page: Page, cx: &mut Context<Self>) -> AnyElement {
         let active = self.page == page;
-        Button::new(("nav", page as usize))
-            .small()
-            .when(active, |b| b.primary())
-            .when(!active, |b| b.ghost())
-            .w_full()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(20.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(page.icon()).small()),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(page.title())),
+        let theme = cx.theme();
+        let (active_bg, active_fg, indicator, idle_fg, hover_bg) = if theme.is_dark() {
+            (
+                hex_color(0x094771),
+                hex_color(0xffffff),
+                hex_color(0x007acc),
+                hex_color(0xa1a1aa),
+                hex_color(0x2a2a31),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.page = page;
-                cx.notify();
-            }))
+        } else {
+            (
+                hex_color(0xe0effc),
+                hex_color(0x005a9e),
+                hex_color(0x0066b8),
+                hex_color(0x4b5563),
+                hex_color(0xe5e7eb),
+            )
+        };
+        let fg = if active { active_fg } else { idle_fg };
+        let base = div()
+            .id(("nav", page as usize))
+            .h(px(34.))
+            .w_full()
+            .px(px(10.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_start()
+            .gap(px(8.))
+            .text_color(fg)
+            .child(
+                div()
+                    .w(px(3.))
+                    .h(px(20.))
+                    .rounded(px(2.))
+                    .when(active, |el| el.bg(indicator)),
+            )
+            .child(
+                div()
+                    .w(px(20.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(fg)
+                    .child(Icon::new(page.icon()).small()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .line_height(relative(1.0))
+                    .pb(px(1.))
+                    .child(page.title()),
+            );
+        let base = if active {
+            base.bg(active_bg).cursor_pointer()
+        } else {
+            base.cursor_pointer().hover(move |style| style.bg(hover_bg))
+        };
+        base.on_click(cx.listener(move |this, _, _, cx| {
+            this.page = page;
+            cx.notify();
+        }))
+        .into_any_element()
     }
 
     fn render_dashboard(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1863,6 +1997,7 @@ impl DesktopApp {
         };
 
         let mut relay_rows: Vec<AnyElement> = Vec::new();
+        let mut storage_summary: Option<AnyElement> = None;
         if !daemon.running {
             relay_rows.push(
                 div()
@@ -1894,21 +2029,75 @@ impl DesktopApp {
                         .into_any_element(),
                 );
             }
-            for peer in daemon.connected_peers.iter().filter(|p| p.is_relay) {
-                let addr = self
-                    .config
-                    .network
-                    .bootstraps
+            let mut listed_relays: Vec<String> = Vec::new();
+            // Configured relay/bootstrap nodes first, in config order.
+            for addr in &self.config.network.bootstraps {
+                let pid = addr.rsplit("/p2p/").next().unwrap_or("").to_string();
+                let host = bootstrap_host(addr);
+                if let Some(peer) = daemon
+                    .connected_peers
                     .iter()
-                    .find(|a| a.contains(&peer.peer_id))
-                    .map(|a| bootstrap_host(a))
-                    .unwrap_or_else(|| "relay".into());
+                    .find(|p| p.is_relay && p.peer_id == pid)
+                {
+                    listed_relays.push(pid);
+                    let rtt = peer
+                        .rtt_ms
+                        .map(|ms| format!(" · {ms} ms"))
+                        .unwrap_or_default();
+                    relay_rows.push(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().success)
+                                    .child("● 在线"),
+                            )
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .line_height(relative(1.0))
+                                            .pb(px(1.))
+                                            .child(format!("中继 {host} ·")),
+                                    )
+                                    .child(peer_id_badge(&peer.peer_id, muted, cx.theme().link))
+                                    .when(!rtt.is_empty(), |el| {
+                                        el.child(div().text_xs().text_color(muted).child(rtt))
+                                    }),
+                            )
+                            .into_any_element(),
+                    );
+                } else {
+                    relay_rows.push(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(format!("○ 未连接 {host}"))
+                            .into_any_element(),
+                    );
+                }
+            }
+            // Any connected relay not listed in bootstraps.
+            for peer in daemon.connected_peers.iter().filter(|p| p.is_relay) {
+                if listed_relays.contains(&peer.peer_id) {
+                    continue;
+                }
                 let rtt = peer
                     .rtt_ms
                     .map(|ms| format!(" · {ms} ms"))
                     .unwrap_or_default();
                 relay_rows.push(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .items_center()
                         .gap_2()
                         .child(
@@ -1919,9 +2108,16 @@ impl DesktopApp {
                         )
                         .child(
                             h_flex()
+                                .min_w_0()
                                 .items_center()
                                 .gap_1()
-                                .child(div().text_sm().child(format!("中继 {addr} ·")))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .line_height(relative(1.0))
+                                        .pb(px(1.))
+                                        .child("中继 relay ·"),
+                                )
                                 .child(peer_id_badge(&peer.peer_id, muted, cx.theme().link))
                                 .when(!rtt.is_empty(), |el| {
                                     el.child(div().text_xs().text_color(muted).child(rtt))
@@ -1930,29 +2126,22 @@ impl DesktopApp {
                         .into_any_element(),
                 );
             }
-            for addr in &self.config.network.bootstraps {
-                let pid = addr.rsplit("/p2p/").next().unwrap_or("");
-                if !daemon
-                    .connected_peers
-                    .iter()
-                    .any(|p| p.is_relay && p.peer_id == pid)
-                {
-                    relay_rows.push(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().danger)
-                            .child(format!("○ 未连接 {}", bootstrap_host(addr)))
-                            .into_any_element(),
-                    );
-                }
-            }
-            for peer in daemon.connected_peers.iter().filter(|p| !p.is_relay) {
+            // Ordinary peers sorted by RTT ascending.
+            let mut peers: Vec<&PeerView> = daemon
+                .connected_peers
+                .iter()
+                .filter(|p| !p.is_relay)
+                .collect();
+            peers.sort_by_key(|p| (p.rtt_ms.unwrap_or(u64::MAX), p.peer_id.clone()));
+            for peer in peers {
                 let rtt = peer
                     .rtt_ms
                     .map(|ms| format!(" · {ms} ms"))
                     .unwrap_or_default();
                 relay_rows.push(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .items_center()
                         .gap_2()
                         .child(
@@ -1963,9 +2152,16 @@ impl DesktopApp {
                         )
                         .child(
                             h_flex()
+                                .min_w_0()
                                 .items_center()
                                 .gap_1()
-                                .child(div().text_sm().child("普通 peer"))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .line_height(relative(1.0))
+                                        .pb(px(1.))
+                                        .child("普通 peer"),
+                                )
                                 .child(peer_id_badge(&peer.peer_id, muted, cx.theme().link))
                                 .when(!rtt.is_empty(), |el| {
                                     el.child(div().text_xs().text_color(muted).child(rtt))
@@ -1974,6 +2170,7 @@ impl DesktopApp {
                                     div()
                                         .text_xs()
                                         .font_semibold()
+                                        .line_height(relative(1.0))
                                         .text_color(if peer.via_relay {
                                             cx.theme().link
                                         } else {
@@ -1990,7 +2187,7 @@ impl DesktopApp {
                 );
             }
             let storage_nodes = 1 + daemon.online_peers;
-            relay_rows.push(
+            storage_summary = Some(
                 div()
                     .text_xs()
                     .text_color(if storage_nodes >= 4 {
@@ -2004,6 +2201,15 @@ impl DesktopApp {
                     .into_any_element(),
             );
         }
+        let online_total = daemon.online_relays + daemon.online_peers;
+        let node_summary = if daemon.running {
+            format!(
+                "在线 {online_total} 个（中继 {} · 普通 peer {}）",
+                daemon.online_relays, daemon.online_peers
+            )
+        } else {
+            format!("已配置 {} 个", self.config.network.bootstraps.len())
+        };
         v_flex()
             .flex_1()
             .m_3()
@@ -2133,44 +2339,40 @@ impl DesktopApp {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(
-                                        Button::new("copy-peer-id")
-                                            .label("复制 PeerId")
-                                            .small()
-                                            .ghost()
-                                            .disabled(peer_id.is_empty())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let id = if !this.daemon.peer_id.is_empty() {
-                                                    Some(this.daemon.peer_id.clone())
-                                                } else {
-                                                    this.dashboard.peer_id.clone()
-                                                };
-                                                if let Some(id) = id {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(id.clone()),
-                                                    );
-                                                    this.append_log(&format!(
-                                                        "已复制 PeerId: {id}"
-                                                    ));
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
+                                    .child(ghost_button(
+                                        cx.theme(),
+                                        "copy-peer-id",
+                                        "复制 PeerId",
+                                        peer_id.is_empty(),
+                                        cx.listener(|this, _, _, cx| {
+                                            let id = if !this.daemon.peer_id.is_empty() {
+                                                Some(this.daemon.peer_id.clone())
+                                            } else {
+                                                this.dashboard.peer_id.clone()
+                                            };
+                                            if let Some(id) = id {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    id.clone(),
+                                                ));
+                                                this.append_log(&format!("已复制 PeerId: {id}"));
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))
                                     .when(!daemon.running, |el| {
-                                        el.child(
-                                            Button::new("start-node")
-                                                .label(if node_starting {
-                                                    "启动中…"
-                                                } else {
-                                                    "启动节点"
-                                                })
-                                                .small()
-                                                .primary()
-                                                .disabled(node_starting)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.ensure_node_started(cx)
-                                                })),
-                                        )
+                                        el.child(primary_button(
+                                            cx.theme(),
+                                            "start-node",
+                                            if node_starting {
+                                                "启动中…"
+                                            } else {
+                                                "启动节点"
+                                            },
+                                            node_starting,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.ensure_node_started(cx)
+                                            }),
+                                        ))
                                     })
                                     .when(daemon.running && node_owned, |el| {
                                         el.child(
@@ -2178,6 +2380,8 @@ impl DesktopApp {
                                                 .label("停止节点")
                                                 .small()
                                                 .danger()
+                                                .line_height(relative(1.0))
+                                                .pb(px(1.))
                                                 .on_click(
                                                     cx.listener(|this, _, _, cx| {
                                                         this.stop_node(cx)
@@ -2205,17 +2409,42 @@ impl DesktopApp {
                             .bg(card_bg)
                             .child(
                                 h_flex()
+                                    .w_full()
                                     .items_center()
                                     .justify_between()
                                     .child(
-                                        div().text_sm().text_color(muted).child("引导 / 中继节点"),
+                                        div()
+                                            .text_sm()
+                                            .text_color(muted)
+                                            .line_height(relative(1.0))
+                                            .pb(px(1.))
+                                            .child("引导 / 中继节点"),
                                     )
-                                    .child(div().text_xs().text_color(muted).child(format!(
-                                        "已配置 {} 个",
-                                        self.config.network.bootstraps.len()
-                                    ))),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .line_height(relative(1.0))
+                                            .child(node_summary),
+                                    ),
                             )
-                            .children(relay_rows),
+                            .child(if relay_rows.is_empty() {
+                                div()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child("暂无节点")
+                                    .into_any_element()
+                            } else {
+                                v_flex()
+                                    .id("dashboard-node-list")
+                                    .w_full()
+                                    .max_h(px(180.))
+                                    .overflow_y_scroll()
+                                    .gap(px(4.))
+                                    .children(relay_rows)
+                                    .into_any_element()
+                            })
+                            .when_some(storage_summary, |el, summary| el.child(summary)),
                     ),
             )
             .child(
@@ -2499,22 +2728,23 @@ impl DesktopApp {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        Button::new("do-download")
-                            .label(if busy { "执行中…" } else { "开始下载" })
-                            .primary()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_download(cx))),
-                    )
-                    .child(
-                        Button::new("clear-download-log")
-                            .label("清空日志")
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.log.clear();
-                                cx.notify();
-                            })),
-                    ),
+                    .child(primary_button(
+                        cx.theme(),
+                        "do-download",
+                        if busy { "执行中…" } else { "开始下载" },
+                        busy,
+                        cx.listener(|this, _, _, cx| this.start_download(cx)),
+                    ))
+                    .child(ghost_button(
+                        cx.theme(),
+                        "clear-download-log",
+                        "清空日志",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.log.clear();
+                            cx.notify();
+                        }),
+                    )),
             )
             .into_any_element()
     }
@@ -2545,27 +2775,24 @@ impl DesktopApp {
                             .min_w_0()
                             .child(styled_input(&entry.input, cx.theme()).readonly(true)),
                     )
-                    .child(
-                        Button::new(("copy-upload-file", idx))
-                            .label("复制路径")
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
-                                this.append_log(&format!("已复制文件路径: {}", path_copy));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(("remove-upload-file", idx))
-                            .label("×")
-                            .ghost()
-                            .small()
-                            .disabled(busy)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.remove_upload_file(idx, cx)),
-                            ),
-                    )
+                    .child(ghost_button(
+                        cx.theme(),
+                        ("copy-upload-file", idx),
+                        "复制路径",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
+                            this.append_log(&format!("已复制文件路径: {}", path_copy));
+                            cx.notify();
+                        }),
+                    ))
+                    .child(ghost_button(
+                        cx.theme(),
+                        ("remove-upload-file", idx),
+                        "×",
+                        busy,
+                        cx.listener(move |this, _, _, cx| this.remove_upload_file(idx, cx)),
+                    ))
                     .into_any_element(),
             );
         }
@@ -2617,14 +2844,16 @@ impl DesktopApp {
                     ))
                     .when(!selected_files.is_empty(), |el| {
                         el.child(
-                            Button::new("clear-upload-files")
-                                .label("清空")
-                                .ghost()
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            ghost_button(
+                                cx.theme(),
+                                "clear-upload-files",
+                                "清空",
+                                busy,
+                                cx.listener(|this, _, _, cx| {
                                     this.upload_files.clear();
                                     cx.notify();
-                                })),
+                                }),
+                            )
                         )
                     }),
             )
@@ -2644,17 +2873,17 @@ impl DesktopApp {
                     .flex_wrap()
                     .gap_2()
                     .items_center()
-                    .child(
-                        Button::new("do-upload")
-                            .label(if busy {
-                                "执行中…"
-                            } else {
-                                "上传并分发（需 4 个存储节点）"
-                            })
-                            .primary()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_upload(false, cx))),
-                    )
+                    .child(primary_button(
+                        cx.theme(),
+                        "do-upload",
+                        if busy {
+                            "执行中…"
+                        } else {
+                            "上传并分发（需 4 个存储节点）"
+                        },
+                        busy,
+                        cx.listener(|this, _, _, cx| this.start_upload(false, cx)),
+                    ))
                     .child(secondary_button(
                         cx.theme(),
                         "do-import-files-local",
@@ -2724,13 +2953,13 @@ impl DesktopApp {
                     .flex_wrap()
                     .gap_2()
                     .items_center()
-                    .child(
-                        Button::new("do-import-local")
-                            .label(if busy { "执行中…" } else { "仅导入到本地（不分发）" })
-                            .primary()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_import(false, cx))),
-                    )
+                    .child(primary_button(
+                        cx.theme(),
+                        "do-import-local",
+                        if busy { "执行中…" } else { "仅导入到本地（不分发）" },
+                        busy,
+                        cx.listener(|this, _, _, cx| this.start_import(false, cx)),
+                    ))
                     .child(secondary_button(
                         cx.theme(),
                         "do-import-share",
@@ -2791,22 +3020,23 @@ impl DesktopApp {
                         busy,
                         cx.listener(|this, _, _, cx| this.start_rebalance(true, cx)),
                     ))
-                    .child(
-                        Button::new("rebalance-run")
-                            .label(if busy { "执行中…" } else { "执行 Rebalance" })
-                            .primary()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_rebalance(false, cx))),
-                    )
-                    .child(
-                        Button::new("refresh-network-library")
-                            .label("刷新书目")
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reload_books(cx);
-                                cx.notify();
-                            })),
-                    ),
+                    .child(primary_button(
+                        cx.theme(),
+                        "rebalance-run",
+                        if busy { "执行中…" } else { "执行 Rebalance" },
+                        busy,
+                        cx.listener(|this, _, _, cx| this.start_rebalance(false, cx)),
+                    ))
+                    .child(ghost_button(
+                        cx.theme(),
+                        "refresh-network-library",
+                        "刷新书目",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.reload_books(cx);
+                            cx.notify();
+                        }),
+                    )),
             )
             .into_any_element()
     }
@@ -2820,7 +3050,7 @@ impl DesktopApp {
         let input = if is_dark {
             input.bg(hex_color(0x2b2b30))
         } else {
-            input
+            input.bg(hex_color(0xffffff))
         };
         v_flex()
             .gap_1()
@@ -2837,106 +3067,147 @@ impl DesktopApp {
             draft_text,
             error,
         } = data;
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let radius = cx.theme().radius_lg;
-        let chips: Vec<AnyElement> = tags
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let is_dark = theme.is_dark();
+        let (row_bg, row_border, list_bg) = if is_dark {
+            (
+                hex_color(0x26262c),
+                hex_color(0x323238),
+                hex_color(0x1c1c20),
+            )
+        } else {
+            (
+                hex_color(0xf8fafc),
+                hex_color(0xd4d4d8),
+                hex_color(0xffffff),
+            )
+        };
+        let rows: Vec<AnyElement> = tags
             .iter()
             .enumerate()
             .map(|(index, tag)| {
+                let copy_text = tag.clone();
                 h_flex()
+                    .w_full()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .gap(px(6.))
                     .items_center()
-                    .gap_1()
-                    .px(px(10.))
-                    .py(px(4.))
-                    .rounded(px(6.))
+                    .rounded(px(4.))
                     .border_1()
-                    .border_color(if cx.theme().is_dark() {
-                        hex_color(0x484856)
-                    } else {
-                        border
-                    })
-                    .bg(if cx.theme().is_dark() {
-                        hex_color(0x2c2c35)
-                    } else {
-                        cx.theme().secondary
-                    })
+                    .border_color(row_border)
+                    .bg(row_bg)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme.mono_font_family.clone())
                             .text_xs()
-                            .text_color(cx.theme().foreground)
+                            .line_height(relative(1.0))
+                            .pb(px(1.))
+                            .text_color(theme.foreground)
                             .child(tag.clone()),
                     )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "remove-tag-{}-{index}",
-                            kind as usize
-                        )))
-                        .label("×")
-                        .xsmall()
-                        .ghost()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.remove_tag(kind, index, cx)),
-                        ),
-                    )
+                    .child(ghost_button(
+                        &theme,
+                        SharedString::from(format!("copy-tag-{}-{index}", kind as usize)),
+                        "复制",
+                        false,
+                        cx.listener(move |_this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        }),
+                    ))
+                    .child(ghost_button(
+                        &theme,
+                        SharedString::from(format!("remove-tag-{}-{index}", kind as usize)),
+                        "×",
+                        false,
+                        cx.listener(move |this, _, _, cx| this.remove_tag(kind, index, cx)),
+                    ))
                     .into_any_element()
             })
             .collect();
-        v_flex()
-            .w_full()
-            .gap_1()
-            .child(div().text_sm().child(title))
-            .child(
+        let list = if rows.is_empty() {
+            None
+        } else {
+            Some(
                 v_flex()
+                    .id(SharedString::from(format!("tag-list-{}", kind as usize)))
                     .w_full()
-                    .gap_2()
-                    .p_2()
-                    .rounded(radius)
+                    .max_h(px(156.))
+                    .overflow_y_scroll()
+                    .gap(px(4.))
+                    .p(px(4.))
+                    .rounded(px(6.))
                     .border_1()
                     .border_color(border)
-                    .when(!chips.is_empty(), |el| {
-                        el.child(h_flex().flex_wrap().gap_2().children(chips))
-                    })
-                    .child(styled_input(draft, cx.theme()))
-                    .when(!draft_text.is_empty(), |el| {
-                        el.child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(format!("待添加：{draft_text}")),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "add-tag-{}",
-                                        kind as usize
-                                    )))
-                                    .label("添加")
-                                    .small()
-                                    .primary()
-                                    .on_click(cx.listener(move |this, _, window, cx| match kind {
-                                        TagKind::Bootstrap => {
-                                            this.commit_bootstrap_tags(window, cx)
-                                        }
-                                        TagKind::Target => this.commit_target_tags(window, cx),
-                                    })),
-                                ),
-                        )
-                    })
-                    .when_some(error, |el, err| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().danger)
-                                .child(err.to_string()),
-                        )
+                    .bg(list_bg)
+                    .children(rows)
+                    .into_any_element(),
+            )
+        };
+        let add_disabled = draft_text.trim().is_empty();
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .line_height(relative(1.0))
+                            .child(format!("{title} ({})", tags.len())),
+                    )
+                    .when(!tags.is_empty(), |el| {
+                        el.child(ghost_button(
+                            &theme,
+                            SharedString::from(format!("clear-tags-{}", kind as usize)),
+                            "清空",
+                            false,
+                            cx.listener(move |this, _, _, cx| this.clear_tags(kind, cx)),
+                        ))
                     }),
             )
+            .when_some(list, |el, list| el.child(list))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(styled_input(draft, &theme)))
+                    .child(primary_button(
+                        &theme,
+                        SharedString::from(format!("add-tag-{}", kind as usize)),
+                        "添加",
+                        add_disabled,
+                        cx.listener(move |this, _, window, cx| match kind {
+                            TagKind::Bootstrap => this.commit_bootstrap_tags(window, cx),
+                            TagKind::Target => this.commit_target_tags(window, cx),
+                        }),
+                    )),
+            )
+            .when(!draft_text.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("待添加：{draft_text}")),
+                )
+            })
+            .when_some(error, |el, err| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(err.to_string()),
+                )
+            })
             .into_any_element()
     }
 
@@ -2961,12 +3232,12 @@ impl DesktopApp {
                 )
             } else {
                 (
-                    theme.secondary,
-                    theme.border,
-                    theme.primary,
-                    theme.primary_foreground,
-                    theme.muted_foreground,
-                    theme.muted,
+                    hex_color(0xe5e7eb),
+                    hex_color(0xcbd5e1),
+                    hex_color(0x0066b8),
+                    hex_color(0xffffff),
+                    hex_color(0x4b5563),
+                    hex_color(0xf3f4f6),
                 )
             };
         let mut items = Vec::new();
@@ -2976,13 +3247,14 @@ impl DesktopApp {
             items.push(
                 div()
                     .id(SharedString::from(format!("{id_prefix}-{idx}")))
-                    .h(px(26.))
+                    .h(px(30.))
                     .px(px(12.))
                     .rounded(px(4.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_xs()
+                    .line_height(relative(1.0))
                     .when(is_selected, |el| el.bg(selected_bg).text_color(selected_fg))
                     .when(!is_selected, |el| {
                         el.text_color(unselected_fg)
@@ -2992,7 +3264,7 @@ impl DesktopApp {
                     .on_click(
                         cx.listener(move |this, _, window, cx| on_select(this, value, window, cx)),
                     )
-                    .child(*label)
+                    .child(div().line_height(relative(1.0)).pb(px(1.)).child(*label))
                     .into_any_element(),
             );
         }
@@ -3065,13 +3337,17 @@ impl DesktopApp {
             )
         } else {
             (
-                theme.foreground,
                 if selected {
-                    theme.secondary
+                    hex_color(0x005a9e)
                 } else {
-                    theme.background
+                    hex_color(0x18181b)
                 },
-                theme.muted,
+                if selected {
+                    hex_color(0xe0effc)
+                } else {
+                    hex_color(0xffffff)
+                },
+                hex_color(0xe5e7eb),
             )
         };
         div()
@@ -3082,6 +3358,7 @@ impl DesktopApp {
             .flex()
             .items_center()
             .text_sm()
+            .line_height(relative(1.0))
             .text_color(fg)
             .when(selected, |el| el.bg(bg))
             .when(!selected, |el| el.hover(move |style| style.bg(hover)))
@@ -3089,7 +3366,7 @@ impl DesktopApp {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.on_language_select(value, window, cx)),
             )
-            .child(label)
+            .child(div().line_height(relative(1.0)).pb(px(1.)).child(label))
             .into_any_element()
     }
 
@@ -3105,7 +3382,7 @@ impl DesktopApp {
         let is_dark = cx.theme().is_dark();
         let bootstrap_editor = self.render_tag_editor(
             TagEditorData {
-                title: "引导/中继地址 network.bootstraps（输入后按 Enter 或点击“添加”录入）",
+                title: "引导/中继地址",
                 kind: TagKind::Bootstrap,
                 tags: &self.bootstrap_tags,
                 draft: &self.bootstrap_draft,
@@ -3116,7 +3393,7 @@ impl DesktopApp {
         );
         let target_editor = self.render_tag_editor(
             TagEditorData {
-                title: "上传目标 tasks.upload_targets（仅普通 peer 的 PeerId，中继会被自动排除）",
+                title: "上传目标",
                 kind: TagKind::Target,
                 tags: &self.target_tags,
                 draft: &self.target_draft,
@@ -3188,9 +3465,9 @@ impl DesktopApp {
             )
         } else {
             (
-                theme_snapshot.background,
-                theme_snapshot.border,
-                theme_snapshot.popover,
+                hex_color(0xffffff),
+                hex_color(0xbdbdc7),
+                hex_color(0xffffff),
             )
         };
         let language_trigger = h_flex()
@@ -3454,7 +3731,11 @@ impl DesktopApp {
                         busy,
                         cx.listener(|this, _, _, cx| this.start_diagnostics(cx)),
                     ))
-                    .child(Button::new("clear-log").label("清空日志").ghost().on_click(
+                    .child(ghost_button(
+                        cx.theme(),
+                        "clear-log",
+                        "清空日志",
+                        false,
                         cx.listener(|this, _, _, cx| {
                             this.log.clear();
                             cx.notify();
@@ -3500,8 +3781,20 @@ impl DesktopApp {
     }
 
     fn render_status_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
+        let is_dark = cx.theme().is_dark();
+        let (status_bg, status_border, status_fg) = if is_dark {
+            (
+                hex_color(0x202023),
+                hex_color(0x323238),
+                hex_color(0xa1a1aa),
+            )
+        } else {
+            (
+                hex_color(0xe5e7eb),
+                hex_color(0xcbd5e1),
+                hex_color(0x374151),
+            )
+        };
         let success = cx.theme().success;
         let danger = cx.theme().danger;
         let link = cx.theme().link;
@@ -3552,24 +3845,27 @@ impl DesktopApp {
             .gap_3()
             .items_center()
             .border_t_1()
-            .border_color(border)
-            .bg(cx.theme().secondary)
+            .border_color(status_border)
+            .bg(status_bg)
             .text_xs()
+            .line_height(relative(1.0))
             .child(div().text_color(dot_color).child("●"))
-            .child(div().text_color(muted).child(status_text))
+            .child(div().text_color(status_fg).child(status_text))
             .child(
                 div()
-                    .text_color(muted)
+                    .text_color(status_fg)
                     .child(format!("存储节点 {storage_nodes}/4")),
             )
-            .child(div().text_color(muted).child(vault_text))
-            .child(div().text_color(muted).child(peer_short))
+            .child(div().text_color(status_fg).child(vault_text))
+            .child(div().text_color(status_fg).child(peer_short))
             .child(div().flex_1())
             .child(
                 Button::new("toggle-log-drawer")
                     .label(log_label)
                     .xsmall()
                     .ghost()
+                    .line_height(relative(1.0))
+                    .pb(px(1.))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.log_drawer_open = !this.log_drawer_open;
                         cx.notify();
@@ -3585,7 +3881,7 @@ impl Render for DesktopApp {
         let border_color = cx.theme().border;
         let book_count = self.all_books.len();
         let page = self.page;
-        let nav_buttons: Vec<Button> = Page::ALL
+        let nav_buttons: Vec<AnyElement> = Page::ALL
             .into_iter()
             .map(|p| self.nav_button(p, cx))
             .collect();
@@ -3615,9 +3911,17 @@ impl Render for DesktopApp {
                     .h_full()
                     .p_3()
                     .gap_2()
-                    .bg(cx.theme().secondary)
+                    .bg(if cx.theme().is_dark() {
+                        hex_color(0x202023)
+                    } else {
+                        hex_color(0xeceef1)
+                    })
                     .border_r_1()
-                    .border_color(border_color)
+                    .border_color(if cx.theme().is_dark() {
+                        hex_color(0x323238)
+                    } else {
+                        hex_color(0xd4d4d8)
+                    })
                     .child(div().text_lg().font_semibold().child("ArcaNet"))
                     .child(
                         div()
@@ -3651,11 +3955,12 @@ impl Render for DesktopApp {
                                     .child(page.title()),
                             )
                             .child(
-                                Button::new("toolbar-about")
-                                    .label("关于")
-                                    .small()
-                                    .ghost()
-                                    .on_click(cx.listener(|_this, _, window, cx| {
+                                ghost_button(
+                                    cx.theme(),
+                                    "toolbar-about",
+                                    "关于",
+                                    false,
+                                    cx.listener(|_this, _, window, cx| {
                                         let version = env!("CARGO_PKG_VERSION");
                                         window.open_alert_dialog(cx, move |alert, _, cx| {
                                             let muted = cx.theme().muted_foreground;
