@@ -43,14 +43,12 @@ ArcaNet 是一个基于 Rust 与 libp2p 的去中心化分布式存储网络。�
 从 [GitHub Releases](https://github.com/AncientTree/ArcaNet/releases) 下载对应平台的压缩包。产物命名格式为：
 
 ```text
-arcanet-node-<版本>-<目标平台>.zip       # Windows
-arcanet-desktop-<版本>-<目标平台>.zip    # Windows（桌面端 + node）
-arcanet-node-<版本>-<目标平台>.tar.gz    # Linux
-arcanet-node-<版本>-<目标平台>.tar.gz    # macOS（CLI/daemon）
-ArcaNet-<版本>-<目标平台>.app.tar.gz     # macOS（ArcaNet.app：桌面端 + node）
+arcanet-<版本>-<目标平台>.zip      # Windows（桌面端 + node，一个压缩包）
+arcanet-<版本>-<目标平台>.tar.gz   # Linux（节点 CLI/daemon，一个压缩包）
+arcanet-<版本>-<目标平台>.tar.gz   # macOS（ArcaNet.app，内含桌面端 + node，一个压缩包）
 ```
 
-解压后目录包含可执行文件、`README.md`、`CHANGELOG.md`、`LICENSE-MIT` 与 `LICENSE-APACHE`。发布页同时提供 `SHA256SUMS.txt`。
+`<目标平台>` 使用 Rust 目标三元组，例如 `x86_64-pc-windows-msvc`、`x86_64-unknown-linux-gnu`、`aarch64-apple-darwin`。每个平台只需下载一个压缩包；解压后目录包含可执行文件、`README.md`、`CHANGELOG.md`、`LICENSE-MIT` 与 `LICENSE-APACHE`。发布页同时为每个压缩包提供对应的 `.sha256` 校验文件。
 
 > 注：已发布的 `v0.2.0-alpha` 使用旧的参数式 CLI 与随机加密格式；`master` 中的 M3 起改为统一配置子命令与确定性 Canonical 编码，不兼容 v0.2 数据。
 
@@ -248,14 +246,15 @@ open target/release/arcanet-desktop    # 或直接运行 ./target/release/arcane
 .\scripts\package-windows.ps1          # 可加 -SkipBuild 跳过编译
 ```
 
-Windows 脚本同时产出：
+Windows 脚本为每个平台只产出一个压缩包：
 
-- `arcanet-node-<version>-<target>.zip`：节点 CLI
-- `arcanet-desktop-<version>-<target>.zip`：桌面端 + 节点二进制（GUI 托管常驻节点依赖同目录 node）
+- `dist/arcanet-<version>-<target>.zip`：桌面端 + 同目录节点二进制（GUI 托管常驻节点依赖同目录 node）
 
 ```bash
 ./scripts/package.sh                   # Linux / WSL，可加 SKIP_BUILD=1
 ```
+
+Linux 脚本产出 `dist/arcanet-<version>-<triple>.tar.gz`（节点 CLI/daemon 与文档）。
 
 macOS 宿主使用：
 
@@ -264,7 +263,7 @@ chmod +x scripts/package-macos.sh
 ./scripts/package-macos.sh             # 可加 SKIP_BUILD=1
 ```
 
-macOS 脚本会产出 `dist/ArcaNet-<version>-<triple>.app.tar.gz`（包含桌面端与同目录 `arcanet-node`，并尝试 ad-hoc `codesign`）以及 `dist/arcanet-node-<version>-<triple>.tar.gz`。
+macOS 脚本产出 `dist/arcanet-<version>-<triple>.tar.gz`，内含 `ArcaNet.app`（桌面端与同目录 `arcanet-node`，并尝试 ad-hoc `codesign`）及文档。
 
 ## 路线图
 

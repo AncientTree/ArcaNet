@@ -2,12 +2,14 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.3.5-alpha] - 2026-12-22
 
 M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不兼容 v0.2 旧数据/旧 CLI**）。
 
 ### Changed
 
+- **桌面端系统托盘常驻**：新增 `system.auto_start` 与 `ui.close_to_tray` 配置；关闭窗口隐藏到托盘、单实例唤醒并置顶、托盘悬浮显示桌面端/节点内存占用、`--minimized` 静默启动与开机自启；节点心跳增加休眠唤醒后的引导节点/Relay 重连
+- **发布包统一命名**：每个平台只提供一个压缩包 `arcanet-<version>-<target-triple>.zip/.tar.gz`（Windows 内含桌面端 + node，macOS 内含 `ArcaNet.app`，Linux 为 node CLI/daemon）；Release 为每个包提供对应 `.sha256`
 - 默认监听端口由 `4001` 改为 `61216`（纪念 Anna's Archive 被查封的日期 6/12/16）；`network.port` 仍可在 `config.toml` 中自行修改。已有部署需同步更新 peer/relay 配置、`network.bootstraps` 里的端口以及防火墙 TCP/UDP 规则
 - **macOS 适配**：`arcanet-config` 在 macOS 上默认使用 `~/Library/Application Support/ArcaNet/config.toml` 与 `~/Library/Application Support/ArcaNet/arcanet-data`（绝对路径，避免 Finder 启动时数据写到不可控的当前目录）；Windows/Linux 路径保持不变
 - 桌面端文件夹选择器补齐 macOS 实现（`/usr/bin/osascript` 调用系统“选择文件夹”对话框），并在应用退出（Cmd+Q）时显式停止 GUI 托管的常驻节点

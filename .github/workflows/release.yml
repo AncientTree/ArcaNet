@@ -1,66 +1,78 @@
 name: Release Build
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0-alpha)"
+        description: "Existing release tag (e.g. v0.3.5-alpha)"
         required: true
         type: string
+      targets:
+        description: "Targets to build and upload to the release"
+        required: true
+        default: "linux-macos"
+        type: choice
+        options:
+          - linux-macos
+          - linux
+          - macos
+          - windows
+          - all
 
 permissions:
   contents: write
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${{ inputs.tag }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          fi
+
   linux:
+    needs: [prepare]
+    if: ${{ inputs.targets == 'all' || contains(inputs.targets, 'linux') }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
+          ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build node
         run: cargo build --release --locked -p arcanet-node
-      - name: Package Linux node
+      - name: Package Linux archive
         run: |
           chmod +x scripts/package.sh
           SKIP_BUILD=1 ./scripts/package.sh
-      - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-linux
-          path: dist/arcanet-node-*.tar.gz
-          retention-days: 1
-
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build node and desktop
-        run: cargo build --release --locked -p arcanet-node -p arcanet-desktop
-      - name: Package Windows zip
-        shell: pwsh
-        run: ./scripts/package-windows.ps1 -SkipBuild
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-windows
-          path: dist/*.zip
-          retention-days: 1
+      - name: Write checksum
+        run: |
+          cd dist
+          asset="$(ls arcanet-*.tar.gz | head -n1)"
+          sha256sum "$asset" > "$asset.sha256"
+      - name: Upload package to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${{ inputs.tag }}"
+          gh release upload "$TAG" dist/arcanet-*.tar.gz dist/arcanet-*.tar.gz.sha256 --clobber
 
   macos:
+    needs: [prepare]
+    if: ${{ inputs.targets == 'all' || contains(inputs.targets, 'macos') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
+          ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build node and desktop
@@ -69,36 +81,49 @@ jobs:
         run: |
           chmod +x scripts/package-macos.sh
           SKIP_BUILD=1 ./scripts/package-macos.sh
-      - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-macos
-          path: dist/*.tar.gz
-          retention-days: 1
-
-  publish:
-    needs: [linux, windows, macos]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-      - name: Prepare release assets and checksums
+      - name: Write checksum
         run: |
-          mkdir -p release-assets
-          find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec cp -t release-assets {} +
-          cd release-assets
-          sha256sum * > SHA256SUMS.txt
-          ls -lh
-      - name: Create/update GitHub Release and upload assets
+          cd dist
+          asset="$(ls arcanet-*.tar.gz | head -n1)"
+          shasum -a 256 "$asset" > "$asset.sha256"
+      - name: Upload package to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          TAG="${{ github.event.release.tag_name || inputs.tag }}"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
-          fi
-          gh release upload "$TAG" release-assets/* --clobber
-          gh release view "$TAG" --json url,assets --jq '{url: .url, assets: [.assets[].name]}'
+          TAG="${{ inputs.tag }}"
+          gh release upload "$TAG" dist/arcanet-*.tar.gz dist/arcanet-*.tar.gz.sha256 --clobber
+
+  windows:
+    needs: [prepare]
+    if: ${{ inputs.targets == 'all' || inputs.targets == 'windows' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build node and desktop
+        run: cargo build --release --locked -p arcanet-node -p arcanet-desktop
+      - name: Package Windows archive
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -SkipBuild
+      - name: Write checksum
+        shell: pwsh
+        run: |
+          $asset = Get-ChildItem dist\arcanet-*.zip | Select-Object -First 1
+          if (-not $asset) { throw "未找到 Windows 发布包" }
+          $hash = (Get-FileHash $asset.FullName -Algorithm SHA256).Hash.ToLower()
+          $line = "$hash  $($asset.Name)`n"
+          [System.IO.File]::WriteAllText("$($asset.FullName).sha256", $line, (New-Object System.Text.ASCIIEncoding))
+      - name: Upload package to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = "${{ inputs.tag }}"
+          $files = Get-ChildItem dist\arcanet-*.zip, dist\arcanet-*.zip.sha256 |
+            ForEach-Object { $_.FullName }
+          gh release upload $tag @files --clobber

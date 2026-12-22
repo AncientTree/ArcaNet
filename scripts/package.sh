@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 为当前 Linux 主机编译并打包发布产物：
-#   dist/arcanet-node-<version>-<target-triple>.tar.gz
+#   dist/arcanet-<version>-<target-triple>.tar.gz
 #   dist/SHA256SUMS.txt
 # 用法：./scripts/package.sh        （SKIP_BUILD=1 可跳过编译）
 set -euo pipefail
@@ -25,15 +25,19 @@ if [[ "$HOST_TRIPLE" == *apple-darwin* ]]; then
     exit 1
 fi
 
-NAME="arcanet-node-${VERSION}-${HOST_TRIPLE}"
-BIN="target/release/arcanet-node"
+NAME="arcanet-${VERSION}-${HOST_TRIPLE}"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    BIN="$CARGO_TARGET_DIR/release/arcanet-node"
+else
+    BIN="target/release/arcanet-node"
+fi
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
-    echo "==> cargo build --release --locked"
-    cargo build --release --locked
+    echo "==> cargo build --release --locked -p arcanet-node"
+    cargo build --release --locked -p arcanet-node
 fi
 if [[ ! -x "$BIN" ]]; then
-    echo "未找到构建产物 $BIN，请先运行 cargo build --release" >&2
+    echo "未找到构建产物 $BIN，请先运行 cargo build --release -p arcanet-node" >&2
     exit 1
 fi
 
@@ -42,7 +46,7 @@ STAGE="$DIST/$NAME"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 
-cp "$BIN" "$STAGE/"
+cp "$BIN" "$STAGE/arcanet-node"
 cp README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "$STAGE/"
 
 tar -czf "$DIST/${NAME}.tar.gz" \

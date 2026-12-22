@@ -43,14 +43,12 @@ Implemented:
 Download the archive for your platform from [GitHub Releases](https://github.com/AncientTree/ArcaNet/releases). Artifact naming:
 
 ```text
-arcanet-node-<version>-<target>.zip       # Windows
-arcanet-desktop-<version>-<target>.zip    # Windows (desktop + node)
-arcanet-node-<version>-<target>.tar.gz    # Linux
-arcanet-node-<version>-<target>.tar.gz    # macOS (CLI/daemon)
-ArcaNet-<version>-<target>.app.tar.gz     # macOS (ArcaNet.app: desktop + node)
+arcanet-<version>-<target>.zip      # Windows (desktop + node, one package)
+arcanet-<version>-<target>.tar.gz   # Linux (node CLI/daemon, one package)
+arcanet-<version>-<target>.tar.gz   # macOS (ArcaNet.app with desktop + node, one package)
 ```
 
-Each archive contains the executables, `README.md`, `CHANGELOG.md`, `LICENSE-MIT`, and `LICENSE-APACHE`. Release pages also provide `SHA256SUMS.txt`.
+`<target>` is the Rust target triple, for example `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, or `aarch64-apple-darwin`. Each platform has one archive for users to download; it contains the executables, `README.md`, `CHANGELOG.md`, `LICENSE-MIT`, and `LICENSE-APACHE`. Release pages also provide a matching `.sha256` checksum file for each archive.
 
 > Note: the released `v0.2.0-alpha` uses the old flag-based CLI and randomized encryption format. Starting with M3 on `master`, the project uses unified config subcommands and deterministic Canonical encoding, and is not compatible with v0.2 data.
 
@@ -247,14 +245,15 @@ Local packaging scripts produce archives named with the target triple and checks
 .\scripts\package-windows.ps1          # add -SkipBuild to skip compilation
 ```
 
-The Windows script produces:
+The Windows script produces one archive per platform:
 
-- `arcanet-node-<version>-<target>.zip`: node CLI
-- `arcanet-desktop-<version>-<target>.zip`: desktop + node binaries (the GUI-managed daemon requires the sibling node)
+- `dist/arcanet-<version>-<target>.zip`: desktop + sibling `arcanet-node` binaries (the GUI-managed daemon requires the sibling node)
 
 ```bash
 ./scripts/package.sh                   # Linux / WSL; SKIP_BUILD=1 skips compilation
 ```
+
+The Linux script produces `dist/arcanet-<version>-<triple>.tar.gz` (node CLI/daemon + docs).
 
 On a macOS host:
 
@@ -263,7 +262,7 @@ chmod +x scripts/package-macos.sh
 ./scripts/package-macos.sh             # SKIP_BUILD=1 skips compilation
 ```
 
-The macOS script produces `dist/ArcaNet-<version>-<triple>.app.tar.gz` (desktop + sibling `arcanet-node`, with an optional ad-hoc `codesign`) and `dist/arcanet-node-<version>-<triple>.tar.gz`.
+The macOS script produces `dist/arcanet-<version>-<triple>.tar.gz` containing `ArcaNet.app` (desktop + sibling `arcanet-node`, with an optional ad-hoc `codesign`) and docs.
 
 ## Roadmap
 

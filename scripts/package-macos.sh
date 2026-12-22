@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # 为当前 macOS 主机编译并打包发布产物：
-#   dist/ArcaNet-<version>-<target-triple>.app.tar.gz        （内含 ArcaNet.app：桌面端 + 同目录 arcanet-node）
-#   dist/arcanet-node-<version>-<target-triple>.tar.gz       （仅 CLI/daemon 节点）
+#   dist/arcanet-<version>-<target-triple>.tar.gz  （内含 ArcaNet.app：桌面端 + 同目录 arcanet-node）
 #   dist/SHA256SUMS.txt
 # 用法：./scripts/package-macos.sh        （SKIP_BUILD=1 可跳过编译）
 set -euo pipefail
@@ -20,7 +19,7 @@ if [[ -z "$VERSION" ]]; then
     echo "无法从 Cargo.toml 的 [workspace.package] 中解析 version" >&2
     exit 1
 fi
-# CFBundleShortVersionString / CFBundleVersion 要求数字版本号（如 0.2.0）
+# CFBundleShortVersionString / CFBundleVersion 要求数字版本号（如 0.3.5）
 BUNDLE_VERSION="${VERSION%%-*}"
 
 HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
@@ -29,8 +28,13 @@ if [[ "$HOST_TRIPLE" != *apple-darwin* ]]; then
     exit 1
 fi
 
-NODE_BIN="target/release/arcanet-node"
-DESKTOP_BIN="target/release/arcanet-desktop"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    RELEASE_DIR="$CARGO_TARGET_DIR/release"
+else
+    RELEASE_DIR="target/release"
+fi
+NODE_BIN="$RELEASE_DIR/arcanet-node"
+DESKTOP_BIN="$RELEASE_DIR/arcanet-desktop"
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     echo "==> cargo build --release --locked -p arcanet-node -p arcanet-desktop"
@@ -47,10 +51,11 @@ fi
 
 DIST="$ROOT/dist"
 mkdir -p "$DIST"
+NAME="arcanet-${VERSION}-${HOST_TRIPLE}"
 
-# 1) ArcaNet.app：两个二进制都放在 Contents/MacOS，桌面端才能找到同目录 arcanet-node
+# ArcaNet.app：两个二进制都放在 Contents/MacOS，桌面端才能找到同目录 arcanet-node
 APP_NAME="ArcaNet"
-APP_STAGE="$DIST/app-stage"
+APP_STAGE="$DIST/$NAME"
 APP_BUNDLE="$APP_STAGE/$APP_NAME.app"
 rm -rf "$APP_STAGE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
@@ -99,23 +104,13 @@ if command -v codesign >/dev/null 2>&1; then
     fi
 fi
 
-APP_ARCHIVE="ArcaNet-${VERSION}-${HOST_TRIPLE}.app.tar.gz"
+APP_ARCHIVE="${NAME}.tar.gz"
 rm -f "$DIST/$APP_ARCHIVE"
-COPYFILE_DISABLE=1 tar -czf "$DIST/$APP_ARCHIVE" -C "$APP_STAGE" "$APP_NAME.app"
+cp README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "$APP_STAGE/"
+COPYFILE_DISABLE=1 tar -czf "$DIST/$APP_ARCHIVE" -C "$DIST" "$NAME"
 rm -rf "$APP_STAGE"
 
-# 2) 仅 CLI/daemon 节点
-NODE_NAME="arcanet-node-${VERSION}-${HOST_TRIPLE}"
-NODE_STAGE="$DIST/$NODE_NAME"
-rm -rf "$NODE_STAGE"
-mkdir -p "$NODE_STAGE"
-cp "$NODE_BIN" "$NODE_STAGE/"
-cp README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "$NODE_STAGE/"
-rm -f "$DIST/${NODE_NAME}.tar.gz"
-COPYFILE_DISABLE=1 tar -czf "$DIST/${NODE_NAME}.tar.gz" -C "$DIST" "$NODE_NAME"
-rm -rf "$NODE_STAGE"
-
-# 3) 重新生成 dist/ 下所有发布包的校验和（macOS 使用 shasum）
+# 重新生成 dist/ 下所有发布包的校验和（macOS 使用 shasum）
 (
     cd "$DIST"
     find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -print \
@@ -127,5 +122,4 @@ rm -rf "$NODE_STAGE"
 echo ""
 echo "打包完成："
 echo "  dist/${APP_ARCHIVE}"
-echo "  dist/${NODE_NAME}.tar.gz"
 echo "  dist/SHA256SUMS.txt"
