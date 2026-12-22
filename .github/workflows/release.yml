@@ -80,6 +80,7 @@ jobs:
     needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -93,6 +94,7 @@ jobs:
       - name: Create/update GitHub Release and upload assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="${{ github.event.release.tag_name || inputs.tag }}"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
