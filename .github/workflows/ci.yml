@@ -1,10 +1,13 @@
-name: CI
+name: CI & Build
 
 on:
   push:
     branches: [master]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   linux:
@@ -18,13 +21,49 @@ jobs:
       - name: Check node
         run: cargo check --locked -p arcanet-node
 
-  macos:
-    runs-on: macos-latest
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test core crates
+      - name: Build node and desktop
+        run: cargo build --release --locked -p arcanet-node -p arcanet-desktop
+      - name: Package Windows zip
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -SkipBuild
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: arcanet-windows
+          path: |
+            dist/arcanet-node-*.zip
+            dist/arcanet-desktop-*.zip
+            dist/SHA256SUMS.txt
+          retention-days: 14
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test config and p2p
         run: cargo test --locked -p arcanet-config -p arcanet-p2p
-      - name: Check node and desktop
-        run: cargo check --locked -p arcanet-node -p arcanet-desktop
+      - name: Build node and desktop
+        run: cargo build --release --locked -p arcanet-node -p arcanet-desktop
+      - name: Package macOS app
+        run: |
+          chmod +x scripts/package-macos.sh
+          SKIP_BUILD=1 ./scripts/package-macos.sh
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: arcanet-macos
+          path: |
+            dist/ArcaNet-*.app.tar.gz
+            dist/arcanet-node-*.tar.gz
+            dist/SHA256SUMS.txt
+          retention-days: 14
