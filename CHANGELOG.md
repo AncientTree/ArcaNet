@@ -2,6 +2,13 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.7-alpha] - 2026-12-23
+
+### Fixed
+
+- 修复 GUI 状态轮询期间 `/api/v1/status` 调用 `Vault::open` 并发清理 `.tmp` 分片临时文件、可能导致上传/导入写入分片报“系统找不到指定的文件”的问题
+- 状态与诊断查询改为只读 Vault 统计，不再删除临时分片或重写 `.meta.json`，并缓存/刷新分片数量与占用
+
 ## [0.3.6-alpha] - 2026-12-23
 
 ### Added
