@@ -381,6 +381,7 @@ async fn task_import(
         max_file_size: req.max_file_size.unwrap_or(32 * 1024 * 1024),
         limit: req.limit,
         dry_run: req.dry_run,
+        md5_cache: None,
     };
     let task = PeerTask::Import(ImportTaskOptions {
         import: options,

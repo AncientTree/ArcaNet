@@ -181,6 +181,23 @@ impl Vault {
     ///
     /// Evicts least-recently-used chunks when the quota would be exceeded.
     pub fn put_chunk(&self, chunk_id: &str, data: &[u8]) -> Result<()> {
+        self.put_chunk_inner(chunk_id, data, true)
+    }
+
+    /// Stores a chunk without rewriting `.meta.json` for every chunk. Call
+    /// [`Self::flush_meta`] after a batch; if the process stops before that,
+    /// the next [`Self::open`] rebuilds entries by scanning the bucket files.
+    pub fn put_chunk_deferred(&self, chunk_id: &str, data: &[u8]) -> Result<()> {
+        self.put_chunk_inner(chunk_id, data, false)
+    }
+
+    /// Persists accumulated LRU/entry metadata after deferred writes.
+    pub fn flush_meta(&self) -> Result<()> {
+        let state = self.lock()?;
+        self.write_meta(&state)
+    }
+
+    fn put_chunk_inner(&self, chunk_id: &str, data: &[u8], persist_meta: bool) -> Result<()> {
         validate_chunk_id(chunk_id)?;
         let actual = blake3::hash(data).to_hex().to_string();
         if actual != chunk_id {
@@ -205,7 +222,9 @@ impl Vault {
             if let Some(entry) = state.entries.get_mut(chunk_id) {
                 entry.last_used = clock;
             }
-            self.write_meta(&state)?;
+            if persist_meta {
+                self.write_meta(&state)?;
+            }
             return Ok(());
         }
 
@@ -257,7 +276,9 @@ impl Vault {
             },
         );
         state.usage += size;
-        self.write_meta(&state)?;
+        if persist_meta {
+            self.write_meta(&state)?;
+        }
         Ok(())
     }
 

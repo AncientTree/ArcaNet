@@ -1,3 +1,5 @@
+mod migrate;
+
 use anyhow::{bail, Context, Result};
 use arcanet_config::{Config, NodeMode};
 use arcanet_core::ManifestEnvelope;
@@ -50,6 +52,8 @@ enum Command {
     Api(ApiArgs),
     /// 导入 ATor / Anna's Archive 数据包到本地规范存储（确定性去重）
     Import(ImportArgs),
+    /// 迁移数据目录到新位置并更新 config.toml（请先停止正在运行的节点/桌面端）
+    Migrate(MigrateArgs),
     /// 查看或修改 config.toml
     Config(ConfigArgs),
 }
@@ -198,8 +202,27 @@ struct ImportArgs {
     /// 导入后立即连接网络执行 rebalance，把分片按节点分散（本地只保留 1/4）
     #[arg(long)]
     share: bool,
+    /// 可选 md5 缓存 TSV（md5\\tsize\\tfilename）：已缓存且大小一致的文件跳过首次 md5 读取
+    #[arg(long)]
+    md5_cache: Option<PathBuf>,
     #[command(flatten)]
     overrides: Overrides,
+}
+
+#[derive(Args)]
+struct MigrateArgs {
+    /// 目标数据目录（例如 H:\\ArcaNet\\arcanet-data）
+    #[arg(long)]
+    to: PathBuf,
+    /// 覆盖源数据目录（默认使用 config.identity.data_dir）
+    #[arg(long)]
+    from: Option<PathBuf>,
+    /// 迁移完成后保留源目录（默认校验成功后删除源目录）
+    #[arg(long)]
+    keep_source: bool,
+    /// 只统计源目录大小，不复制、不修改配置
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Subcommand)]
@@ -750,6 +773,19 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Config(args) => handle_config_command(config_arg.as_deref(), args),
+        Command::Migrate(args) => {
+            let (mut config, config_path) = Config::load(config_arg.as_deref())?;
+            migrate::run_migrate(
+                &mut config,
+                &config_path,
+                &migrate::MigrateOptions {
+                    from: args.from,
+                    to: args.to,
+                    keep_source: args.keep_source,
+                    dry_run: args.dry_run,
+                },
+            )
+        }
         command => {
             let (config, config_path) = Config::load(config_arg.as_deref())?;
             init_tracing(&config);
@@ -761,7 +797,7 @@ async fn main() -> Result<()> {
 async fn run_command(command: Command, config: &Config, config_path: &Path) -> Result<()> {
     install_parent_watchdog();
     match command {
-        Command::Config(_) => unreachable!("handled by caller"),
+        Command::Config(_) | Command::Migrate(_) => unreachable!("handled by caller"),
         Command::Lookup(args) => {
             let net = resolve_network(config, &args.overrides)?;
             lookup_local(&net.manifest_dir, &args.query)?;
@@ -867,6 +903,7 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                     max_file_size: args.max_file_size,
                     limit: args.limit,
                     dry_run: args.dry_run,
+                    md5_cache: args.md5_cache,
                 },
             )?;
             if args.share && !args.dry_run {

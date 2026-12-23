@@ -16,7 +16,10 @@
 //! `allthethings/page/sources/upload.py` and `duxiu.py`.
 
 use anyhow::{bail, Context, Result};
-use arcanet_core::{chunk_id_of, encode_book, BookMetadata, ManifestEnvelope, SourceRef};
+use arcanet_core::{
+    canonical_shard_size, chunk_id_of, encode_book_chunks, BookMetadata, CoreError,
+    ManifestEnvelope, SourceRef, DEFAULT_DATA_SHARDS, DEFAULT_PARITY_SHARDS, GCM_TAG_LEN,
+};
 use arcanet_storage::Vault;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use md5::{Digest, Md5};
@@ -37,6 +40,9 @@ pub struct ImportOptions {
     pub max_file_size: u64,
     pub limit: Option<usize>,
     pub dry_run: bool,
+    /// Optional TSV cache (`md5\tsize\tfilename`) to skip re-reading large
+    /// source files just to compute md5 on repeated imports.
+    pub md5_cache: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1026,6 +1032,29 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
         .collect();
 
     // Pre-compute md5 for eligible files (used to join upload_records by md5).
+    let mut cache_entries: HashMap<String, (u64, String)> = HashMap::new();
+    if let Some(cache_path) = &options.md5_cache {
+        if let Ok(text) = fs::read_to_string(cache_path) {
+            for line in text.lines() {
+                let mut parts = line.splitn(3, '\t');
+                let (Some(md5), Some(size), Some(name)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                if md5.len() == 32 && md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let Ok(size) = size.parse::<u64>() {
+                        cache_entries.insert(name.trim().to_string(), (size, md5.to_string()));
+                    }
+                }
+            }
+            println!(
+                "[Import] 已加载 md5 缓存 {} 条: {}",
+                cache_entries.len(),
+                cache_path.display()
+            );
+        }
+    }
     let mut pre_md5: HashMap<PathBuf, (u64, String)> = HashMap::new();
     let mut target_md5s: HashSet<String> = HashSet::new();
     for (index_file, file) in files.iter().enumerate() {
@@ -1040,9 +1069,41 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
         if meta.len() > options.max_file_size {
             continue;
         }
+        let name = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if let Some((size, md5)) = cache_entries.get(&name) {
+            if *size == meta.len() {
+                target_md5s.insert(md5.clone());
+                pre_md5.insert(file.clone(), (meta.len(), md5.clone()));
+                continue;
+            }
+        }
         if let Ok(md5) = compute_file_md5(file) {
+            cache_entries.insert(name, (meta.len(), md5.clone()));
             target_md5s.insert(md5.clone());
             pre_md5.insert(file.clone(), (meta.len(), md5));
+        }
+    }
+    if let Some(cache_path) = &options.md5_cache {
+        if let Some(parent) = cache_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut entries: Vec<(&String, &(u64, String))> = cache_entries.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let mut text = String::new();
+        for (name, (size, md5)) in entries {
+            text.push_str(md5);
+            text.push('\t');
+            text.push_str(&size.to_string());
+            text.push('\t');
+            text.push_str(name);
+            text.push('\n');
+        }
+        if let Err(e) = write_atomic(cache_path, &text) {
+            println!("[Import] 写入 md5 缓存失败: {e}");
         }
     }
 
@@ -1291,15 +1352,12 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
             continue;
         }
 
-        let encoded = match encode_book(&data) {
-            Ok(encoded) => encoded,
-            Err(e) => {
-                errors += 1;
-                println!("[Import][跳过] {name}: 编码失败: {e}");
-                continue;
-            }
-        };
-        let needed: u64 = encoded.chunks.iter().map(|c| c.data.len() as u64).sum();
+        let ciphertext_len = file_size.saturating_add(GCM_TAG_LEN as u64);
+        let shard_len = canonical_shard_size(file_size) as u64;
+        let stripe_size = shard_len * DEFAULT_DATA_SHARDS as u64;
+        let stripe_count = ciphertext_len.div_ceil(stripe_size);
+        let needed =
+            stripe_count * (DEFAULT_DATA_SHARDS + DEFAULT_PARITY_SHARDS) as u64 * shard_len;
         let usage = vault.usage_bytes()?;
         if usage.saturating_add(needed) > vault.quota_bytes() {
             skipped_quota += 1;
@@ -1317,17 +1375,24 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
                 "[Import][dry-run] {name} -> book_id={} size={} type={type_hint} md5={} 需占用 {} 字节",
                 short_id(&book_id),
                 file_size,
-                encoded.md5,
+                md5,
                 needed
             );
             continue;
         }
 
-        for chunk in &encoded.chunks {
+        let encoded = match encode_book_chunks(&data, |chunk| {
             vault
-                .put_chunk(&chunk.id, &chunk.data)
-                .with_context(|| format!("写入本地分片 {} 失败", short_id(&chunk.id)))?;
-        }
+                .put_chunk_deferred(&chunk.id, &chunk.data)
+                .map_err(|e| CoreError::ChunkSink(e.to_string()))
+        }) {
+            Ok(encoded) => encoded,
+            Err(e) => {
+                errors += 1;
+                println!("[Import][跳过] {name}: 编码失败: {e}");
+                continue;
+            }
+        };
 
         let title = meta_title.unwrap_or_else(|| name.clone());
         let metadata_record = BookMetadata {
@@ -1349,11 +1414,12 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
             envelope.manifest_id,
             file_size,
             encoded.md5,
-            encoded.chunks.len()
+            encoded.chunk_count
         );
     }
 
     println!();
+    vault.flush_meta()?;
     println!(
         "导入完成: 扫描 {scanned} 个文件，新导入 {imported}，已存在 {skipped_existing}，超大小跳过 {skipped_large}，配额不足跳过 {skipped_quota}，失败 {errors}"
     );

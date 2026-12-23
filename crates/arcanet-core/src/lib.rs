@@ -14,7 +14,9 @@ pub use alias::{
     MANIFEST_BLOB_MAGIC, MANIFEST_BLOB_NONCE_LEN, MAX_MANIFEST_BLOB_BYTES, MD5_LOOKUP_CONTEXT,
     MD5_MANIFEST_KEY_CONTEXT,
 };
-pub use erasure::{decode_book, encode_book, Chunk, EncodedBook};
+pub use erasure::{
+    decode_book, encode_book, encode_book_chunks, Chunk, EncodedBook, EncodedBookMeta,
+};
 pub use manifest::{
     canonical_shard_size, canonical_stripe_size, chunk_id_of, is_valid_chunk_id, BookMetadata,
     CoreManifest, CryptoInfo, ErasureInfo, ManifestEnvelope, SourceRef, ALG_AES_256_GCM,
@@ -55,6 +57,8 @@ pub enum CoreError {
     SizeMismatch { expected: u64, actual: usize },
     #[error("book hash mismatch: expected {expected}, got {actual}")]
     BookHashMismatch { expected: String, actual: String },
+    #[error("chunk sink failed: {0}")]
+    ChunkSink(String),
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;

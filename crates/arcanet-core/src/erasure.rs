@@ -26,6 +26,16 @@ pub struct EncodedBook {
     pub sha256: String,
 }
 
+/// Result of [`encode_book_chunks`]: manifest and hashes without retaining
+/// all chunk payloads in memory.
+#[derive(Debug, Clone)]
+pub struct EncodedBookMeta {
+    pub manifest: CoreManifest,
+    pub md5: String,
+    pub sha256: String,
+    pub chunk_count: usize,
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -49,29 +59,55 @@ fn sha256_hex(data: &[u8]) -> String {
 /// pure function of the plaintext size, so the same file always produces the
 /// exact same ciphertext, chunks and manifest on every platform/version.
 pub fn encode_book(plaintext: &[u8]) -> Result<EncodedBook> {
+    let mut chunks = Vec::new();
+    let meta = encode_book_inner(plaintext, |chunk| {
+        chunks.push(chunk);
+        Ok(())
+    })?;
+    Ok(EncodedBook {
+        manifest: meta.manifest,
+        chunks,
+        md5: meta.md5,
+        sha256: meta.sha256,
+    })
+}
+
+/// Encode a plaintext and hand each chunk to `on_chunk` as it is produced.
+/// Only the plaintext, ciphertext buffer and one stripe are held in memory,
+/// which keeps multi-GB imports bounded.
+pub fn encode_book_chunks<F>(plaintext: &[u8], on_chunk: F) -> Result<EncodedBookMeta>
+where
+    F: FnMut(Chunk) -> Result<()>,
+{
+    encode_book_inner(plaintext, on_chunk)
+}
+
+fn encode_book_inner<F>(plaintext: &[u8], mut on_chunk: F) -> Result<EncodedBookMeta>
+where
+    F: FnMut(Chunk) -> Result<()>,
+{
     let k = DEFAULT_DATA_SHARDS as usize;
     let m = DEFAULT_PARITY_SHARDS as usize;
     let book_id = blake3::hash(plaintext).to_hex().to_string();
 
     let key = crypto::derive_key(&book_id);
     let nonce = crypto::derive_nonce(&book_id);
-    let ciphertext = crypto::encrypt(plaintext, &key, &nonce)?;
+    let mut ciphertext = crypto::encrypt(plaintext, &key, &nonce)?;
 
     let shard_len = canonical_shard_size(plaintext.len() as u64);
     let stripe_size = shard_len * k;
     let stripe_count = ciphertext.len().div_ceil(stripe_size);
-    let mut padded = vec![0u8; stripe_count * stripe_size];
-    padded[..ciphertext.len()].copy_from_slice(&ciphertext);
+    ciphertext.resize(stripe_count * stripe_size, 0);
 
     let rs = ReedSolomon::new(k, m).map_err(|e| CoreError::Erasure(e.to_string()))?;
     let mut stripes = Vec::with_capacity(stripe_count);
-    let mut chunks = Vec::with_capacity(stripe_count * (k + m));
+    let mut chunk_count = 0usize;
     for stripe_index in 0..stripe_count {
         let base = stripe_index * stripe_size;
         let mut shards: Vec<Vec<u8>> = Vec::with_capacity(k + m);
         for i in 0..k {
             let start = base + i * shard_len;
-            shards.push(padded[start..start + shard_len].to_vec());
+            shards.push(ciphertext[start..start + shard_len].to_vec());
         }
         for _ in 0..m {
             shards.push(vec![0u8; shard_len]);
@@ -84,7 +120,8 @@ pub fn encode_book(plaintext: &[u8]) -> Result<EncodedBook> {
             debug_assert_eq!(data.len(), shard_len);
             let id = chunk_id_of(&data);
             stripe_ids.push(id.clone());
-            chunks.push(Chunk { id, data });
+            chunk_count += 1;
+            on_chunk(Chunk { id, data })?;
         }
         stripes.push(stripe_ids);
     }
@@ -107,11 +144,11 @@ pub fn encode_book(plaintext: &[u8]) -> Result<EncodedBook> {
         stripes,
     };
     manifest.validate()?;
-    Ok(EncodedBook {
+    Ok(EncodedBookMeta {
         md5: md5_hex(plaintext),
         sha256: sha256_hex(plaintext),
         manifest,
-        chunks,
+        chunk_count,
     })
 }
 
