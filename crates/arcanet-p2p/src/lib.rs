@@ -143,6 +143,36 @@ pub enum PeerTask {
     Probe(ProbeOptions),
 }
 
+/// Live progress of a long-running task (currently AA pack import).
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct TaskProgress {
+    pub phase: String,
+    pub current: usize,
+    pub total: usize,
+    pub imported: usize,
+    pub failed: usize,
+    pub skipped_existing: usize,
+    pub skipped_large: usize,
+    pub skipped_quota: usize,
+    pub current_file: Option<String>,
+}
+
+impl From<arcanet_import::ImportProgress> for TaskProgress {
+    fn from(p: arcanet_import::ImportProgress) -> Self {
+        Self {
+            phase: p.phase.to_string(),
+            current: p.current,
+            total: p.total,
+            imported: p.imported,
+            failed: p.failed,
+            skipped_existing: p.skipped_existing,
+            skipped_large: p.skipped_large,
+            skipped_quota: p.skipped_quota,
+            current_file: p.current_file,
+        }
+    }
+}
+
 /// Live connection snapshot for the GUI Dashboard.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct PeerSnapshot {
@@ -167,6 +197,9 @@ pub struct DaemonStatus {
     /// Incremented whenever a task finishes/fails so the GUI can detect
     /// repeated identical result messages.
     pub last_result_seq: u64,
+    /// Present while an import/upload task is making measurable progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_progress: Option<TaskProgress>,
 }
 
 /// Control handle used by `arcanet-node run` to accept GUI/API tasks.
@@ -831,6 +864,114 @@ struct UploadSending {
     manifest_in_flight: HashMap<OutboundRequestId, PeerId>,
     /// Remaining files of a batch upload, processed sequentially.
     remaining: Vec<UploadOptions>,
+    /// Completed file results for this upload/batch task.
+    results: Vec<UploadOutcome>,
+}
+
+#[derive(Debug, Clone)]
+struct UploadOutcome {
+    file: PathBuf,
+    ok: bool,
+    detail: String,
+}
+
+impl UploadOutcome {
+    fn success(file: &Path, detail: impl Into<String>) -> Self {
+        Self {
+            file: file.to_path_buf(),
+            ok: true,
+            detail: detail.into(),
+        }
+    }
+
+    fn failure(file: &Path, detail: impl Into<String>) -> Self {
+        Self {
+            file: file.to_path_buf(),
+            ok: false,
+            detail: detail.into(),
+        }
+    }
+}
+
+fn upload_failure_from_state(state: &PeerTaskState, error: &anyhow::Error) -> Option<String> {
+    match state {
+        PeerTaskState::UploadWait { opts, results, .. } => {
+            let mut results = results.clone();
+            results.push(UploadOutcome::failure(&opts.file, format!("{error:#}")));
+            Some(upload_outcome_summary(&results, opts.local_only))
+        }
+        PeerTaskState::Uploading(up) => {
+            let mut results = up.results.clone();
+            results.push(UploadOutcome::failure(&up.opts.file, format!("{error:#}")));
+            Some(upload_outcome_summary(&results, up.opts.local_only))
+        }
+        _ => None,
+    }
+}
+
+fn upload_outcome_summary(results: &[UploadOutcome], local_only: bool) -> String {
+    let action = if local_only { "本地导入" } else { "上传" };
+    if results.len() == 1 {
+        let r = &results[0];
+        return if r.ok {
+            format!(
+                "{action}成功：{}（{}）",
+                r.file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown"),
+                r.detail
+            )
+        } else {
+            format!(
+                "{action}失败：{}：{}",
+                r.file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown"),
+                r.detail
+            )
+        };
+    }
+    let ok_count = results.iter().filter(|r| r.ok).count();
+    let fail_count = results.len() - ok_count;
+    let mut parts = vec![format!("{action}完成：成功 {ok_count}，失败 {fail_count}")];
+    let mut ok_names: Vec<&str> = results
+        .iter()
+        .filter(|r| r.ok)
+        .filter_map(|r| r.file.file_name().and_then(|n| n.to_str()))
+        .collect();
+    let mut fail_items: Vec<String> = results
+        .iter()
+        .filter(|r| !r.ok)
+        .map(|r| {
+            format!(
+                "{}（{}）",
+                r.file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown"),
+                r.detail
+            )
+        })
+        .collect();
+    if !ok_names.is_empty() {
+        if ok_names.len() > 3 {
+            ok_names.truncate(3);
+            parts.push(format!("成功：{} 等", ok_names.join("、")));
+        } else {
+            parts.push(format!("成功：{}", ok_names.join("、")));
+        }
+    }
+    if !fail_items.is_empty() {
+        if fail_items.len() > 3 {
+            fail_items.truncate(3);
+            parts.push(format!("失败：{} 等", fail_items.join("；")));
+        } else {
+            parts.push(format!("失败：{}", fail_items.join("；")));
+        }
+    }
+    parts.join("；")
 }
 
 struct RebalanceJob {
@@ -1245,19 +1386,23 @@ enum PeerTaskState {
         opts: UploadOptions,
         started: Instant,
         remaining: Vec<UploadOptions>,
+        results: Vec<UploadOutcome>,
     },
     Uploading(UploadSending),
     /// Resolve an encrypted manifest from `md5:` using connected peers/DHT.
     ResolvingManifest(ManifestResolveRun),
     Downloading(DownloadRun),
     Rebalancing(RebalanceRun),
-    Importing(ImportTaskOptions),
+    Importing {
+        opts: ImportTaskOptions,
+        status: Option<Arc<Mutex<DaemonStatus>>>,
+    },
     Probing(ProbeRun),
 }
 
 enum TaskDrive {
     Continue,
-    Finished,
+    Finished(Option<String>),
 }
 
 fn handle_chunk_response(
@@ -1494,7 +1639,7 @@ fn handle_chunk_response(
             }
         }
         PeerTaskState::UploadWait { .. } => {}
-        PeerTaskState::Importing(_) => {}
+        PeerTaskState::Importing { .. } => {}
         PeerTaskState::Probing(_) => {}
     }
 }
@@ -1590,7 +1735,7 @@ fn handle_outbound_failure(
             }
         }
         PeerTaskState::UploadWait { .. } => {}
-        PeerTaskState::Importing(_) => {}
+        PeerTaskState::Importing { .. } => {}
         PeerTaskState::Probing(_) => {}
     }
 }
@@ -1615,6 +1760,7 @@ fn drive_task(
             opts,
             started,
             remaining,
+            results,
         } => {
             if opts.local_only {
                 let file_data = fs::read(&opts.file)
@@ -1679,6 +1825,14 @@ fn drive_task(
                     encoded.md5,
                     encoded.chunks.len()
                 );
+                results.push(UploadOutcome::success(
+                    &opts.file,
+                    format!(
+                        "本地导入完成，book_id={}，chunks={}",
+                        envelope.core.book_id,
+                        encoded.chunks.len()
+                    ),
+                ));
                 let mut remaining_items = std::mem::take(remaining);
                 if !remaining_items.is_empty() {
                     let next = remaining_items.remove(0);
@@ -1686,10 +1840,14 @@ fn drive_task(
                         opts: next,
                         started: Instant::now(),
                         remaining: remaining_items,
+                        results: std::mem::take(results),
                     };
                     return Ok(TaskDrive::Continue);
                 }
-                return Ok(TaskDrive::Finished);
+                return Ok(TaskDrive::Finished(Some(upload_outcome_summary(
+                    results.as_slice(),
+                    true,
+                ))));
             }
             let explicit_targets: Vec<PeerId> = opts
                 .targets
@@ -1868,6 +2026,7 @@ fn drive_task(
                 manifest_pending: HashMap::new(),
                 manifest_in_flight: HashMap::new(),
                 remaining: std::mem::take(remaining),
+                results: std::mem::take(results),
             });
             Ok(TaskDrive::Continue)
         }
@@ -2018,6 +2177,15 @@ fn drive_task(
                     up.total,
                     up.manifest_targets.len()
                 );
+                up.results.push(UploadOutcome::success(
+                    &up.opts.file,
+                    format!(
+                        "book_id={}，chunks={}，Manifest 节点={}",
+                        up.manifest.book_id,
+                        up.total,
+                        up.manifest_targets.len()
+                    ),
+                ));
                 let mut remaining = std::mem::take(&mut up.remaining);
                 if !remaining.is_empty() {
                     let next = remaining.remove(0);
@@ -2030,10 +2198,14 @@ fn drive_task(
                         opts: next,
                         started: Instant::now(),
                         remaining,
+                        results: std::mem::take(&mut up.results),
                     };
                     return Ok(TaskDrive::Continue);
                 }
-                return Ok(TaskDrive::Finished);
+                return Ok(TaskDrive::Finished(Some(upload_outcome_summary(
+                    up.results.as_slice(),
+                    false,
+                ))));
             }
             Ok(TaskDrive::Continue)
         }
@@ -2231,7 +2403,7 @@ fn drive_task(
                     dl.total,
                     output.display()
                 );
-                return Ok(TaskDrive::Finished);
+                return Ok(TaskDrive::Finished(None));
             }
 
             if dl.last_progress.elapsed() > DOWNLOAD_STALL_TIMEOUT {
@@ -2557,7 +2729,7 @@ fn drive_task(
                         rb.jobs.len(),
                         total_bytes
                     );
-                    return Ok(TaskDrive::Finished);
+                    return Ok(TaskDrive::Finished(None));
                 }
             }
 
@@ -2734,15 +2906,27 @@ fn drive_task(
                     manifest_done,
                     rb.manifest_jobs.len()
                 );
-                return Ok(TaskDrive::Finished);
+                return Ok(TaskDrive::Finished(None));
             }
             Ok(TaskDrive::Continue)
         }
-        PeerTaskState::Importing(opts) => {
+        PeerTaskState::Importing { opts, status } => {
             let import_opts = opts.import.clone();
             let share = opts.share;
             let dry_run = import_opts.dry_run;
-            arcanet_import::run_import(manifest_dir, vault, import_opts)?;
+            let progress_status = status.clone();
+            let report = arcanet_import::run_import_with_progress(
+                manifest_dir,
+                vault,
+                import_opts,
+                |progress| {
+                    if let Some(status) = &progress_status {
+                        if let Ok(mut guard) = status.lock() {
+                            guard.task_progress = Some(progress.clone().into());
+                        }
+                    }
+                },
+            )?;
             let chunk_count = enqueue_vault_chunks(vault, obs.provider_queue);
             let manifest_count =
                 prepare_local_manifest_providers(manifest_dir, manifest_store, obs.provider_queue);
@@ -2752,6 +2936,11 @@ fn drive_task(
             );
             if share && !dry_run {
                 info!("[Import] 导入完成，开始 Rebalance 分发到网络");
+                if let Some(status) = status {
+                    if let Ok(mut guard) = status.lock() {
+                        guard.task_progress = None;
+                    }
+                }
                 *state = PeerTaskState::Rebalancing(initial_rebalance_run(RebalanceOptions {
                     manifests_dir: manifest_dir.to_path_buf(),
                     dry_run: false,
@@ -2759,7 +2948,10 @@ fn drive_task(
                 }));
                 return Ok(TaskDrive::Continue);
             }
-            Ok(TaskDrive::Finished)
+            Ok(TaskDrive::Finished(Some(format!(
+                "导入完成：{}",
+                report.summary()
+            ))))
         }
         PeerTaskState::Probing(probe) => {
             let boot_ids: HashSet<PeerId> = bootstraps
@@ -2810,7 +3002,7 @@ fn drive_task(
                 "{}",
                 serde_json::to_string(&output).unwrap_or_else(|_| "{}".into())
             );
-            Ok(TaskDrive::Finished)
+            Ok(TaskDrive::Finished(None))
         }
     }
 }
@@ -2833,12 +3025,17 @@ fn initial_rebalance_run(opts: RebalanceOptions) -> RebalanceRun {
     }
 }
 
-fn task_to_state(task: PeerTask, manifest_dir: &Path) -> Result<PeerTaskState> {
+fn task_to_state(
+    task: PeerTask,
+    manifest_dir: &Path,
+    daemon_status: Option<Arc<Mutex<DaemonStatus>>>,
+) -> Result<PeerTaskState> {
     Ok(match task {
         PeerTask::Upload(opts) => PeerTaskState::UploadWait {
             opts,
             started: Instant::now(),
             remaining: Vec::new(),
+            results: Vec::new(),
         },
         PeerTask::UploadBatch(mut items) => {
             if items.is_empty() {
@@ -2849,13 +3046,17 @@ fn task_to_state(task: PeerTask, manifest_dir: &Path) -> Result<PeerTaskState> {
                 opts: first,
                 started: Instant::now(),
                 remaining: items,
+                results: Vec::new(),
             }
         }
         PeerTask::Import(opts) => {
             if !opts.import.path.exists() {
                 bail!("导入路径不存在: {}", opts.import.path.display());
             }
-            PeerTaskState::Importing(opts)
+            PeerTaskState::Importing {
+                opts,
+                status: daemon_status,
+            }
         }
         PeerTask::DownloadByMd5(opts) => {
             let md5 = normalize_md5(&opts.md5)?;
@@ -2973,6 +3174,7 @@ fn update_daemon_status(
     let online_relays = list.iter().filter(|p| p.is_relay).count();
     let online_peers = list.iter().filter(|p| !p.is_relay).count();
     if let Ok(mut guard) = status.lock() {
+        let task_progress = guard.task_progress.clone();
         *guard = DaemonStatus {
             running: true,
             peer_id: local.to_string(),
@@ -2982,6 +3184,7 @@ fn update_daemon_status(
             current_task,
             last_result,
             last_result_seq,
+            task_progress,
         };
     }
 }
@@ -3030,7 +3233,7 @@ pub async fn run_peer_node(
         ),
     };
     let mut task_state: Option<PeerTaskState> = match initial_task {
-        Some(task) => Some(task_to_state(task, &manifest_dir)?),
+        Some(task) => Some(task_to_state(task, &manifest_dir, daemon_status.clone())?),
         None => None,
     };
     let mut last_result_seq: u64 = 0;
@@ -3584,7 +3787,7 @@ pub async fn run_peer_node(
             task = recv_control_task(&mut control_rx), if task_state.is_none() => {
                 if let Some(task) = task {
                     let label = task_label(&task);
-                    match task_to_state(task, &manifest_dir) {
+                    match task_to_state(task, &manifest_dir, daemon_status.clone()) {
                         Ok(state) => {
                             task_state = Some(state);
                             current_task = Some(label.clone());
@@ -3599,6 +3802,9 @@ pub async fn run_peer_node(
                         }
                     }
                     if let Some(status) = &daemon_status {
+                        if let Ok(mut guard) = status.lock() {
+                            guard.task_progress = None;
+                        }
                         update_daemon_status(
                             status,
                             local_peer_id,
@@ -3676,16 +3882,20 @@ pub async fn run_peer_node(
                     );
                     match outcome {
                         Ok(TaskDrive::Continue) => {}
-                        Ok(TaskDrive::Finished) => {
+                        Ok(TaskDrive::Finished(result)) => {
+                            let result_text = result.unwrap_or_else(|| "任务完成".into());
                             task_state = None;
                             if exit_after_task {
                                 return Ok(());
                             }
-                            info!("[Daemon] 任务完成");
+                            info!("[Daemon] 任务完成: {result_text}");
                             current_task = None;
-                            last_result = Some("任务完成".into());
+                            last_result = Some(result_text);
                             last_result_seq += 1;
                             if let Some(status) = &daemon_status {
+                                if let Ok(mut guard) = status.lock() {
+                                    guard.task_progress = None;
+                                }
                                 update_daemon_status(
                                     status,
                                     local_peer_id,
@@ -3698,15 +3908,20 @@ pub async fn run_peer_node(
                             }
                         }
                         Err(e) => {
+                            let failure_message = upload_failure_from_state(state, &e)
+                                .unwrap_or_else(|| format!("任务失败: {e:#}"));
                             task_state = None;
                             error!("[Task] 任务失败: {:#}", e);
                             if exit_after_task {
                                 return Err(e);
                             }
                             current_task = None;
-                            last_result = Some(format!("任务失败: {e:#}"));
+                            last_result = Some(failure_message);
                             last_result_seq += 1;
                             if let Some(status) = &daemon_status {
+                                if let Ok(mut guard) = status.lock() {
+                                    guard.task_progress = None;
+                                }
                                 update_daemon_status(
                                     status,
                                     local_peer_id,

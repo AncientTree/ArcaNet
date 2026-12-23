@@ -45,6 +45,45 @@ pub struct ImportOptions {
     pub md5_cache: Option<PathBuf>,
 }
 
+/// Progress snapshot emitted by [`run_import_with_progress`].
+#[derive(Debug, Clone, Default)]
+pub struct ImportProgress {
+    pub phase: &'static str,
+    pub current: usize,
+    pub total: usize,
+    pub imported: usize,
+    pub failed: usize,
+    pub skipped_existing: usize,
+    pub skipped_large: usize,
+    pub skipped_quota: usize,
+    pub current_file: Option<String>,
+}
+
+/// Final counts returned by [`run_import`] / [`run_import_with_progress`].
+#[derive(Debug, Clone, Default, Copy)]
+pub struct ImportReport {
+    pub scanned: usize,
+    pub imported: usize,
+    pub skipped_existing: usize,
+    pub skipped_large: usize,
+    pub skipped_quota: usize,
+    pub errors: usize,
+}
+
+impl ImportReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "扫描 {}，新导入 {}，已存在 {}，超大小跳过 {}，配额不足跳过 {}，失败 {}",
+            self.scanned,
+            self.imported,
+            self.skipped_existing,
+            self.skipped_large,
+            self.skipped_quota,
+            self.errors
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct FileMeta {
     md5: Option<String>,
@@ -1024,12 +1063,35 @@ fn short_id(id: &str) -> &str {
     &id[..id.len().min(12)]
 }
 
-pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) -> Result<()> {
+pub fn run_import(
+    manifest_dir: &Path,
+    vault: &Vault,
+    options: ImportOptions,
+) -> Result<ImportReport> {
+    run_import_with_progress(manifest_dir, vault, options, |_| {})
+}
+
+/// Import while reporting progress snapshots to `on_progress`.
+pub fn run_import_with_progress<F>(
+    manifest_dir: &Path,
+    vault: &Vault,
+    options: ImportOptions,
+    mut on_progress: F,
+) -> Result<ImportReport>
+where
+    F: FnMut(&ImportProgress),
+{
     let files = collect_files(&options.path)?;
+    let total_files = files.len();
     let targets: HashSet<String> = files
         .iter()
         .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
         .collect();
+    on_progress(&ImportProgress {
+        phase: "scan",
+        total: total_files,
+        ..Default::default()
+    });
 
     // Pre-compute md5 for eligible files (used to join upload_records by md5).
     let mut cache_entries: HashMap<String, (u64, String)> = HashMap::new();
@@ -1078,14 +1140,28 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
             if *size == meta.len() {
                 target_md5s.insert(md5.clone());
                 pre_md5.insert(file.clone(), (meta.len(), md5.clone()));
+                on_progress(&ImportProgress {
+                    phase: "md5",
+                    current: index_file + 1,
+                    total: total_files,
+                    current_file: Some(name),
+                    ..Default::default()
+                });
                 continue;
             }
         }
         if let Ok(md5) = compute_file_md5(file) {
-            cache_entries.insert(name, (meta.len(), md5.clone()));
+            cache_entries.insert(name.clone(), (meta.len(), md5.clone()));
             target_md5s.insert(md5.clone());
             pre_md5.insert(file.clone(), (meta.len(), md5));
         }
+        on_progress(&ImportProgress {
+            phase: "md5",
+            current: index_file + 1,
+            total: total_files,
+            current_file: Some(name),
+            ..Default::default()
+        });
     }
     if let Some(cache_path) = &options.md5_cache {
         if let Some(parent) = cache_path.parent() {
@@ -1110,6 +1186,11 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
     let metadata = if options.metadata.is_empty() {
         MetadataIndex::default()
     } else {
+        on_progress(&ImportProgress {
+            phase: "metadata",
+            total: total_files,
+            ..Default::default()
+        });
         load_metadata(&options.metadata, &targets, &target_md5s)?
     };
     if !options.metadata.is_empty() {
@@ -1148,6 +1229,17 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
             .and_then(|n| n.to_str())
             .unwrap_or("unknown")
             .to_string();
+        on_progress(&ImportProgress {
+            phase: "import",
+            current: index + 1,
+            total: total_files,
+            imported,
+            failed: errors,
+            skipped_existing,
+            skipped_large,
+            skipped_quota,
+            current_file: Some(name.clone()),
+        });
         let file_meta = metadata.upload_files.get(&name);
 
         let file_size = match fs::metadata(file) {
@@ -1420,9 +1512,26 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
 
     println!();
     vault.flush_meta()?;
-    println!(
-        "导入完成: 扫描 {scanned} 个文件，新导入 {imported}，已存在 {skipped_existing}，超大小跳过 {skipped_large}，配额不足跳过 {skipped_quota}，失败 {errors}"
-    );
+    let report = ImportReport {
+        scanned,
+        imported,
+        skipped_existing,
+        skipped_large,
+        skipped_quota,
+        errors,
+    };
+    on_progress(&ImportProgress {
+        phase: "done",
+        current: total_files,
+        total: total_files,
+        imported,
+        failed: errors,
+        skipped_existing,
+        skipped_large,
+        skipped_quota,
+        current_file: None,
+    });
+    println!("导入完成: {}", report.summary());
     println!(
         "Vault: {}/{} 分片，用量 {} / {} 字节",
         vault.chunk_count()?,
@@ -1430,12 +1539,51 @@ pub fn run_import(manifest_dir: &Path, vault: &Vault, options: ImportOptions) ->
         vault.usage_bytes()?,
         vault.quota_bytes()
     );
-    Ok(())
+    Ok(report)
 }
 
 #[cfg(test)]
 mod format_tests {
     use super::*;
+
+    #[test]
+    fn progress_reports_files_and_final_summary() {
+        let base = std::env::temp_dir().join(format!(
+            "arcanet-import-progress-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let source = base.join("source");
+        let manifests = base.join("manifests");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a.txt"), b"first tiny book\n").unwrap();
+        fs::write(source.join("b.txt"), b"second tiny book\n").unwrap();
+        let vault = Vault::open(base.join("vault"), 64 * 1024 * 1024).unwrap();
+        let mut progress = Vec::new();
+        let report = run_import_with_progress(
+            &manifests,
+            &vault,
+            ImportOptions {
+                path: source,
+                metadata: Vec::new(),
+                max_file_size: u64::MAX,
+                limit: None,
+                dry_run: false,
+                md5_cache: None,
+            },
+            |p| progress.push(p.clone()),
+        )
+        .unwrap();
+        assert_eq!(report.scanned, 2);
+        assert_eq!(report.imported, 2);
+        assert_eq!(report.errors, 0);
+        assert!(progress.iter().any(|p| p.phase == "md5" && p.total == 2));
+        assert!(progress.iter().any(|p| p.phase == "import"));
+        let done = progress.iter().rev().find(|p| p.phase == "done").unwrap();
+        assert_eq!(done.imported, 2);
+        assert_eq!(done.current, 2);
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn detects_common_ebook_formats_from_bytes() {

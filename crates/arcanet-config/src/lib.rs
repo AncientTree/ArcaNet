@@ -171,6 +171,8 @@ pub struct TasksConfig {
     pub upload_targets: Vec<String>,
     /// Directory (relative to data_dir unless absolute) for canonical manifests.
     pub manifest_dir: PathBuf,
+    /// GUI/desktop per-file size limit in MiB. `0` means unlimited.
+    pub max_file_size_mb: u64,
 }
 
 impl Default for TasksConfig {
@@ -178,6 +180,7 @@ impl Default for TasksConfig {
         Self {
             upload_targets: Vec::new(),
             manifest_dir: PathBuf::from(DEFAULT_MANIFEST_DIR),
+            max_file_size_mb: 0,
         }
     }
 }
@@ -406,6 +409,15 @@ impl Config {
             "network.dial_peer" => self.network.dial_peer = value.to_string(),
             "tasks.upload_targets" => self.tasks.upload_targets = parse_string_list(key, value)?,
             "tasks.manifest_dir" => self.tasks.manifest_dir = PathBuf::from(value),
+            "tasks.max_file_size_mb" => {
+                self.tasks.max_file_size_mb =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
             "api.bind" => self.api.bind = value.to_string(),
             "ui.language" => self.ui.language = value.to_string(),
             "ui.theme" => self.ui.theme = value.to_string(),
@@ -456,6 +468,7 @@ impl Config {
             "network.dial_peer" => self.network.dial_peer.clone(),
             "tasks.upload_targets" => format_string_list(&self.tasks.upload_targets),
             "tasks.manifest_dir" => self.tasks.manifest_dir.display().to_string(),
+            "tasks.max_file_size_mb" => self.tasks.max_file_size_mb.to_string(),
             "api.bind" => self.api.bind.clone(),
             "ui.language" => self.ui.language.clone(),
             "ui.theme" => self.ui.theme.clone(),
@@ -575,6 +588,9 @@ mod tests {
         config.set("ui.close_to_tray", "false").unwrap();
         assert!(config.system.auto_start);
         assert!(!config.ui.close_to_tray);
+        assert_eq!(config.get("tasks.max_file_size_mb").unwrap(), "0");
+        config.set("tasks.max_file_size_mb", "1024").unwrap();
+        assert_eq!(config.tasks.max_file_size_mb, 1024);
     }
 
     #[test]

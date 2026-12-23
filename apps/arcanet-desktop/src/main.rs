@@ -43,6 +43,84 @@ fn hex_color(value: u32) -> Hsla {
     rgb(value).into()
 }
 
+fn progress_bar(current: usize, total: usize, width: usize) -> String {
+    let width = width.max(1);
+    let ratio = if total == 0 {
+        0.0
+    } else {
+        (current.min(total) as f64 / total as f64).clamp(0.0, 1.0)
+    };
+    let filled = (ratio * width as f64).round() as usize;
+    format!(
+        "[{}{}]",
+        "█".repeat(filled.min(width)),
+        "░".repeat(width.saturating_sub(filled))
+    )
+}
+
+fn progress_phase_label(phase: &str) -> &'static str {
+    match phase {
+        "scan" => "扫描文件",
+        "md5" => "准备 MD5",
+        "metadata" => "加载元数据",
+        "import" => "导入",
+        "done" => "完成",
+        _ => "处理中",
+    }
+}
+
+fn format_progress_line(progress: &ProgressView) -> String {
+    let pct = if progress.total == 0 {
+        0.0
+    } else {
+        progress.current.min(progress.total) as f64 * 100.0 / progress.total as f64
+    };
+    format!(
+        "{} {} {}/{} ({pct:.1}%)",
+        progress_phase_label(&progress.phase),
+        progress_bar(progress.current, progress.total, 10),
+        progress.current,
+        progress.total
+    )
+}
+
+fn truncate_display(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn task_result_tag(result: &str) -> &'static str {
+    if result.starts_with("任务失败")
+        || result.starts_with("上传失败")
+        || result.starts_with("本地导入失败")
+    {
+        return "[失败]";
+    }
+    if (result.starts_with("导入完成")
+        || result.starts_with("上传完成")
+        || result.starts_with("本地导入完成"))
+        && result.ends_with("失败 0")
+    {
+        return "[成功]";
+    }
+    if result.starts_with("上传成功") || result.starts_with("本地导入成功") || result == "任务完成"
+    {
+        return "[成功]";
+    }
+    if result.starts_with("导入完成")
+        || result.starts_with("上传完成")
+        || result.starts_with("本地导入完成")
+    {
+        return "[完成]";
+    }
+    "[结果]"
+}
+
 fn apply_app_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut Context<DesktopApp>) {
     Theme::change(mode, window, cx);
     if mode.is_dark() {
@@ -645,6 +723,20 @@ struct DaemonView {
     online_relays: usize,
     current_task: Option<String>,
     last_result: Option<String>,
+    task_progress: Option<ProgressView>,
+}
+
+#[derive(Clone, Default)]
+struct ProgressView {
+    phase: String,
+    current: usize,
+    total: usize,
+    imported: usize,
+    failed: usize,
+    skipped_existing: usize,
+    skipped_large: usize,
+    skipped_quota: usize,
+    current_file: Option<String>,
 }
 
 enum AppEvent {
@@ -1180,6 +1272,8 @@ struct DesktopApp {
     cfg_theme: String,
     cfg_auto_start: Rc<Cell<bool>>,
     cfg_close_to_tray: Rc<Cell<bool>>,
+    cfg_max_file_size_enabled: Rc<Cell<bool>>,
+    cfg_max_file_size_mb: Entity<InputState>,
     consent: Rc<Cell<bool>>,
     shared: Shared,
     // Runtime state
@@ -1192,6 +1286,7 @@ struct DesktopApp {
     refreshing: bool,
     last_result_seen: Option<String>,
     last_result_seen_seq: u64,
+    last_progress_log_key: Option<(String, usize)>,
     busy: bool,
     task_label: String,
     log: String,
@@ -1277,6 +1372,14 @@ impl DesktopApp {
         let initial_language = config.ui.language.clone();
         let initial_log_level = config.log.level.clone();
         let initial_theme = config.ui.theme.clone();
+        let initial_max_file_size_mb = config.tasks.max_file_size_mb;
+        let cfg_max_file_size_mb = cx.new(|cx| {
+            InputState::new(window, cx).default_value(if initial_max_file_size_mb > 0 {
+                initial_max_file_size_mb.to_string()
+            } else {
+                "1024".to_string()
+            })
+        });
 
         let mut subscriptions = vec![cx.subscribe_in(&input_state, window, {
             let input_state = input_state.clone();
@@ -1381,6 +1484,8 @@ impl DesktopApp {
             cfg_theme: initial_theme,
             cfg_auto_start: Rc::new(Cell::new(initial_auto_start)),
             cfg_close_to_tray: Rc::new(Cell::new(initial_close_to_tray)),
+            cfg_max_file_size_enabled: Rc::new(Cell::new(initial_max_file_size_mb > 0)),
+            cfg_max_file_size_mb,
             shared: shared.clone(),
             dashboard,
             daemon: initial_daemon,
@@ -1391,6 +1496,7 @@ impl DesktopApp {
             refreshing: false,
             last_result_seen: None,
             last_result_seen_seq: 0,
+            last_progress_log_key: None,
             busy: false,
             task_label: String::new(),
             log: String::new(),
@@ -1451,6 +1557,9 @@ impl DesktopApp {
                     .unwrap_or(0);
                 self.daemon.api_online = true;
                 self.daemon.running = running;
+                if !running {
+                    self.daemon.task_progress = None;
+                }
                 if running {
                     if let Some(peer_id) = daemon.get("peer_id").and_then(|v| v.as_str()) {
                         self.daemon.peer_id = peer_id.to_string();
@@ -1472,6 +1581,39 @@ impl DesktopApp {
                         .get("last_result")
                         .and_then(|v| v.as_str())
                         .map(String::from);
+                    self.daemon.task_progress = daemon
+                        .get("task_progress")
+                        .and_then(|v| v.as_object())
+                        .map(|p| ProgressView {
+                            phase: p
+                                .get("phase")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            current: p.get("current").and_then(|v| v.as_u64()).unwrap_or(0)
+                                as usize,
+                            total: p.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                            imported: p.get("imported").and_then(|v| v.as_u64()).unwrap_or(0)
+                                as usize,
+                            failed: p.get("failed").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                            skipped_existing: p
+                                .get("skipped_existing")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0)
+                                as usize,
+                            skipped_large: p
+                                .get("skipped_large")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as usize,
+                            skipped_quota: p
+                                .get("skipped_quota")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as usize,
+                            current_file: p
+                                .get("current_file")
+                                .and_then(|v| v.as_str())
+                                .map(String::from),
+                        });
                     self.daemon.connected_peers = daemon
                         .get("connected_peers")
                         .and_then(|v| v.as_array())
@@ -1505,13 +1647,41 @@ impl DesktopApp {
                     {
                         self.last_result_seen = Some(last.clone());
                         self.last_result_seen_seq = last_result_seq;
-                        self.append_log(&format!("[节点任务] {last}"));
+                        let tag = task_result_tag(&last);
+                        self.append_log(&format!("{tag} {last}"));
                         self.reload_books(cx);
                     }
+                }
+                if let Some(progress) = self.daemon.task_progress.clone() {
+                    let stride = if progress.total > 0 {
+                        (progress.total / 10).clamp(1, 25)
+                    } else {
+                        1
+                    };
+                    let key = (progress.phase.clone(), progress.current / stride);
+                    if self.last_progress_log_key.as_ref() != Some(&key) {
+                        self.last_progress_log_key = Some(key);
+                        let mut line = format!("[进度] {}", format_progress_line(&progress));
+                        line.push_str(&format!(
+                            "，成功 {}，失败 {}，已存在 {}，超大小 {}，配额不足 {}",
+                            progress.imported,
+                            progress.failed,
+                            progress.skipped_existing,
+                            progress.skipped_large,
+                            progress.skipped_quota
+                        ));
+                        if let Some(file) = progress.current_file.as_deref() {
+                            line.push_str(&format!("，当前：{}", truncate_display(file, 48)));
+                        }
+                        self.append_log(&line);
+                    }
+                } else {
+                    self.last_progress_log_key = None;
                 }
             }
             Err(_) => {
                 self.daemon = DaemonView::default();
+                self.last_progress_log_key = None;
             }
         }
         self.busy = self.daemon.current_task.is_some() || self.node_starting.get();
@@ -1760,7 +1930,7 @@ impl DesktopApp {
     }
 
     fn start_upload(&mut self, local_only: bool, cx: &mut Context<Self>) {
-        let files: Vec<String> = self
+        let mut files: Vec<String> = self
             .upload_files
             .iter()
             .map(|entry| entry.path.clone())
@@ -1769,6 +1939,35 @@ impl DesktopApp {
             self.append_log("请先点击“选择文件…”添加要上传的文件（支持多选）。");
             cx.notify();
             return;
+        }
+        let max_mb = self.config.tasks.max_file_size_mb;
+        if max_mb > 0 {
+            let limit = max_mb.saturating_mul(1024 * 1024);
+            let mut allowed = Vec::new();
+            for path in files {
+                let name = Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&path)
+                    .to_string();
+                match std::fs::metadata(&path) {
+                    Ok(meta) if meta.len() <= limit => allowed.push(path),
+                    Ok(meta) => self.append_log(&format!(
+                        "[上传][失败] {name}：文件大小 {:.2} MB 超过单文件上限 {} MB",
+                        meta.len() as f64 / (1024.0 * 1024.0),
+                        max_mb
+                    )),
+                    Err(e) => {
+                        self.append_log(&format!("[上传][失败] {name}：读取文件信息失败: {e}"))
+                    }
+                }
+            }
+            files = allowed;
+            if files.is_empty() {
+                self.append_log("没有符合体积上限的文件可上传。");
+                cx.notify();
+                return;
+            }
         }
         let title = self.upload_title.read(cx).value().trim().to_string();
         let author = self.upload_author.read(cx).value().trim().to_string();
@@ -1796,10 +1995,15 @@ impl DesktopApp {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect();
+        let max_file_size = match self.config.tasks.max_file_size_mb {
+            0 => u64::MAX,
+            mb => mb.saturating_mul(1024 * 1024),
+        };
         let body = serde_json::json!({
             "path": path,
             "metadata": metadata,
             "share": share,
+            "max_file_size": max_file_size,
         });
         let label = if share {
             "导入并分发"
@@ -1988,6 +2192,27 @@ impl DesktopApp {
         let theme_setting = self.cfg_theme.clone();
         let auto_start = self.cfg_auto_start.get();
         let close_to_tray = self.cfg_close_to_tray.get();
+        let max_file_limit_enabled = self.cfg_max_file_size_enabled.get();
+        let max_file_limit_raw = self
+            .cfg_max_file_size_mb
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let max_file_size_mb = if max_file_limit_enabled {
+            match max_file_limit_raw.parse::<u64>() {
+                Ok(value) if value > 0 => value,
+                _ => {
+                    self.append_log(&format!(
+                        "设置失败：单文件体积上限必须是正整数（MB），收到 {max_file_limit_raw:?}"
+                    ));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            0
+        };
 
         let port: u16 = match port_raw.parse() {
             Ok(port) => port,
@@ -2025,6 +2250,7 @@ impl DesktopApp {
         next.network.public_ip = public_ip;
         next.network.bootstraps = bootstraps;
         next.tasks.upload_targets = upload_targets;
+        next.tasks.max_file_size_mb = max_file_size_mb;
         next.volunteer.display_name = volunteer_name;
         next.volunteer.consent_attribution = self.consent.get();
         next.ui.language = language;
@@ -3562,6 +3788,7 @@ impl DesktopApp {
         let consent_on = self.consent.get();
         let auto_start_on = self.cfg_auto_start.get();
         let close_to_tray_on = self.cfg_close_to_tray.get();
+        let max_file_limit_on = self.cfg_max_file_size_enabled.get();
         let bootstrap_draft_text = self.bootstrap_draft.read(cx).value().trim().to_string();
         let target_draft_text = self.target_draft.read(cx).value().trim().to_string();
         let is_dark = cx.theme().is_dark();
@@ -3826,6 +4053,46 @@ impl DesktopApp {
                             .border_1()
                             .border_color(border)
                             .bg(card_bg)
+                            .child(div().text_lg().font_semibold().child("任务限制"))
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child({
+                                        let limit_state = self.cfg_max_file_size_enabled.clone();
+                                        Switch::new("cfg-max-file-size-enabled")
+                                            .checked(max_file_limit_on)
+                                            .label("限制单文件体积")
+                                            .on_change(move |checked, _window, cx| {
+                                                limit_state.set(*checked);
+                                                cx.refresh_windows();
+                                            })
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("默认关闭（不限制）；开启后导入的数据包或上传的单个图书文件超过该上限时会被跳过并记录失败（保存配置后生效）"),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_sm().child("单文件上限（MB）"))
+                                    .child(
+                                        styled_input(&self.cfg_max_file_size_mb, cx.theme())
+                                            .disabled(!max_file_limit_on),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_4()
+                            .gap_3()
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
                             .child(div().text_lg().font_semibold().child("网络连接"))
                             .child(
                                 v_flex()
@@ -3984,6 +4251,7 @@ impl DesktopApp {
     fn render_log_drawer(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
+        let link = cx.theme().link;
         let log_text = if self.log.trim().is_empty() {
             "任务输出会显示在这里。".to_string()
         } else {
@@ -3994,6 +4262,28 @@ impl DesktopApp {
         } else {
             cx.theme().foreground
         };
+        let progress_line = self.daemon.task_progress.as_ref().map(|progress| {
+            let mut text = format!(
+                "当前进度：{} · 成功 {} 失败 {} · 已存在 {} 超大小 {} 配额不足 {}",
+                format_progress_line(progress),
+                progress.imported,
+                progress.failed,
+                progress.skipped_existing,
+                progress.skipped_large,
+                progress.skipped_quota
+            );
+            if let Some(file) = progress.current_file.as_deref() {
+                text.push_str(&format!(" · {}", truncate_display(file, 40)));
+            }
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(link)
+                .child(text)
+                .into_any_element()
+        });
         v_flex()
             .h(px(150.))
             .w_full()
@@ -4003,6 +4293,7 @@ impl DesktopApp {
             .border_color(border)
             .bg(cx.theme().secondary)
             .child(div().text_xs().text_color(muted).child("运行日志"))
+            .when_some(progress_line, |el, line| el.child(line))
             .child(
                 div()
                     .id("task-log")
@@ -4048,7 +4339,17 @@ impl DesktopApp {
             format!("PeerId {prefix}{tail}")
         };
         let (dot_color, status_text) = if self.busy {
-            (link, format!("任务执行中：{}", self.task_label))
+            let text = if let Some(progress) = &daemon.task_progress {
+                format!(
+                    "任务执行中：{} · 成功 {} 失败 {}",
+                    format_progress_line(progress),
+                    progress.imported,
+                    progress.failed
+                )
+            } else {
+                format!("任务执行中：{}", self.task_label)
+            };
+            (link, text)
         } else if daemon.running {
             (
                 success,
