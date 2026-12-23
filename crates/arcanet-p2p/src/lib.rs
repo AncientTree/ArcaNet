@@ -695,8 +695,14 @@ pub async fn run_relay_node(
         params
             .validate()
             .map_err(|e| anyhow::anyhow!("invalid ledger params: {e}"))?;
+        let runtime_params = params.clone();
         let mut engine = match arcanet_ledger::LedgerEngine::load(&ledger_path) {
-            Ok(Some(engine)) => engine,
+            Ok(Some(mut engine)) => {
+                // Config changes (reward interval, caps, taxes, ...) must apply
+                // to an existing persisted ledger without resetting its state.
+                apply_runtime_ledger_params(&mut engine, runtime_params);
+                engine
+            }
             Ok(None) => {
                 let seed = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -764,11 +770,13 @@ pub async fn run_relay_node(
     };
     if let Some(engine) = &ledger_engine {
         info!(
-            "[Relay] 仅中继/发现模式，不存储书籍分片或 Manifest；已记录 {} 个见过 PeerId；账本网络={} genesis={} mode={}",
+            "[Relay] 仅中继/发现模式，不存储书籍分片或 Manifest；已记录 {} 个见过 PeerId；账本网络={} genesis={} mode={} online_interval={}-{}s",
             seen_peers.len(),
             engine.network_id,
             short_id(&engine.genesis_hash),
-            if ledger_config.allow_single_relay { "single-relay-testnet" } else { "ledger-enabled" }
+            if ledger_config.allow_single_relay { "single-relay-testnet" } else { "ledger-enabled" },
+            engine.params.online_interval_min_secs,
+            engine.params.online_interval_max_secs,
         );
     } else {
         info!(
@@ -1094,6 +1102,17 @@ fn collect_ledger_inventory(
         }
     }
     out
+}
+
+/// Apply current config-derived parameters to a loaded ledger while keeping
+/// the persisted network identity/genesis intact.
+fn apply_runtime_ledger_params(
+    engine: &mut arcanet_ledger::LedgerEngine,
+    params: arcanet_ledger::ArcParams,
+) {
+    let network_id = engine.network_id.clone();
+    engine.params = params;
+    engine.params.network_id = network_id;
 }
 
 fn resolve_data_path(data_dir: &Path, value: &str) -> PathBuf {
@@ -5705,6 +5724,26 @@ mod ledger_handler_tests {
         );
         assert!(engine.ledger.is_conserved());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loaded_ledger_applies_new_runtime_params_without_resetting_state() {
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 30).unwrap();
+        let network = engine.network_id.clone();
+        let genesis = engine.genesis_hash.clone();
+        engine.register_account("alice", false, 0);
+        let mut params = arcanet_ledger::ArcParams::testnet();
+        params.network_id = "should-not-replace".into();
+        params.online_interval_min_secs = 60;
+        params.online_interval_max_secs = 60;
+        apply_runtime_ledger_params(&mut engine, params);
+        assert_eq!(engine.params.online_interval_min_secs, 60);
+        assert_eq!(engine.params.online_interval_max_secs, 60);
+        assert_eq!(engine.network_id, network);
+        assert_eq!(engine.params.network_id, network);
+        assert_eq!(engine.genesis_hash, genesis);
+        assert!(engine.accounts.contains_key("alice"));
     }
 
     #[test]
