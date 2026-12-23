@@ -20,7 +20,7 @@ use arcanet_p2p::{
     DaemonStatus, DownloadByMd5Options, DownloadOptions, ImportOptions, ImportTaskOptions,
     PeerTask, RebalanceOptions, UploadOptions,
 };
-use arcanet_storage::Vault;
+use arcanet_storage::inspect_vault_readonly;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -70,24 +70,39 @@ fn manifest_count(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-fn snapshot(config: &Config, config_path: &Path) -> serde_json::Value {
+fn snapshot(
+    config: &Config,
+    config_path: &Path,
+    control: Option<&DaemonControl>,
+) -> serde_json::Value {
     let data_dir = config.identity.data_dir.clone();
     let manifest_dir = config.manifest_dir();
     let peer_id = peer_id_of(&data_dir);
     let vault_root = data_dir.join("vault");
-    let (vault_exists, chunk_count, usage_bytes, quota_bytes) = if vault_root.is_dir() {
-        match Vault::open(&vault_root, config.network.quota_bytes) {
-            Ok(v) => (
-                true,
-                v.chunk_count().unwrap_or(0),
-                v.usage_bytes().unwrap_or(0),
-                v.quota_bytes(),
-            ),
-            Err(_) => (true, 0, 0, config.network.quota_bytes),
-        }
-    } else {
-        (false, 0, 0, config.network.quota_bytes)
-    };
+    let managed_stats = control
+        .and_then(|c| c.status.lock().ok())
+        .and_then(|guard| guard.vault_chunk_count.zip(guard.vault_usage_bytes));
+    let (vault_exists, chunk_count, usage_bytes, quota_bytes) =
+        if let Some((chunk_count, usage_bytes)) = managed_stats {
+            (
+                vault_root.is_dir(),
+                chunk_count,
+                usage_bytes,
+                config.network.quota_bytes,
+            )
+        } else if vault_root.is_dir() {
+            match inspect_vault_readonly(&vault_root) {
+                Ok(stats) => (
+                    true,
+                    stats.chunk_count,
+                    stats.usage_bytes,
+                    config.network.quota_bytes,
+                ),
+                Err(_) => (true, 0, 0, config.network.quota_bytes),
+            }
+        } else {
+            (false, 0, 0, config.network.quota_bytes)
+        };
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "config_path": config_path.display().to_string(),
@@ -136,7 +151,7 @@ fn status_value(state: &ApiState) -> serde_json::Value {
     let Ok((config, path)) = load_config(state) else {
         return json!({});
     };
-    let mut value = snapshot(&config, &path);
+    let mut value = snapshot(&config, &path, state.control.as_ref());
     let daemon = state
         .control
         .as_ref()
@@ -154,27 +169,6 @@ async fn status(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
     } else {
         (StatusCode::INTERNAL_SERVER_ERROR, "无法读取配置").into_response()
     }
-}
-
-fn default_output(config: &Config, alias: &str) -> PathBuf {
-    let dir = config.identity.data_dir.join("downloads");
-    let trimmed = alias.trim();
-    let hex = trimmed
-        .strip_prefix("md5:")
-        .or_else(|| trimmed.strip_prefix("MD5:"))
-        .unwrap_or(trimmed);
-    if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return dir.join(format!("{}.bin", hex.to_ascii_lowercase()));
-    }
-    let name = Path::new(trimmed)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("download");
-    let stem = Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name);
-    dir.join(format!("{stem}.bin"))
 }
 
 fn submit_task(state: &ApiState, task: PeerTask) -> axum::response::Response {
@@ -241,7 +235,11 @@ async fn task_download(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| default_output(&config, &alias));
+        .unwrap_or_else(|| {
+            let dir = config.identity.data_dir.join("downloads");
+            let _ = fs::create_dir_all(&dir);
+            dir
+        });
     let hex = alias
         .strip_prefix("md5:")
         .or_else(|| alias.strip_prefix("MD5:"))
@@ -398,6 +396,7 @@ async fn task_import(
         max_file_size: req.max_file_size.unwrap_or(32 * 1024 * 1024),
         limit: req.limit,
         dry_run: req.dry_run,
+        md5_cache: None,
     };
     let task = PeerTask::Import(ImportTaskOptions {
         import: options,
@@ -568,7 +567,9 @@ async fn put_config(
 
 async fn diagnostics(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
     match load_config(&state) {
-        Ok((config, path)) => Json(snapshot(&config, &path)).into_response(),
+        Ok((config, path)) => {
+            Json(snapshot(&config, &path, state.control.as_ref())).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -582,6 +583,137 @@ async fn events(
         Some((Ok(Event::default().event("status").data(payload)), state))
     });
     Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
+}
+
+async fn ledger_call(
+    request: arcanet_p2p::ledger_protocol::LedgerRequest,
+) -> axum::response::Response {
+    let result =
+        tokio::task::spawn_blocking(move || arcanet_p2p::send_ledger_command(request)).await;
+    let response = match result {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"ok": false, "error": e})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    let checkpoint_signature_valid = arcanet_p2p::verify_checkpoint_signature(&response);
+    match response {
+        arcanet_p2p::ledger_protocol::LedgerResponse::Ok { message } => {
+            Json(json!({"ok": true, "message": message})).into_response()
+        }
+        arcanet_p2p::ledger_protocol::LedgerResponse::Account {
+            registered,
+            is_relay,
+            balance_units,
+            online_minutes,
+            checkpoint_hash,
+        } => Json(json!({
+            "ok": true,
+            "registered": registered,
+            "is_relay": is_relay,
+            "balance_units": balance_units,
+            "online_minutes": online_minutes,
+            "checkpoint_hash": checkpoint_hash,
+        }))
+        .into_response(),
+        arcanet_p2p::ledger_protocol::LedgerResponse::Checkpoint {
+            network_id,
+            genesis_hash,
+            seq,
+            hash,
+            relay,
+            relay_signature,
+        } => Json(json!({
+            "ok": true,
+            "network_id": network_id,
+            "genesis_hash": genesis_hash,
+            "seq": seq,
+            "hash": hash,
+            "relay": relay,
+            "signature_verified": checkpoint_signature_valid,
+            "relay_signature_hex": relay_signature
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        }))
+        .into_response(),
+        arcanet_p2p::ledger_protocol::LedgerResponse::Transferred {
+            from,
+            to,
+            amount_units,
+            net_units,
+            tax_burned_units,
+            balance_units,
+        } => Json(json!({
+            "ok": true,
+            "from": from,
+            "to": to,
+            "amount_units": amount_units,
+            "net_units": net_units,
+            "tax_burned_units": tax_burned_units,
+            "balance_units": balance_units,
+        }))
+        .into_response(),
+        arcanet_p2p::ledger_protocol::LedgerResponse::Error { message } => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": message})),
+        )
+            .into_response(),
+        other => Json(json!({"ok": true, "result": format!("{other:?}")})).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct LedgerAccountQuery {
+    #[serde(default)]
+    peer: Option<String>,
+}
+
+async fn ledger_account(Query(query): Query<LedgerAccountQuery>) -> axum::response::Response {
+    let request = match query.peer.map(|peer| peer.trim().to_string()) {
+        Some(peer) if !peer.is_empty() => {
+            arcanet_p2p::ledger_protocol::LedgerRequest::QueryAccountOf { peer }
+        }
+        _ => arcanet_p2p::ledger_protocol::LedgerRequest::QueryAccount,
+    };
+    ledger_call(request).await
+}
+
+async fn ledger_faucet() -> axum::response::Response {
+    ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::Faucet).await
+}
+
+async fn ledger_checkpoint() -> axum::response::Response {
+    ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::QueryCheckpoint).await
+}
+
+async fn ledger_reset() -> axum::response::Response {
+    ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::ResetTestnet).await
+}
+
+#[derive(serde::Deserialize)]
+struct LedgerTransferBody {
+    to: String,
+    amount_units: u64,
+}
+
+async fn ledger_transfer(Json(body): Json<LedgerTransferBody>) -> axum::response::Response {
+    ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::Transfer {
+        to: body.to,
+        amount_units: body.amount_units,
+    })
+    .await
 }
 
 pub fn router_with_control(config_path: PathBuf, control: Option<DaemonControl>) -> Router {
@@ -600,6 +732,11 @@ pub fn router_with_control(config_path: PathBuf, control: Option<DaemonControl>)
         .route("/api/v1/tasks/upload", post(task_upload))
         .route("/api/v1/tasks/import", post(task_import))
         .route("/api/v1/tasks/rebalance", post(task_rebalance))
+        .route("/api/v1/ledger/account", get(ledger_account))
+        .route("/api/v1/ledger/faucet", post(ledger_faucet))
+        .route("/api/v1/ledger/checkpoint", get(ledger_checkpoint))
+        .route("/api/v1/ledger/reset", post(ledger_reset))
+        .route("/api/v1/ledger/transfer", post(ledger_transfer))
         .with_state(state)
 }
 

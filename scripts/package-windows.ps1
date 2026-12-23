@@ -1,6 +1,6 @@
 ﻿#!/usr/bin/env pwsh
-# 为当前 Windows 主机编译并打包发布产物：
-#   dist/arcanet-node-<version>-<target-triple>.zip
+# 为当前 Windows 主机编译并打包发布产物（桌面端与同目录节点合并为一个压缩包）：
+#   dist/arcanet-<version>-<target-triple>.zip
 #   dist/SHA256SUMS.txt
 [CmdletBinding()]
 param(
@@ -23,8 +23,10 @@ if ($HostTriple -notlike '*windows*') {
     throw "package-windows.ps1 仅用于 Windows 宿主（当前 host: $HostTriple）；Linux 请使用 scripts/package.sh"
 }
 
-$Name = "arcanet-node-$Version-$HostTriple"
-$Bin = "target\release\arcanet-node.exe"
+$Name = "arcanet-$Version-$HostTriple"
+$ReleaseDir = if ($env:CARGO_TARGET_DIR) { Join-Path $env:CARGO_TARGET_DIR "release" } else { "target\release" }
+$Bin = Join-Path $ReleaseDir "arcanet-node.exe"
+$DesktopBin = Join-Path $ReleaseDir "arcanet-desktop.exe"
 
 if (-not $SkipBuild) {
     Write-Host "==> cargo build --release --locked -p arcanet-node -p arcanet-desktop"
@@ -34,7 +36,6 @@ if (-not $SkipBuild) {
 if (-not (Test-Path $Bin)) {
     throw "未找到构建产物 $Bin，请先运行 cargo build --release"
 }
-$DesktopBin = "target\release\arcanet-desktop.exe"
 if (-not (Test-Path $DesktopBin)) {
     throw "未找到桌面端产物 $DesktopBin，请先运行 cargo build --release -p arcanet-desktop"
 }
@@ -46,25 +47,13 @@ New-Item -ItemType Directory -Force -Path $Dist | Out-Null
 if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
+Copy-Item $DesktopBin $Stage
 Copy-Item $Bin $Stage
 Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md $Stage
 
 if (Test-Path $Zip) { Remove-Item -Force $Zip }
 Compress-Archive -Path $Stage -DestinationPath $Zip
 Remove-Item -Recurse -Force $Stage
-
-# 桌面端发布包：桌面程序与同目录的节点程序一起打包（GUI 的任务执行依赖同目录 arcanet-node）
-$DesktopName = "arcanet-desktop-$Version-$HostTriple"
-$DesktopStage = Join-Path $Dist $DesktopName
-$DesktopZip = Join-Path $Dist "$DesktopName.zip"
-if (Test-Path $DesktopStage) { Remove-Item -Recurse -Force $DesktopStage }
-New-Item -ItemType Directory -Force -Path $DesktopStage | Out-Null
-Copy-Item $DesktopBin $DesktopStage
-Copy-Item $Bin $DesktopStage
-Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md $DesktopStage
-if (Test-Path $DesktopZip) { Remove-Item -Force $DesktopZip }
-Compress-Archive -Path $DesktopStage -DestinationPath $DesktopZip
-Remove-Item -Recurse -Force $DesktopStage
 
 # 重新生成 dist/ 下所有发布包的校验和
 $ChecksumFile = Join-Path $Dist "SHA256SUMS.txt"
@@ -82,5 +71,4 @@ $Content = (($Lines -join "`n") + "`n")
 Write-Host ""
 Write-Host "打包完成："
 Write-Host "  dist\$Name.zip"
-Write-Host "  dist\$DesktopName.zip"
 Write-Host "  dist\SHA256SUMS.txt"

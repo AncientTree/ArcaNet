@@ -1,3 +1,5 @@
+mod migrate;
+
 use anyhow::{bail, Context, Result};
 use arcanet_config::{Config, NodeMode};
 use arcanet_core::ManifestEnvelope;
@@ -6,7 +8,7 @@ use arcanet_p2p::{
     DownloadByMd5Options, DownloadOptions, ManifestPaths, PeerTask, ProbeOptions, RebalanceOptions,
     UploadOptions,
 };
-use arcanet_storage::Vault;
+use arcanet_storage::{inspect_vault_readonly, Vault};
 use clap::{Args, Parser, Subcommand};
 use libp2p::{Multiaddr, PeerId};
 use std::path::{Path, PathBuf};
@@ -50,6 +52,10 @@ enum Command {
     Api(ApiArgs),
     /// 导入 ATor / Anna's Archive 数据包到本地规范存储（确定性去重）
     Import(ImportArgs),
+    /// 迁移数据目录到新位置并更新 config.toml（请先停止正在运行的节点/桌面端）
+    Migrate(MigrateArgs),
+    /// Arca Credit 账本账户/水龙头/检查点查询，以及目录/白名单生成工具
+    Ledger(LedgerArgs),
     /// 查看或修改 config.toml
     Config(ConfigArgs),
 }
@@ -198,8 +204,70 @@ struct ImportArgs {
     /// 导入后立即连接网络执行 rebalance，把分片按节点分散（本地只保留 1/4）
     #[arg(long)]
     share: bool,
+    /// 可选 md5 缓存 TSV（md5\\tsize\\tfilename）：已缓存且大小一致的文件跳过首次 md5 读取
+    #[arg(long)]
+    md5_cache: Option<PathBuf>,
     #[command(flatten)]
     overrides: Overrides,
+}
+
+#[derive(Args)]
+struct LedgerArgs {
+    #[command(subcommand)]
+    action: LedgerAction,
+}
+
+#[derive(Subcommand)]
+enum LedgerAction {
+    /// 向本地节点查询当前 relay 账本账户
+    Account {
+        /// 可选：查询指定 PeerId 的账户（例如 relay 自己的账户）
+        #[arg(long)]
+        peer: Option<String>,
+    },
+    /// 向 relay 领取一次测试网 Faucet
+    Faucet,
+    /// 查询当前账本检查点
+    Checkpoint,
+    /// 重置测试网账本（新 genesis；仅 relay 节点可执行，不影响书库）
+    Reset,
+    /// 向其他已注册账户转账 ARC（金额以 ARC 计价，最多 8 位小数）
+    Transfer {
+        /// 收款方 PeerId
+        #[arg(long)]
+        to: String,
+        /// 转账金额，例如 1 或 0.25
+        #[arg(long)]
+        amount: String,
+    },
+    /// 从外部 MD5 列表生成可信目录快照（JSON 数组）
+    BuildCatalog {
+        #[arg(long)]
+        md5_list: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// 从本地 manifest + Vault 生成 relay 白名单 JSON
+    ExportManifests {
+        #[arg(long)]
+        output: PathBuf,
+    },
+}
+
+#[derive(Args)]
+struct MigrateArgs {
+    /// 目标数据目录（例如 H:\\ArcaNet\\arcanet-data）
+    #[arg(long)]
+    to: PathBuf,
+    /// 覆盖源数据目录（默认使用 config.identity.data_dir）
+    #[arg(long)]
+    from: Option<PathBuf>,
+    /// 迁移完成后保留源目录（默认校验成功后删除源目录）
+    #[arg(long)]
+    keep_source: bool,
+    /// 只统计源目录大小，不复制、不修改配置
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Subcommand)]
@@ -579,13 +647,8 @@ fn diagnostics(
         .map(|kp| PeerId::from(kp.public()).to_string());
     let vault_root = net.data_dir.join("vault");
     let (vault_exists, chunk_count, usage_bytes, quota_bytes) = if vault_root.is_dir() {
-        let vault = Vault::open(&vault_root, net.quota_bytes)?;
-        (
-            true,
-            vault.chunk_count()?,
-            vault.usage_bytes()?,
-            vault.quota_bytes(),
-        )
+        let stats = inspect_vault_readonly(&vault_root)?;
+        (true, stats.chunk_count, stats.usage_bytes, net.quota_bytes)
     } else {
         (false, 0, 0, net.quota_bytes)
     };
@@ -743,6 +806,207 @@ fn lookup_local(manifest_dir: &Path, query: &str) -> Result<()> {
     Ok(())
 }
 
+fn api_connect_addr(bind: &str) -> String {
+    match bind.rsplit_once(':') {
+        Some((_, port)) if !port.is_empty() => format!("127.0.0.1:{port}"),
+        _ => bind.to_string(),
+    }
+}
+
+async fn api_call(addr: &str, method: &str, path: &str, body: &str) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("连接本地节点 API {addr} 失败"))?;
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await?;
+    let text = String::from_utf8_lossy(&response);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        bail!("API 响应格式异常");
+    };
+    let status = head.lines().next().unwrap_or_default();
+    let ok = status
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|code| code.starts_with('2'));
+    if ok {
+        Ok(body.to_string())
+    } else {
+        bail!("API 请求失败 HTTP {status}: {body}")
+    }
+}
+
+fn parse_arc_units(input: &str) -> Result<u64> {
+    const UNITS_PER_ARC: u64 = 100_000_000;
+    let text = input.trim();
+    if text.is_empty() {
+        bail!("金额不能为空");
+    }
+    let (whole, frac) = match text.split_once('.') {
+        Some((whole, frac)) => (whole, frac),
+        None => (text, ""),
+    };
+    if whole.is_empty() && frac.is_empty() {
+        bail!("无效金额: {input}");
+    }
+    if !whole.chars().all(|c| c.is_ascii_digit())
+        || !frac.chars().all(|c| c.is_ascii_digit())
+        || frac.len() > 8
+    {
+        bail!("金额格式无效（应为非负十进制数，最多 8 位小数）: {input}");
+    }
+    let whole_units: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole
+            .parse::<u64>()
+            .with_context(|| format!("金额整数部分过大: {input}"))?
+    };
+    let mut frac_digits = frac.to_string();
+    while frac_digits.len() < 8 {
+        frac_digits.push('0');
+    }
+    let frac_units: u64 = if frac_digits.is_empty() {
+        0
+    } else {
+        frac_digits
+            .parse::<u64>()
+            .with_context(|| format!("金额小数部分无效: {input}"))?
+    };
+    whole_units
+        .checked_mul(UNITS_PER_ARC)
+        .and_then(|units| units.checked_add(frac_units))
+        .with_context(|| format!("金额过大: {input}"))
+}
+
+async fn handle_ledger_command(config_arg: Option<&Path>, args: LedgerArgs) -> Result<()> {
+    let (config, _) = Config::load(config_arg)?;
+    match args.action {
+        LedgerAction::Account { peer } => {
+            let addr = api_connect_addr(&config.api.bind);
+            let path = match peer.map(|p| p.trim().to_string()) {
+                Some(p) if !p.is_empty() => format!("/api/v1/ledger/account?peer={p}"),
+                _ => "/api/v1/ledger/account".to_string(),
+            };
+            println!("{}", api_call(&addr, "GET", &path, "").await?);
+        }
+        LedgerAction::Faucet => {
+            let addr = api_connect_addr(&config.api.bind);
+            println!(
+                "{}",
+                api_call(&addr, "POST", "/api/v1/ledger/faucet", "{}").await?
+            );
+        }
+        LedgerAction::Checkpoint => {
+            let addr = api_connect_addr(&config.api.bind);
+            println!(
+                "{}",
+                api_call(&addr, "GET", "/api/v1/ledger/checkpoint", "").await?
+            );
+        }
+        LedgerAction::Reset => {
+            let addr = api_connect_addr(&config.api.bind);
+            println!(
+                "{}",
+                api_call(&addr, "POST", "/api/v1/ledger/reset", "{}").await?
+            );
+        }
+        LedgerAction::Transfer { to, amount } => {
+            let amount_units = parse_arc_units(&amount)?;
+            let addr = api_connect_addr(&config.api.bind);
+            let body = serde_json::json!({
+                "to": to,
+                "amount_units": amount_units,
+            })
+            .to_string();
+            println!(
+                "{}",
+                api_call(&addr, "POST", "/api/v1/ledger/transfer", &body).await?
+            );
+        }
+        LedgerAction::BuildCatalog { md5_list, output } => {
+            let text = std::fs::read_to_string(&md5_list)
+                .with_context(|| format!("读取 MD5 列表失败: {}", md5_list.display()))?;
+            let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for line in text.lines() {
+                let md5 = line.trim().trim_matches('"').to_ascii_lowercase();
+                if md5.len() == 32 && md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    set.insert(md5);
+                }
+            }
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let md5s: Vec<String> = set.into_iter().collect();
+            std::fs::write(&output, serde_json::to_vec_pretty(&md5s)?)?;
+            println!("已生成目录快照 {} 条: {}", md5s.len(), output.display());
+        }
+        LedgerAction::ExportManifests { output } => {
+            let data_dir = &config.identity.data_dir;
+            let identity = std::fs::read(data_dir.join("identity.key"))?;
+            let keypair = libp2p::identity::Keypair::from_protobuf_encoding(&identity)?;
+            let local_peer = PeerId::from(keypair.public()).to_string();
+            let mut manifests: std::collections::BTreeMap<String, arcanet_ledger::LegalManifest> =
+                std::collections::BTreeMap::new();
+            let manifest_dir = config.manifest_dir();
+            if let Ok(rd) = std::fs::read_dir(&manifest_dir) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let Ok(envelope) = arcanet_core::ManifestEnvelope::from_json(&text) else {
+                        continue;
+                    };
+                    let shard_len =
+                        arcanet_core::canonical_shard_size(envelope.core.original_size) as u64;
+                    let mut legal = arcanet_ledger::LegalManifest::default();
+                    for stripe in &envelope.core.stripes {
+                        for chunk_id in stripe {
+                            if legal.chunks.contains_key(chunk_id) {
+                                continue;
+                            }
+                            let chunk_path =
+                                data_dir.join("vault").join(&chunk_id[..2]).join(chunk_id);
+                            if chunk_path.is_file() {
+                                legal.chunks.insert(chunk_id.clone(), shard_len);
+                                legal
+                                    .allowed_holders
+                                    .insert(chunk_id.clone(), vec![local_peer.clone()]);
+                            }
+                        }
+                    }
+                    if !legal.chunks.is_empty() {
+                        manifests.insert(envelope.manifest_id.clone(), legal);
+                    }
+                }
+            }
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(&output, serde_json::to_vec_pretty(&manifests)?)?;
+            println!(
+                "已生成 Manifest 白名单 {} 条: {}",
+                manifests.len(),
+                output.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -750,8 +1014,27 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Config(args) => handle_config_command(config_arg.as_deref(), args),
+        Command::Ledger(args) => handle_ledger_command(config_arg.as_deref(), args).await,
+        Command::Migrate(args) => {
+            let (mut config, config_path) = Config::load(config_arg.as_deref())?;
+            migrate::run_migrate(
+                &mut config,
+                &config_path,
+                &migrate::MigrateOptions {
+                    from: args.from,
+                    to: args.to,
+                    keep_source: args.keep_source,
+                    dry_run: args.dry_run,
+                },
+            )
+        }
         command => {
             let (config, config_path) = Config::load(config_arg.as_deref())?;
+            if config.ledger.enabled {
+                std::env::set_var("ARCANET_LEDGER_ENABLED", "1");
+            } else {
+                std::env::remove_var("ARCANET_LEDGER_ENABLED");
+            }
             init_tracing(&config);
             run_command(command, &config, &config_path).await
         }
@@ -761,7 +1044,9 @@ async fn main() -> Result<()> {
 async fn run_command(command: Command, config: &Config, config_path: &Path) -> Result<()> {
     install_parent_watchdog();
     match command {
-        Command::Config(_) => unreachable!("handled by caller"),
+        Command::Config(_) | Command::Migrate(_) | Command::Ledger(_) => {
+            unreachable!("handled by caller")
+        }
         Command::Lookup(args) => {
             let net = resolve_network(config, &args.overrides)?;
             lookup_local(&net.manifest_dir, &args.query)?;
@@ -867,6 +1152,7 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                     max_file_size: args.max_file_size,
                     limit: args.limit,
                     dry_run: args.dry_run,
+                    md5_cache: args.md5_cache,
                 },
             )?;
             if args.share && !args.dry_run {
@@ -904,12 +1190,15 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
             match net.mode {
                 NodeMode::Relay => {
                     // Relay mode never opens Vault/manifest storage; its disk only
-                    // holds identity.key and seen_peers.json.
+                    // holds identity.key and seen_peers.json. Local API stays bound
+                    // to api.bind (loopback by default) for ledger queries.
+                    arcanet_api::spawn(config_path.to_path_buf());
                     arcanet_p2p::run_relay_node(
                         keypair,
                         net.port,
                         net.public_ip,
                         net.data_dir.clone(),
+                        config.ledger.clone(),
                     )
                     .await?;
                 }
@@ -927,6 +1216,8 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                     let status = Arc::new(std::sync::Mutex::new(arcanet_p2p::DaemonStatus {
                         running: true,
                         peer_id: PeerId::from(keypair.public()).to_string(),
+                        vault_chunk_count: vault.chunk_count().ok(),
+                        vault_usage_bytes: vault.usage_bytes().ok(),
                         ..Default::default()
                     }));
                     arcanet_api::spawn_with_control(

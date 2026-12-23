@@ -6,7 +6,7 @@
 
 pub mod vault;
 
-pub use vault::{Vault, DEFAULT_QUOTA_BYTES};
+pub use vault::{inspect_vault_readonly, Vault, VaultInspect, DEFAULT_QUOTA_BYTES};
 
 /// Errors produced by `arcanet-storage`.
 #[derive(Debug, thiserror::Error)]

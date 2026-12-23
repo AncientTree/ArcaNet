@@ -15,6 +15,55 @@ pub const DEFAULT_QUOTA_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 const META_FILE: &str = ".meta.json";
 
+/// Read-only vault totals. Never deletes temporary files or rewrites metadata.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VaultInspect {
+    pub chunk_count: usize,
+    pub usage_bytes: u64,
+}
+
+/// Inspect a vault directory without mutating it. Suitable for status/diagnostic
+/// endpoints that may run concurrently with a live node writing chunks.
+pub fn inspect_vault_readonly(root: &Path) -> Result<VaultInspect> {
+    let mut stats = VaultInspect::default();
+    if !root.is_dir() {
+        return Ok(stats);
+    }
+    for bucket in fs::read_dir(root)? {
+        let bucket = bucket?;
+        if !bucket.file_type()?.is_dir() {
+            continue;
+        }
+        let bucket_name = bucket.file_name();
+        let Some(bucket_name) = bucket_name.to_str() else {
+            continue;
+        };
+        if bucket_name.len() != 2
+            || !bucket_name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            continue;
+        }
+        for file in fs::read_dir(bucket.path())? {
+            let file = file?;
+            if !file.file_type()?.is_file() {
+                continue;
+            }
+            let name = file.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.ends_with(".tmp") || validate_chunk_id(name).is_err() {
+                continue;
+            }
+            stats.chunk_count += 1;
+            stats.usage_bytes += file.metadata()?.len();
+        }
+    }
+    Ok(stats)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     size: u64,
@@ -181,6 +230,23 @@ impl Vault {
     ///
     /// Evicts least-recently-used chunks when the quota would be exceeded.
     pub fn put_chunk(&self, chunk_id: &str, data: &[u8]) -> Result<()> {
+        self.put_chunk_inner(chunk_id, data, true)
+    }
+
+    /// Stores a chunk without rewriting `.meta.json` for every chunk. Call
+    /// [`Self::flush_meta`] after a batch; if the process stops before that,
+    /// the next [`Self::open`] rebuilds entries by scanning the bucket files.
+    pub fn put_chunk_deferred(&self, chunk_id: &str, data: &[u8]) -> Result<()> {
+        self.put_chunk_inner(chunk_id, data, false)
+    }
+
+    /// Persists accumulated LRU/entry metadata after deferred writes.
+    pub fn flush_meta(&self) -> Result<()> {
+        let state = self.lock()?;
+        self.write_meta(&state)
+    }
+
+    fn put_chunk_inner(&self, chunk_id: &str, data: &[u8], persist_meta: bool) -> Result<()> {
         validate_chunk_id(chunk_id)?;
         let actual = blake3::hash(data).to_hex().to_string();
         if actual != chunk_id {
@@ -205,7 +271,9 @@ impl Vault {
             if let Some(entry) = state.entries.get_mut(chunk_id) {
                 entry.last_used = clock;
             }
-            self.write_meta(&state)?;
+            if persist_meta {
+                self.write_meta(&state)?;
+            }
             return Ok(());
         }
 
@@ -257,7 +325,9 @@ impl Vault {
             },
         );
         state.usage += size;
-        self.write_meta(&state)?;
+        if persist_meta {
+            self.write_meta(&state)?;
+        }
         Ok(())
     }
 
@@ -453,6 +523,23 @@ mod tests {
             StorageError::HashMismatch(_)
         ));
         assert!(!vault.contains(&id).unwrap());
+    }
+
+    #[test]
+    fn inspect_readonly_does_not_delete_tmp_or_write_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let (id, data) = chunk(b"readonly inspect");
+        let bucket = dir.path().join(&id[..2]);
+        fs::create_dir_all(&bucket).unwrap();
+        fs::write(bucket.join(&id), &data).unwrap();
+        fs::write(bucket.join(format!(".{id}.tmp")), b"in progress").unwrap();
+        assert!(!dir.path().join(META_FILE).exists());
+
+        let stats = inspect_vault_readonly(dir.path()).unwrap();
+        assert_eq!(stats.chunk_count, 1);
+        assert_eq!(stats.usage_bytes, data.len() as u64);
+        assert!(bucket.join(format!(".{id}.tmp")).exists());
+        assert!(!dir.path().join(META_FILE).exists());
     }
 
     #[test]

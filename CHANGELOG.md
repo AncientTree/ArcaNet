@@ -2,12 +2,34 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.3.7-alpha] - 2026-12-23
+
+### Fixed
+
+- 修复 GUI 状态轮询期间 `/api/v1/status` 调用 `Vault::open` 并发清理 `.tmp` 分片临时文件、可能导致上传/导入写入分片报“系统找不到指定的文件”的问题
+- 状态与诊断查询改为只读 Vault 统计，不再删除临时分片或重写 `.meta.json`，并缓存/刷新分片数量与占用
+
+## [0.3.6-alpha] - 2026-12-23
+
+### Added
+
+- 新增 `arcanet-node migrate --to <目录>`：临时目录复制、逐文件内容校验、更新 `identity.data_dir` 后清理旧数据目录
+- 桌面端新增“任务限制”设置：可开启单文件体积上限并按 MB 输入，默认关闭（不限制）；上传和导入均应用该限制
+- 导入/上传结果在 GUI 日志中显示具体成功/失败/跳过数量与文件名；导入过程在底部状态栏与日志窗口显示文本进度条、`xx/xxx` 计数及当前文件
+- `DaemonStatus` 新增 `task_progress` 字段，实时暴露导入阶段进度
+
+### Changed
+
+- 大批量导入优化：`encode_book_chunks` 逐分片编码降低大文件内存峰值；`Vault` 延迟写入 `.meta.json` 避免百万分片反复重写元数据；`import --md5-cache` 可复用 MD5 清单跳过重复全量扫描
+
+## [0.3.5-alpha] - 2026-12-22
 
 M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不兼容 v0.2 旧数据/旧 CLI**）。
 
 ### Changed
 
+- **桌面端系统托盘常驻**：新增 `system.auto_start` 与 `ui.close_to_tray` 配置；关闭窗口隐藏到托盘、单实例唤醒并置顶、托盘悬浮显示桌面端/节点内存占用、`--minimized` 静默启动与开机自启；节点心跳增加休眠唤醒后的引导节点/Relay 重连
+- **发布包统一命名**：每个平台只提供一个压缩包 `arcanet-<version>-<target-triple>.zip/.tar.gz`（Windows 内含桌面端 + node，macOS 内含 `ArcaNet.app`，Linux 为 node CLI/daemon）；Release 为每个包提供对应 `.sha256`
 - 默认监听端口由 `4001` 改为 `61216`（纪念 Anna's Archive 被查封的日期 6/12/16）；`network.port` 仍可在 `config.toml` 中自行修改。已有部署需同步更新 peer/relay 配置、`network.bootstraps` 里的端口以及防火墙 TCP/UDP 规则
 - **macOS 适配**：`arcanet-config` 在 macOS 上默认使用 `~/Library/Application Support/ArcaNet/config.toml` 与 `~/Library/Application Support/ArcaNet/arcanet-data`（绝对路径，避免 Finder 启动时数据写到不可控的当前目录）；Windows/Linux 路径保持不变
 - 桌面端文件夹选择器补齐 macOS 实现（`/usr/bin/osascript` 调用系统“选择文件夹”对话框），并在应用退出（Cmd+Q）时显式停止 GUI 托管的常驻节点

@@ -11,8 +11,10 @@ categories = ["network-programming"]
 
 [dependencies]
 anyhow.workspace = true
+arcanet-config = { path = "../arcanet-config" }
 arcanet-core = { path = "../arcanet-core" }
 arcanet-import = { path = "../arcanet-import" }
+arcanet-ledger = { path = "../arcanet-ledger" }
 arcanet-storage = { path = "../arcanet-storage" }
 blake3.workspace = true
 async-trait.workspace = true

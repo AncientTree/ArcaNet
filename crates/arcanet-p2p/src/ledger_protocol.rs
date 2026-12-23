@@ -1,0 +1,176 @@
+//! Ledger request/response protocol: `/arcanet/ledger/0.1.0`.
+//!
+//! Phase 1 exposes testnet registration, heartbeat, faucet and read-only
+//! queries. Larger transactions can be added as new enum variants later.
+
+use std::time::Duration;
+
+use arcanet_ledger::{BuyerChunkAck, InventoryEntry, SettlementOutcome};
+use libp2p::{
+    request_response::{self, ProtocolSupport},
+    StreamProtocol,
+};
+use serde::{Deserialize, Serialize};
+
+pub const LEDGER_PROTOCOL: &str = "/arcanet/ledger/0.1.0";
+
+/// Canonical bytes signed by the buyer for a BuyerChunkAck.
+pub fn buyer_ack_payload(
+    download_id: &str,
+    buyer: &str,
+    chunk_id: &str,
+    provider_id: &str,
+    bytes: u64,
+) -> Vec<u8> {
+    format!("arcanet/buyer-chunk-ack/v1|{download_id}|{buyer}|{chunk_id}|{provider_id}|{bytes}")
+        .into_bytes()
+}
+
+/// Canonical bytes signed by a relay for a ledger checkpoint.
+pub fn checkpoint_payload(network_id: &str, genesis_hash: &str, seq: u64, hash: &str) -> Vec<u8> {
+    format!("arcanet/ledger-checkpoint/v1|{network_id}|{genesis_hash}|{seq}|{hash}").into_bytes()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LedgerRequest {
+    /// Register the requesting libp2p peer identity (peer id is authenticated
+    /// by the request-response connection, never trusted from a field).
+    Register,
+    /// Online heartbeat; relay uses its own clock for the 5-minute slot.
+    Heartbeat,
+    /// Testnet faucet (fixed amount, one claim per account).
+    Faucet,
+    QueryAccount,
+    /// Public read-only query for another account (e.g. relay balance).
+    QueryAccountOf {
+        peer: String,
+    },
+    QueryCheckpoint,
+    /// Submit the peer's claimed held chunks; relay whitelists them and issues
+    /// a random one-chunk storage challenge.
+    SubmitInventory {
+        entries: Vec<InventoryEntry>,
+    },
+    /// Answer a storage challenge. Phase 1 sends the full chunk (<=256 KiB);
+    /// the optional fields are reserved for phase-2 4 KiB Merkle proofs.
+    SubmitStorageProof {
+        challenge_id: String,
+        chunk_id: String,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+        proof_mode: String,
+        #[serde(with = "serde_bytes")]
+        subchunk_merkle: Vec<u8>,
+    },
+    /// Buyer opens a download escrow; relay generates download_id and locks price.
+    OpenDownload {
+        book_size: u64,
+        download_id: String,
+        /// Optional canonical book_id for the non-catalogue demand track.
+        #[serde(default)]
+        book_id: Option<String>,
+    },
+    /// Provider submits a buyer-signed chunk acknowledgement.
+    SubmitBuyerAck(BuyerChunkAck),
+    /// Buyer submits final settlement after all chunks are delivered. The
+    /// complete ack set is included so settlement cannot race earlier acks.
+    SettleDownload {
+        download_id: String,
+        #[serde(default)]
+        acks: Vec<BuyerChunkAck>,
+    },
+    /// Timeout settlement when the buyer does not submit final settlement.
+    TimeoutDownload {
+        download_id: String,
+    },
+    /// Relay-only testnet ledger reset (new genesis; book Vault untouched).
+    ResetTestnet,
+    /// Transfer ARC to another registered peer; tax is burned by the relay.
+    Transfer {
+        to: String,
+        amount_units: u64,
+    },
+    /// Catalogue-track import claim: pairs of (book_id, md5). Only books in
+    /// the trusted catalogue and not previously rewarded receive a grant.
+    ClaimCatalogImport {
+        books: Vec<(String, String)>,
+    },
+    /// Register a non-catalogue candidate (no immediate reward).
+    RegisterNonCatalogBook {
+        book_id: String,
+    },
+    /// Batch form for large imports (e.g. >10k books in one torrent).
+    RegisterNonCatalogBooks {
+        book_ids: Vec<String>,
+    },
+    /// Record a paid download for a non-catalogue candidate; may unlock reward.
+    DemandDownload {
+        book_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LedgerResponse {
+    Ok {
+        message: String,
+    },
+    Account {
+        registered: bool,
+        is_relay: bool,
+        balance_units: u64,
+        online_minutes: u64,
+        checkpoint_hash: String,
+    },
+    Checkpoint {
+        network_id: String,
+        genesis_hash: String,
+        seq: u64,
+        hash: String,
+        /// Relay PeerId and Ed25519 signature over `checkpoint_payload`.
+        #[serde(default)]
+        relay: String,
+        #[serde(default)]
+        relay_signature: Vec<u8>,
+    },
+    StorageChallenge {
+        challenge_id: String,
+        chunk_id: String,
+        nonce: u64,
+        proof_mode: String,
+    },
+    StorageAccepted {
+        weight_bytes: u64,
+        valid_until_hour: u64,
+    },
+    DownloadOpened {
+        download_id: String,
+        price_units: u64,
+    },
+    Settlement(SettlementOutcome),
+    ImportGrant {
+        granted: bool,
+        batch_id: Option<String>,
+        book_count: u64,
+        immediate_units: u64,
+        remaining_units: u64,
+    },
+    Transferred {
+        from: String,
+        to: String,
+        amount_units: u64,
+        net_units: u64,
+        tax_burned_units: u64,
+        balance_units: u64,
+    },
+    Error {
+        message: String,
+    },
+}
+
+pub type LedgerBehaviour = request_response::cbor::Behaviour<LedgerRequest, LedgerResponse>;
+
+pub fn ledger_behaviour() -> LedgerBehaviour {
+    let protocols = [(StreamProtocol::new(LEDGER_PROTOCOL), ProtocolSupport::Full)];
+    let config = request_response::Config::default().with_request_timeout(Duration::from_secs(15));
+    request_response::cbor::Behaviour::new(protocols, config)
+}

@@ -22,7 +22,7 @@ pub const DEFAULT_DATA_DIR: &str = "./arcanet-data";
 pub const DEFAULT_MANIFEST_DIR: &str = "manifests";
 pub const DEFAULT_API_BIND: &str = "127.0.0.1:17420";
 pub const DEFAULT_UI_LANGUAGE: &str = "zh-CN";
-pub const DEFAULT_UI_THEME: &str = "dark";
+pub const DEFAULT_UI_THEME: &str = "light";
 pub const DEFAULT_LOG_LEVEL: &str = "info";
 
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +83,8 @@ pub struct Config {
     pub ui: UiConfig,
     pub log: LogConfig,
     pub volunteer: VolunteerConfig,
+    pub system: SystemConfig,
+    pub ledger: LedgerConfig,
 }
 
 impl Default for Config {
@@ -96,6 +98,8 @@ impl Default for Config {
             ui: UiConfig::default(),
             log: LogConfig::default(),
             volunteer: VolunteerConfig::default(),
+            system: SystemConfig::default(),
+            ledger: LedgerConfig::default(),
         }
     }
 }
@@ -169,6 +173,8 @@ pub struct TasksConfig {
     pub upload_targets: Vec<String>,
     /// Directory (relative to data_dir unless absolute) for canonical manifests.
     pub manifest_dir: PathBuf,
+    /// GUI/desktop per-file size limit in MiB. `0` means unlimited.
+    pub max_file_size_mb: u64,
 }
 
 impl Default for TasksConfig {
@@ -176,6 +182,7 @@ impl Default for TasksConfig {
         Self {
             upload_targets: Vec::new(),
             manifest_dir: PathBuf::from(DEFAULT_MANIFEST_DIR),
+            max_file_size_mb: 0,
         }
     }
 }
@@ -199,6 +206,8 @@ impl Default for ApiConfig {
 pub struct UiConfig {
     pub language: String,
     pub theme: String,
+    /// Hiding the main window to the tray when the close button is clicked.
+    pub close_to_tray: bool,
 }
 
 impl Default for UiConfig {
@@ -206,6 +215,68 @@ impl Default for UiConfig {
         Self {
             language: DEFAULT_UI_LANGUAGE.to_string(),
             theme: DEFAULT_UI_THEME.to_string(),
+            close_to_tray: true,
+        }
+    }
+}
+
+/// Desktop system-integration settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SystemConfig {
+    /// Start the desktop app minimized to the system tray on login.
+    pub auto_start: bool,
+}
+
+/// Arca Credit (ARC) testnet ledger settings. Disabled by default so existing
+/// free-mode nodes remain unchanged until explicitly enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LedgerConfig {
+    pub enabled: bool,
+    pub network_id: String,
+    pub allow_single_relay: bool,
+    /// Relative to data_dir unless absolute. One MD5 per line or JSON array.
+    pub catalog_path: String,
+    /// Relative to data_dir unless absolute. JSON map manifest_id -> manifest.
+    pub manifests_path: String,
+    pub storage_challenge_interval_hours: u64,
+    pub download_timeout_secs: u64,
+    /// Online lottery interval range in seconds. Default 29..31 minutes.
+    pub online_interval_min_secs: u64,
+    pub online_interval_max_secs: u64,
+    pub online_daily_expected_units: u64,
+    pub online_daily_cap_units: u64,
+    pub storage_daily_expected_per_1000mb_units: u64,
+    pub storage_daily_cap_units: u64,
+    pub faucet_amount_units: u64,
+    pub transfer_tax_percent: u64,
+    pub transfer_min_interval_slots: u64,
+    pub transfer_daily_limit_units: u64,
+    pub transfer_min_account_age_slots: u64,
+}
+
+impl Default for LedgerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            network_id: "arcanet-testnet-1".into(),
+            allow_single_relay: true,
+            catalog_path: String::new(),
+            manifests_path: String::new(),
+            storage_challenge_interval_hours: 4,
+            download_timeout_secs: 600,
+            online_interval_min_secs: 29 * 60,
+            online_interval_max_secs: 31 * 60,
+            online_daily_expected_units: 30_000_000,
+            online_daily_cap_units: 5_000_000_000,
+            storage_daily_expected_per_1000mb_units: 30_000_000,
+            storage_daily_cap_units: 10_000_000_000,
+            faucet_amount_units: 100_000_000,
+            transfer_tax_percent: 10,
+            transfer_min_interval_slots: 1,
+            transfer_daily_limit_units: 1_000_000_000,
+            transfer_min_account_age_slots: 0,
         }
     }
 }
@@ -312,6 +383,32 @@ impl Config {
                 "tasks.manifest_dir must not be empty".into(),
             ));
         }
+        if self.ledger.enabled && !(1..=4).contains(&self.ledger.storage_challenge_interval_hours) {
+            return Err(ConfigError::Invalid(
+                "ledger.storage_challenge_interval_hours must be 1..=4".into(),
+            ));
+        }
+        if self.ledger.enabled
+            && (self.ledger.download_timeout_secs == 0 || self.ledger.faucet_amount_units == 0)
+        {
+            return Err(ConfigError::Invalid(
+                "ledger.download_timeout_secs and ledger.faucet_amount_units must be non-zero"
+                    .into(),
+            ));
+        }
+        if self.ledger.enabled
+            && (self.ledger.online_interval_min_secs == 0
+                || self.ledger.online_interval_max_secs < self.ledger.online_interval_min_secs)
+        {
+            return Err(ConfigError::Invalid(
+                "ledger.online_interval_min_secs must be non-zero and <= max".into(),
+            ));
+        }
+        if self.ledger.enabled && self.ledger.transfer_tax_percent > 100 {
+            return Err(ConfigError::Invalid(
+                "ledger.transfer_tax_percent must be 0..=100".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -346,6 +443,53 @@ impl Config {
         }
         fs::rename(&tmp, path)?;
         Ok(())
+    }
+
+    /// First-launch desktop helper: if the config file has no `[ledger]` table
+    /// at all, append one with `enabled = true` while leaving existing content
+    /// untouched. An explicit `[ledger] enabled = false` is never overridden.
+    /// Creates the config file when it does not exist yet.
+    pub fn ensure_ledger_section(&mut self, path: &Path) -> Result<bool> {
+        if path.exists() {
+            let text = fs::read_to_string(path)?;
+            let value: toml::Value = toml::from_str(&text)?;
+            if value.get("ledger").is_some() {
+                return Ok(false);
+            }
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let mut updated = text;
+            if !updated.ends_with('\n') {
+                updated.push_str(newline);
+            }
+            updated.push_str(newline);
+            updated.push_str("[ledger]");
+            updated.push_str(newline);
+            updated.push_str("enabled = true");
+            updated.push_str(newline);
+            let parsed: Config = toml::from_str(&updated)?;
+            parsed.validate()?;
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            let tmp = path.with_extension("toml.tmp");
+            fs::write(&tmp, updated)?;
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            fs::rename(&tmp, path)?;
+            self.ledger = parsed.ledger;
+            Ok(true)
+        } else {
+            let previous = self.ledger.enabled;
+            self.ledger.enabled = true;
+            if let Err(e) = self.save(path) {
+                self.ledger.enabled = previous;
+                return Err(e);
+            }
+            Ok(true)
+        }
     }
 
     /// Resolve the canonical manifest directory relative to `data_dir`.
@@ -393,9 +537,138 @@ impl Config {
             "network.dial_peer" => self.network.dial_peer = value.to_string(),
             "tasks.upload_targets" => self.tasks.upload_targets = parse_string_list(key, value)?,
             "tasks.manifest_dir" => self.tasks.manifest_dir = PathBuf::from(value),
+            "tasks.max_file_size_mb" => {
+                self.tasks.max_file_size_mb =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
             "api.bind" => self.api.bind = value.to_string(),
             "ui.language" => self.ui.language = value.to_string(),
             "ui.theme" => self.ui.theme = value.to_string(),
+            "ui.close_to_tray" => {
+                self.ui.close_to_tray =
+                    value
+                        .parse::<bool>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "system.auto_start" => {
+                self.system.auto_start =
+                    value
+                        .parse::<bool>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.enabled" => {
+                self.ledger.enabled =
+                    value
+                        .parse::<bool>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.network_id" => self.ledger.network_id = value.to_string(),
+            "ledger.allow_single_relay" => {
+                self.ledger.allow_single_relay =
+                    value
+                        .parse::<bool>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.catalog_path" => self.ledger.catalog_path = value.to_string(),
+            "ledger.manifests_path" => self.ledger.manifests_path = value.to_string(),
+            "ledger.storage_challenge_interval_hours" => {
+                self.ledger.storage_challenge_interval_hours =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.download_timeout_secs" => {
+                self.ledger.download_timeout_secs =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.online_interval_min_secs" => {
+                self.ledger.online_interval_min_secs =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.online_interval_max_secs" => {
+                self.ledger.online_interval_max_secs =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.faucet_amount_units" => {
+                self.ledger.faucet_amount_units =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.transfer_tax_percent" => {
+                self.ledger.transfer_tax_percent =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.transfer_min_interval_slots" => {
+                self.ledger.transfer_min_interval_slots =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.transfer_daily_limit_units" => {
+                self.ledger.transfer_daily_limit_units =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.transfer_min_account_age_slots" => {
+                self.ledger.transfer_min_account_age_slots =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
             "log.level" => self.log.level = value.to_string(),
             "volunteer.display_name" => self.volunteer.display_name = value.to_string(),
             "volunteer.consent_attribution" => {
@@ -425,9 +698,34 @@ impl Config {
             "network.dial_peer" => self.network.dial_peer.clone(),
             "tasks.upload_targets" => format_string_list(&self.tasks.upload_targets),
             "tasks.manifest_dir" => self.tasks.manifest_dir.display().to_string(),
+            "tasks.max_file_size_mb" => self.tasks.max_file_size_mb.to_string(),
             "api.bind" => self.api.bind.clone(),
             "ui.language" => self.ui.language.clone(),
             "ui.theme" => self.ui.theme.clone(),
+            "ui.close_to_tray" => self.ui.close_to_tray.to_string(),
+            "system.auto_start" => self.system.auto_start.to_string(),
+            "ledger.enabled" => self.ledger.enabled.to_string(),
+            "ledger.network_id" => self.ledger.network_id.clone(),
+            "ledger.allow_single_relay" => self.ledger.allow_single_relay.to_string(),
+            "ledger.catalog_path" => self.ledger.catalog_path.clone(),
+            "ledger.manifests_path" => self.ledger.manifests_path.clone(),
+            "ledger.storage_challenge_interval_hours" => {
+                self.ledger.storage_challenge_interval_hours.to_string()
+            }
+            "ledger.download_timeout_secs" => self.ledger.download_timeout_secs.to_string(),
+            "ledger.online_interval_min_secs" => self.ledger.online_interval_min_secs.to_string(),
+            "ledger.online_interval_max_secs" => self.ledger.online_interval_max_secs.to_string(),
+            "ledger.faucet_amount_units" => self.ledger.faucet_amount_units.to_string(),
+            "ledger.transfer_tax_percent" => self.ledger.transfer_tax_percent.to_string(),
+            "ledger.transfer_min_interval_slots" => {
+                self.ledger.transfer_min_interval_slots.to_string()
+            }
+            "ledger.transfer_daily_limit_units" => {
+                self.ledger.transfer_daily_limit_units.to_string()
+            }
+            "ledger.transfer_min_account_age_slots" => {
+                self.ledger.transfer_min_account_age_slots.to_string()
+            }
             "log.level" => self.log.level.clone(),
             "volunteer.display_name" => self.volunteer.display_name.clone(),
             "volunteer.consent_attribution" => self.volunteer.consent_attribution.to_string(),
@@ -536,6 +834,31 @@ mod tests {
         assert!(config
             .set("volunteer.consent_attribution", "maybe")
             .is_err());
+        assert_eq!(config.get("system.auto_start").unwrap(), "false");
+        assert_eq!(config.get("ui.close_to_tray").unwrap(), "true");
+        config.set("system.auto_start", "true").unwrap();
+        config.set("ui.close_to_tray", "false").unwrap();
+        assert!(config.system.auto_start);
+        assert!(!config.ui.close_to_tray);
+        assert_eq!(config.get("tasks.max_file_size_mb").unwrap(), "0");
+        config.set("tasks.max_file_size_mb", "1024").unwrap();
+        assert_eq!(config.tasks.max_file_size_mb, 1024);
+    }
+
+    #[test]
+    fn desktop_system_defaults_and_toml_compat() {
+        let config = Config::default();
+        assert!(!config.system.auto_start);
+        assert!(config.ui.close_to_tray);
+        let old = r#"
+version = 1
+[ui]
+language = "zh-CN"
+theme = "dark"
+"#;
+        let parsed: Config = toml::from_str(old).unwrap();
+        assert!(!parsed.system.auto_start);
+        assert!(parsed.ui.close_to_tray);
     }
 
     #[test]
@@ -587,5 +910,36 @@ mod tests {
         let path = dir.path().join("does-not-exist.toml");
         let (config, _) = Config::load(Some(&path)).unwrap();
         assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn ensure_ledger_section_appends_without_overriding_explicit_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy.toml");
+        std::fs::write(&legacy_path, "version = 1\r\n# keep me\r\n").unwrap();
+        let mut config = Config::default();
+        assert!(config.ensure_ledger_section(&legacy_path).unwrap());
+        assert!(config.ledger.enabled);
+        let text = std::fs::read_to_string(&legacy_path).unwrap();
+        assert!(text.contains("# keep me"));
+        assert!(text.contains("[ledger]\r\nenabled = true\r\n"));
+        let (loaded, _) = Config::load(Some(&legacy_path)).unwrap();
+        assert!(loaded.ledger.enabled);
+        // Second call is a no-op and keeps an explicit disabled setting.
+        assert!(!config.ensure_ledger_section(&legacy_path).unwrap());
+
+        let disabled_path = dir.path().join("disabled.toml");
+        std::fs::write(&disabled_path, "[ledger]\nenabled = false\n").unwrap();
+        let mut disabled = Config::default();
+        assert!(!disabled.ensure_ledger_section(&disabled_path).unwrap());
+        let text = std::fs::read_to_string(&disabled_path).unwrap();
+        assert_eq!(text, "[ledger]\nenabled = false\n");
+
+        // A new config file is created with ledger enabled.
+        let new_path = dir.path().join("nested").join("new.toml");
+        let mut fresh = Config::default();
+        assert!(fresh.ensure_ledger_section(&new_path).unwrap());
+        let (loaded, _) = Config::load(Some(&new_path)).unwrap();
+        assert!(loaded.ledger.enabled);
     }
 }

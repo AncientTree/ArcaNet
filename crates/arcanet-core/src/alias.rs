@@ -53,7 +53,7 @@ pub fn parse_md5(input: &str) -> Result<[u8; 16]> {
         )));
     }
     let mut out = [0u8; 16];
-    for (i, chunk) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = (chunk[0] as char)
             .to_digit(16)
             .ok_or_else(|| CoreError::InvalidAlias(input.to_string()))? as u8;
