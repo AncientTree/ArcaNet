@@ -510,6 +510,9 @@ fn load_desktop_config(minimized: bool) -> (Config, PathBuf) {
             .unwrap_or_else(|| PathBuf::from("."));
         config.identity.data_dir = base.join(&config.identity.data_dir);
     }
+    if let Err(e) = config.ensure_ledger_section(&path) {
+        eprintln!("初始化 [ledger] 配置失败（已忽略，不影响原有功能）: {e}");
+    }
     (config, path)
 }
 

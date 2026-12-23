@@ -41,6 +41,10 @@ pub enum LedgerRequest {
     /// Testnet faucet (fixed amount, one claim per account).
     Faucet,
     QueryAccount,
+    /// Public read-only query for another account (e.g. relay balance).
+    QueryAccountOf {
+        peer: String,
+    },
     QueryCheckpoint,
     /// Submit the peer's claimed held chunks; relay whitelists them and issues
     /// a random one-chunk storage challenge.

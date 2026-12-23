@@ -64,7 +64,19 @@ pub fn plan_online_epoch(
             winner_indices: Vec::new(),
         };
     }
-    let raw_pool = ((eligible as u128 * params.online_daily_expected_units as u128) / 48) as u64;
+    // Scale the per-epoch pool by the configured average interval so changing
+    // the interval does not change the configured daily expectation.
+    let avg_interval = params
+        .online_interval_min_secs
+        .saturating_add(params.online_interval_max_secs)
+        / 2;
+    let epochs_per_day = if avg_interval == 0 {
+        48u128
+    } else {
+        (86_400u128 / avg_interval as u128).max(1)
+    };
+    let raw_pool =
+        ((eligible as u128 * params.online_daily_expected_units as u128) / epochs_per_day) as u64;
     let pool = scale_by_daily_cap(
         raw_pool,
         raw_daily_total_units,

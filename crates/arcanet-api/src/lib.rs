@@ -674,8 +674,20 @@ async fn ledger_call(
     }
 }
 
-async fn ledger_account() -> axum::response::Response {
-    ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::QueryAccount).await
+#[derive(Debug, Deserialize, Default)]
+struct LedgerAccountQuery {
+    #[serde(default)]
+    peer: Option<String>,
+}
+
+async fn ledger_account(Query(query): Query<LedgerAccountQuery>) -> axum::response::Response {
+    let request = match query.peer.map(|peer| peer.trim().to_string()) {
+        Some(peer) if !peer.is_empty() => {
+            arcanet_p2p::ledger_protocol::LedgerRequest::QueryAccountOf { peer }
+        }
+        _ => arcanet_p2p::ledger_protocol::LedgerRequest::QueryAccount,
+    };
+    ledger_call(request).await
 }
 
 async fn ledger_faucet() -> axum::response::Response {

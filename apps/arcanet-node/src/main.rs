@@ -220,7 +220,11 @@ struct LedgerArgs {
 #[derive(Subcommand)]
 enum LedgerAction {
     /// 向本地节点查询当前 relay 账本账户
-    Account,
+    Account {
+        /// 可选：查询指定 PeerId 的账户（例如 relay 自己的账户）
+        #[arg(long)]
+        peer: Option<String>,
+    },
     /// 向 relay 领取一次测试网 Faucet
     Faucet,
     /// 查询当前账本检查点
@@ -883,12 +887,13 @@ fn parse_arc_units(input: &str) -> Result<u64> {
 async fn handle_ledger_command(config_arg: Option<&Path>, args: LedgerArgs) -> Result<()> {
     let (config, _) = Config::load(config_arg)?;
     match args.action {
-        LedgerAction::Account => {
+        LedgerAction::Account { peer } => {
             let addr = api_connect_addr(&config.api.bind);
-            println!(
-                "{}",
-                api_call(&addr, "GET", "/api/v1/ledger/account", "").await?
-            );
+            let path = match peer.map(|p| p.trim().to_string()) {
+                Some(p) if !p.is_empty() => format!("/api/v1/ledger/account?peer={p}"),
+                _ => "/api/v1/ledger/account".to_string(),
+            };
+            println!("{}", api_call(&addr, "GET", &path, "").await?);
         }
         LedgerAction::Faucet => {
             let addr = api_connect_addr(&config.api.bind);
@@ -1185,7 +1190,9 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
             match net.mode {
                 NodeMode::Relay => {
                     // Relay mode never opens Vault/manifest storage; its disk only
-                    // holds identity.key and seen_peers.json.
+                    // holds identity.key and seen_peers.json. Local API stays bound
+                    // to api.bind (loopback by default) for ledger queries.
+                    arcanet_api::spawn(config_path.to_path_buf());
                     arcanet_p2p::run_relay_node(
                         keypair,
                         net.port,

@@ -72,6 +72,24 @@ fn online_lottery_preserves_per_identity_expectation_and_carry() {
 }
 
 #[test]
+fn online_interval_configuration_preserves_daily_expectation() {
+    let mut p = ArcParams::testnet();
+    p.online_interval_min_secs = 60;
+    p.online_interval_max_secs = 60;
+    for seed in 0..50u64 {
+        assert_eq!(next_online_interval_secs(seed, &p), 60);
+    }
+    // 1440 epochs/day: a minute-long interval must not increase per-peer
+    // daily expectation by 30x.
+    let plan = plan_online_epoch(10, &p, 7, 0, 300_000_000);
+    assert_eq!(plan.winners, 2);
+    let expected_pool =
+        (10u128 * ArcParams::testnet().online_daily_expected_units as u128 / 1440) as u64;
+    assert_eq!(plan.epoch_pool_units, expected_pool);
+    assert_eq!(plan.paid_units + plan.carry_units, plan.epoch_pool_units);
+}
+
+#[test]
 fn daily_cap_scales_and_storage_atoms_conserve() {
     assert_eq!(scale_by_daily_cap(1000, 2000, 1000), 500);
     assert_eq!(scale_by_daily_cap(1000, 500, 1000), 1000);

@@ -242,6 +242,9 @@ pub struct LedgerConfig {
     pub manifests_path: String,
     pub storage_challenge_interval_hours: u64,
     pub download_timeout_secs: u64,
+    /// Online lottery interval range in seconds. Default 29..31 minutes.
+    pub online_interval_min_secs: u64,
+    pub online_interval_max_secs: u64,
     pub online_daily_expected_units: u64,
     pub online_daily_cap_units: u64,
     pub storage_daily_expected_per_1000mb_units: u64,
@@ -263,6 +266,8 @@ impl Default for LedgerConfig {
             manifests_path: String::new(),
             storage_challenge_interval_hours: 4,
             download_timeout_secs: 600,
+            online_interval_min_secs: 29 * 60,
+            online_interval_max_secs: 31 * 60,
             online_daily_expected_units: 30_000_000,
             online_daily_cap_units: 5_000_000_000,
             storage_daily_expected_per_1000mb_units: 30_000_000,
@@ -391,6 +396,14 @@ impl Config {
                     .into(),
             ));
         }
+        if self.ledger.enabled
+            && (self.ledger.online_interval_min_secs == 0
+                || self.ledger.online_interval_max_secs < self.ledger.online_interval_min_secs)
+        {
+            return Err(ConfigError::Invalid(
+                "ledger.online_interval_min_secs must be non-zero and <= max".into(),
+            ));
+        }
         if self.ledger.enabled && self.ledger.transfer_tax_percent > 100 {
             return Err(ConfigError::Invalid(
                 "ledger.transfer_tax_percent must be 0..=100".into(),
@@ -430,6 +443,53 @@ impl Config {
         }
         fs::rename(&tmp, path)?;
         Ok(())
+    }
+
+    /// First-launch desktop helper: if the config file has no `[ledger]` table
+    /// at all, append one with `enabled = true` while leaving existing content
+    /// untouched. An explicit `[ledger] enabled = false` is never overridden.
+    /// Creates the config file when it does not exist yet.
+    pub fn ensure_ledger_section(&mut self, path: &Path) -> Result<bool> {
+        if path.exists() {
+            let text = fs::read_to_string(path)?;
+            let value: toml::Value = toml::from_str(&text)?;
+            if value.get("ledger").is_some() {
+                return Ok(false);
+            }
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let mut updated = text;
+            if !updated.ends_with('\n') {
+                updated.push_str(newline);
+            }
+            updated.push_str(newline);
+            updated.push_str("[ledger]");
+            updated.push_str(newline);
+            updated.push_str("enabled = true");
+            updated.push_str(newline);
+            let parsed: Config = toml::from_str(&updated)?;
+            parsed.validate()?;
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            let tmp = path.with_extension("toml.tmp");
+            fs::write(&tmp, updated)?;
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            fs::rename(&tmp, path)?;
+            self.ledger = parsed.ledger;
+            Ok(true)
+        } else {
+            let previous = self.ledger.enabled;
+            self.ledger.enabled = true;
+            if let Err(e) = self.save(path) {
+                self.ledger.enabled = previous;
+                return Err(e);
+            }
+            Ok(true)
+        }
     }
 
     /// Resolve the canonical manifest directory relative to `data_dir`.
@@ -546,6 +606,24 @@ impl Config {
                             reason: e.to_string(),
                         })?;
             }
+            "ledger.online_interval_min_secs" => {
+                self.ledger.online_interval_min_secs =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.online_interval_max_secs" => {
+                self.ledger.online_interval_max_secs =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
             "ledger.faucet_amount_units" => {
                 self.ledger.faucet_amount_units =
                     value
@@ -635,6 +713,8 @@ impl Config {
                 self.ledger.storage_challenge_interval_hours.to_string()
             }
             "ledger.download_timeout_secs" => self.ledger.download_timeout_secs.to_string(),
+            "ledger.online_interval_min_secs" => self.ledger.online_interval_min_secs.to_string(),
+            "ledger.online_interval_max_secs" => self.ledger.online_interval_max_secs.to_string(),
             "ledger.faucet_amount_units" => self.ledger.faucet_amount_units.to_string(),
             "ledger.transfer_tax_percent" => self.ledger.transfer_tax_percent.to_string(),
             "ledger.transfer_min_interval_slots" => {
@@ -830,5 +910,36 @@ theme = "dark"
         let path = dir.path().join("does-not-exist.toml");
         let (config, _) = Config::load(Some(&path)).unwrap();
         assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn ensure_ledger_section_appends_without_overriding_explicit_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy.toml");
+        std::fs::write(&legacy_path, "version = 1\r\n# keep me\r\n").unwrap();
+        let mut config = Config::default();
+        assert!(config.ensure_ledger_section(&legacy_path).unwrap());
+        assert!(config.ledger.enabled);
+        let text = std::fs::read_to_string(&legacy_path).unwrap();
+        assert!(text.contains("# keep me"));
+        assert!(text.contains("[ledger]\r\nenabled = true\r\n"));
+        let (loaded, _) = Config::load(Some(&legacy_path)).unwrap();
+        assert!(loaded.ledger.enabled);
+        // Second call is a no-op and keeps an explicit disabled setting.
+        assert!(!config.ensure_ledger_section(&legacy_path).unwrap());
+
+        let disabled_path = dir.path().join("disabled.toml");
+        std::fs::write(&disabled_path, "[ledger]\nenabled = false\n").unwrap();
+        let mut disabled = Config::default();
+        assert!(!disabled.ensure_ledger_section(&disabled_path).unwrap());
+        let text = std::fs::read_to_string(&disabled_path).unwrap();
+        assert_eq!(text, "[ledger]\nenabled = false\n");
+
+        // A new config file is created with ledger enabled.
+        let new_path = dir.path().join("nested").join("new.toml");
+        let mut fresh = Config::default();
+        assert!(fresh.ensure_ledger_section(&new_path).unwrap());
+        let (loaded, _) = Config::load(Some(&new_path)).unwrap();
+        assert!(loaded.ledger.enabled);
     }
 }

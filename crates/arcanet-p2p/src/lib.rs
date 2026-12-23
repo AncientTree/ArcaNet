@@ -680,6 +680,8 @@ pub async fn run_relay_node(
         params.network_id = ledger_config.network_id.clone();
         params.storage_challenge_interval_hours = ledger_config.storage_challenge_interval_hours;
         params.download_timeout_secs = ledger_config.download_timeout_secs;
+        params.online_interval_min_secs = ledger_config.online_interval_min_secs;
+        params.online_interval_max_secs = ledger_config.online_interval_max_secs;
         params.faucet_units = ledger_config.faucet_amount_units;
         params.online_daily_expected_units = ledger_config.online_daily_expected_units;
         params.online_daily_cap_units = ledger_config.online_daily_cap_units;
@@ -1251,6 +1253,22 @@ fn handle_ledger_request(
                 is_relay: account.map(|a| a.is_relay).unwrap_or(false),
                 balance_units: engine.ledger.balance(&peer_id),
                 online_minutes: engine.online_minutes_in_window(&peer_id, slot),
+                checkpoint_hash: engine.checkpoint_hash(),
+            }
+        }
+        LedgerRequest::QueryAccountOf { peer: target } => {
+            let target = target.trim().to_string();
+            if target.is_empty() || target.parse::<PeerId>().is_err() {
+                return LedgerResponse::Error {
+                    message: "invalid target peer id".into(),
+                };
+            }
+            let account = engine.accounts.get(&target);
+            LedgerResponse::Account {
+                registered: account.is_some(),
+                is_relay: account.map(|a| a.is_relay).unwrap_or(false),
+                balance_units: engine.ledger.balance(&target),
+                online_minutes: engine.online_minutes_in_window(&target, slot),
                 checkpoint_hash: engine.checkpoint_hash(),
             }
         }
