@@ -20,7 +20,7 @@ use arcanet_p2p::{
     DaemonStatus, DownloadByMd5Options, DownloadOptions, ImportOptions, ImportTaskOptions,
     PeerTask, RebalanceOptions, UploadOptions,
 };
-use arcanet_storage::Vault;
+use arcanet_storage::inspect_vault_readonly;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -70,24 +70,39 @@ fn manifest_count(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-fn snapshot(config: &Config, config_path: &Path) -> serde_json::Value {
+fn snapshot(
+    config: &Config,
+    config_path: &Path,
+    control: Option<&DaemonControl>,
+) -> serde_json::Value {
     let data_dir = config.identity.data_dir.clone();
     let manifest_dir = config.manifest_dir();
     let peer_id = peer_id_of(&data_dir);
     let vault_root = data_dir.join("vault");
-    let (vault_exists, chunk_count, usage_bytes, quota_bytes) = if vault_root.is_dir() {
-        match Vault::open(&vault_root, config.network.quota_bytes) {
-            Ok(v) => (
-                true,
-                v.chunk_count().unwrap_or(0),
-                v.usage_bytes().unwrap_or(0),
-                v.quota_bytes(),
-            ),
-            Err(_) => (true, 0, 0, config.network.quota_bytes),
-        }
-    } else {
-        (false, 0, 0, config.network.quota_bytes)
-    };
+    let managed_stats = control
+        .and_then(|c| c.status.lock().ok())
+        .and_then(|guard| guard.vault_chunk_count.zip(guard.vault_usage_bytes));
+    let (vault_exists, chunk_count, usage_bytes, quota_bytes) =
+        if let Some((chunk_count, usage_bytes)) = managed_stats {
+            (
+                vault_root.is_dir(),
+                chunk_count,
+                usage_bytes,
+                config.network.quota_bytes,
+            )
+        } else if vault_root.is_dir() {
+            match inspect_vault_readonly(&vault_root) {
+                Ok(stats) => (
+                    true,
+                    stats.chunk_count,
+                    stats.usage_bytes,
+                    config.network.quota_bytes,
+                ),
+                Err(_) => (true, 0, 0, config.network.quota_bytes),
+            }
+        } else {
+            (false, 0, 0, config.network.quota_bytes)
+        };
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "config_path": config_path.display().to_string(),
@@ -136,7 +151,7 @@ fn status_value(state: &ApiState) -> serde_json::Value {
     let Ok((config, path)) = load_config(state) else {
         return json!({});
     };
-    let mut value = snapshot(&config, &path);
+    let mut value = snapshot(&config, &path, state.control.as_ref());
     let daemon = state
         .control
         .as_ref()
@@ -552,7 +567,9 @@ async fn put_config(
 
 async fn diagnostics(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
     match load_config(&state) {
-        Ok((config, path)) => Json(snapshot(&config, &path)).into_response(),
+        Ok((config, path)) => {
+            Json(snapshot(&config, &path, state.control.as_ref())).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

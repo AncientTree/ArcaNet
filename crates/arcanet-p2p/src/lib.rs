@@ -200,6 +200,12 @@ pub struct DaemonStatus {
     /// Present while an import/upload task is making measurable progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_progress: Option<TaskProgress>,
+    /// Cached vault totals maintained by the owning node (not serialized in
+    /// the daemon object; the status endpoint surfaces them under `vault`).
+    #[serde(skip)]
+    pub vault_chunk_count: Option<usize>,
+    #[serde(skip)]
+    pub vault_usage_bytes: Option<u64>,
 }
 
 /// Control handle used by `arcanet-node run` to accept GUI/API tasks.
@@ -2921,8 +2927,13 @@ fn drive_task(
                 import_opts,
                 |progress| {
                     if let Some(status) = &progress_status {
+                        let stats = (vault.chunk_count().ok(), vault.usage_bytes().ok());
                         if let Ok(mut guard) = status.lock() {
                             guard.task_progress = Some(progress.clone().into());
+                            if let (Some(c), Some(u)) = stats {
+                                guard.vault_chunk_count = Some(c);
+                                guard.vault_usage_bytes = Some(u);
+                            }
                         }
                     }
                 },
@@ -3175,6 +3186,8 @@ fn update_daemon_status(
     let online_peers = list.iter().filter(|p| !p.is_relay).count();
     if let Ok(mut guard) = status.lock() {
         let task_progress = guard.task_progress.clone();
+        let vault_chunk_count = guard.vault_chunk_count;
+        let vault_usage_bytes = guard.vault_usage_bytes;
         *guard = DaemonStatus {
             running: true,
             peer_id: local.to_string(),
@@ -3185,7 +3198,19 @@ fn update_daemon_status(
             last_result,
             last_result_seq,
             task_progress,
+            vault_chunk_count,
+            vault_usage_bytes,
         };
+    }
+}
+
+fn refresh_daemon_vault_stats(status: &Arc<Mutex<DaemonStatus>>, vault: &Vault) {
+    let (Ok(chunk_count), Ok(usage_bytes)) = (vault.chunk_count(), vault.usage_bytes()) else {
+        return;
+    };
+    if let Ok(mut guard) = status.lock() {
+        guard.vault_chunk_count = Some(chunk_count);
+        guard.vault_usage_bytes = Some(usage_bytes);
     }
 }
 
@@ -3862,6 +3887,7 @@ pub async fn run_peer_node(
                         &boot_ids,
                         (current_task.clone(), last_result.clone(), last_result_seq),
                     );
+                    refresh_daemon_vault_stats(status, &vault);
                 }
             }
             _ = task_tick.tick(), if task_state.is_some() => {

@@ -8,7 +8,7 @@ use arcanet_p2p::{
     DownloadByMd5Options, DownloadOptions, ManifestPaths, PeerTask, ProbeOptions, RebalanceOptions,
     UploadOptions,
 };
-use arcanet_storage::Vault;
+use arcanet_storage::{inspect_vault_readonly, Vault};
 use clap::{Args, Parser, Subcommand};
 use libp2p::{Multiaddr, PeerId};
 use std::path::{Path, PathBuf};
@@ -602,13 +602,8 @@ fn diagnostics(
         .map(|kp| PeerId::from(kp.public()).to_string());
     let vault_root = net.data_dir.join("vault");
     let (vault_exists, chunk_count, usage_bytes, quota_bytes) = if vault_root.is_dir() {
-        let vault = Vault::open(&vault_root, net.quota_bytes)?;
-        (
-            true,
-            vault.chunk_count()?,
-            vault.usage_bytes()?,
-            vault.quota_bytes(),
-        )
+        let stats = inspect_vault_readonly(&vault_root)?;
+        (true, stats.chunk_count, stats.usage_bytes, net.quota_bytes)
     } else {
         (false, 0, 0, net.quota_bytes)
     };
@@ -964,6 +959,8 @@ async fn run_command(command: Command, config: &Config, config_path: &Path) -> R
                     let status = Arc::new(std::sync::Mutex::new(arcanet_p2p::DaemonStatus {
                         running: true,
                         peer_id: PeerId::from(keypair.public()).to_string(),
+                        vault_chunk_count: vault.chunk_count().ok(),
+                        vault_usage_bytes: vault.usage_bytes().ok(),
                         ..Default::default()
                     }));
                     arcanet_api::spawn_with_control(
