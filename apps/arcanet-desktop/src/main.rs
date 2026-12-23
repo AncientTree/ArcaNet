@@ -429,17 +429,19 @@ enum Page {
     Download,
     Upload,
     Network,
+    Ledger,
     Settings,
     Diagnostics,
 }
 
 impl Page {
-    const ALL: [Page; 7] = [
+    const ALL: [Page; 8] = [
         Page::Dashboard,
         Page::Library,
         Page::Download,
         Page::Upload,
         Page::Network,
+        Page::Ledger,
         Page::Settings,
         Page::Diagnostics,
     ];
@@ -451,6 +453,7 @@ impl Page {
             Page::Download => "获取 / 下载",
             Page::Upload => "上传 / 分享",
             Page::Network => "网络维护",
+            Page::Ledger => "Arca Credit",
             Page::Settings => "设置",
             Page::Diagnostics => "诊断 / 日志",
         }
@@ -463,6 +466,7 @@ impl Page {
             Page::Download => IconName::Download,
             Page::Upload => IconName::Upload,
             Page::Network => IconName::ArrowLeftRight,
+            Page::Ledger => IconName::Coins,
             Page::Settings => IconName::Settings,
             Page::Diagnostics => IconName::Terminal,
         }
@@ -1001,6 +1005,82 @@ fn compute_dashboard(config: &Config, books: &[BookRow]) -> DashboardStats {
     }
 }
 
+#[derive(Clone, Default)]
+struct LedgerAccountView {
+    registered: bool,
+    is_relay: bool,
+    balance_units: u64,
+    online_minutes: u64,
+    checkpoint_hash: String,
+}
+
+#[derive(Clone, Default)]
+struct LedgerCheckpointView {
+    network_id: String,
+    genesis_hash: String,
+    seq: u64,
+    hash: String,
+    relay: String,
+    signature_verified: bool,
+}
+
+#[derive(Clone, Default)]
+struct LedgerView {
+    loading: bool,
+    loaded: bool,
+    error: Option<String>,
+    notice: Option<String>,
+    account: Option<LedgerAccountView>,
+    checkpoint: Option<LedgerCheckpointView>,
+}
+
+/// Format integer ledger units (1 ARC = 100,000,000 units) without floats.
+fn format_arc_units(units: u64) -> String {
+    const UNITS_PER_ARC: u64 = 100_000_000;
+    let whole = units / UNITS_PER_ARC;
+    let frac = units % UNITS_PER_ARC;
+    if frac == 0 {
+        return format!("{whole} ARC");
+    }
+    let mut digits = format!("{frac:08}");
+    while digits.ends_with('0') {
+        digits.pop();
+    }
+    format!("{whole}.{digits} ARC")
+}
+
+fn parse_arc_amount(input: &str) -> Result<u64, String> {
+    const UNITS_PER_ARC: u64 = 100_000_000;
+    let text = input.trim();
+    if text.is_empty() {
+        return Err("请输入转账金额".into());
+    }
+    let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
+    if (whole.is_empty() && frac.is_empty())
+        || !whole.chars().all(|c| c.is_ascii_digit())
+        || !frac.chars().all(|c| c.is_ascii_digit())
+        || frac.len() > 8
+    {
+        return Err("金额格式无效（应为非负十进制数，最多 8 位小数）".into());
+    }
+    let whole_units: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse::<u64>().map_err(|_| "金额过大".to_string())?
+    };
+    let mut frac_digits = frac.to_string();
+    while frac_digits.len() < 8 {
+        frac_digits.push('0');
+    }
+    let frac_units: u64 = frac_digits
+        .parse::<u64>()
+        .map_err(|_| "金额格式无效".to_string())?;
+    whole_units
+        .checked_mul(UNITS_PER_ARC)
+        .and_then(|units| units.checked_add(frac_units))
+        .ok_or_else(|| "金额过大".to_string())
+}
+
 fn peer_id_display_parts(id: &str) -> (String, String) {
     if id.len() <= 16 {
         return (id.to_string(), String::new());
@@ -1254,6 +1334,9 @@ struct DesktopApp {
     upload_author: Entity<InputState>,
     import_pack: Entity<InputState>,
     import_metadata: Entity<InputState>,
+    // Ledger transfer form
+    ledger_to: Entity<InputState>,
+    ledger_amount: Entity<InputState>,
     // Settings form
     cfg_data_dir: Entity<InputState>,
     cfg_quota_gb: Entity<InputState>,
@@ -1278,6 +1361,7 @@ struct DesktopApp {
     shared: Shared,
     // Runtime state
     dashboard: DashboardStats,
+    ledger: LedgerView,
     daemon: DaemonView,
     api_addr: String,
     node_child: Rc<RefCell<Option<Child>>>,
@@ -1347,6 +1431,10 @@ impl DesktopApp {
                 "可选：metadata 文件或目录，逗号分隔（upload_files/upload_records/duxiu_records）",
             )
         });
+        let ledger_to =
+            cx.new(|cx| InputState::new(window, cx).placeholder("收款方 PeerId（12D3KooW…）"));
+        let ledger_amount =
+            cx.new(|cx| InputState::new(window, cx).placeholder("金额（ARC，例如 0.5）"));
 
         let cfg_data_dir = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1467,6 +1555,8 @@ impl DesktopApp {
             upload_author,
             import_pack,
             import_metadata,
+            ledger_to,
+            ledger_amount,
             cfg_data_dir,
             cfg_quota_gb,
             cfg_mode: initial_mode,
@@ -1488,6 +1578,7 @@ impl DesktopApp {
             cfg_max_file_size_mb,
             shared: shared.clone(),
             dashboard,
+            ledger: LedgerView::default(),
             daemon: initial_daemon,
             api_addr: api_connect_addr(&api_bind),
             node_child: shared.node_child.clone(),
@@ -2052,6 +2143,273 @@ impl DesktopApp {
         );
     }
 
+    fn apply_ledger_results(
+        &mut self,
+        account: Result<String, String>,
+        checkpoint: Result<String, String>,
+    ) {
+        self.ledger.loaded = true;
+        let mut error = None;
+        match account {
+            Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
+                Ok(value) if value.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                    self.ledger.account = Some(LedgerAccountView {
+                        registered: value
+                            .get("registered")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        is_relay: value
+                            .get("is_relay")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        balance_units: value
+                            .get("balance_units")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        online_minutes: value
+                            .get("online_minutes")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        checkpoint_hash: value
+                            .get("checkpoint_hash")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    });
+                }
+                Ok(value) => {
+                    self.ledger.account = None;
+                    error = Some(
+                        value
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("账本账户查询失败")
+                            .to_string(),
+                    );
+                }
+                Err(e) => {
+                    self.ledger.account = None;
+                    error = Some(format!("解析账户响应失败: {e}"));
+                }
+            },
+            Err(e) => {
+                self.ledger.account = None;
+                error = Some(e);
+            }
+        }
+        match checkpoint {
+            Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
+                Ok(value) if value.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                    self.ledger.checkpoint = Some(LedgerCheckpointView {
+                        network_id: value
+                            .get("network_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        genesis_hash: value
+                            .get("genesis_hash")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        seq: value.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
+                        hash: value
+                            .get("hash")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        relay: value
+                            .get("relay")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        signature_verified: value
+                            .get("signature_verified")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    });
+                }
+                Ok(value) if error.is_none() => {
+                    self.ledger.checkpoint = None;
+                    error = Some(
+                        value
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("账本检查点查询失败")
+                            .to_string(),
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    if error.is_none() {
+                        error = Some(format!("解析检查点响应失败: {e}"));
+                    }
+                }
+            },
+            Err(e) => {
+                if error.is_none() {
+                    error = Some(e);
+                }
+            }
+        }
+        self.ledger.error = error;
+    }
+
+    fn refresh_ledger(&mut self, cx: &mut Context<Self>) {
+        if self.ledger.loading {
+            return;
+        }
+        let addr = self.api_addr.clone();
+        self.ledger.loading = true;
+        self.ledger.error = None;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let account = http_call(&addr, "GET", "/api/v1/ledger/account", None);
+            let checkpoint = http_call(&addr, "GET", "/api/v1/ledger/checkpoint", None);
+            (account, checkpoint)
+        });
+        cx.spawn(async move |this, cx| {
+            let (account, checkpoint) = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.ledger.loading = false;
+                app.apply_ledger_results(account, checkpoint);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_ledger_faucet(&mut self, cx: &mut Context<Self>) {
+        if self.ledger.loading {
+            return;
+        }
+        let addr = self.api_addr.clone();
+        self.ledger.loading = true;
+        self.ledger.notice = None;
+        self.ledger.error = None;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            http_call(&addr, "POST", "/api/v1/ledger/faucet", Some("{}"))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.ledger.loading = false;
+                let outcome = match result {
+                    Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
+                        Ok(value) if value.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                            Ok(value
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Faucet 已领取")
+                                .to_string())
+                        }
+                        Ok(value) => Err(value
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Faucet 失败")
+                            .to_string()),
+                        Err(e) => Err(format!("解析 Faucet 响应失败: {e}")),
+                    },
+                    Err(e) => Err(e),
+                };
+                match outcome {
+                    Ok(message) => {
+                        app.ledger.notice = Some(format!("测试网 Faucet 成功：{message}"));
+                        app.append_log(&format!("[Ledger] Faucet 成功：{message}"));
+                        app.refresh_ledger(cx);
+                    }
+                    Err(message) => {
+                        app.ledger.error = Some(message.clone());
+                        app.append_log(&format!("[Ledger] Faucet 失败：{message}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_ledger_transfer(&mut self, cx: &mut Context<Self>) {
+        if self.ledger.loading {
+            return;
+        }
+        let to = self.ledger_to.read(cx).value().trim().to_string();
+        let amount_text = self.ledger_amount.read(cx).value();
+        if to.is_empty() {
+            self.ledger.error = Some("请输入收款方 PeerId".into());
+            cx.notify();
+            return;
+        }
+        let amount_units = match parse_arc_amount(&amount_text) {
+            Ok(units) if units > 0 => units,
+            Ok(_) => {
+                self.ledger.error = Some("转账金额必须大于 0".into());
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.ledger.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let addr = self.api_addr.clone();
+        self.ledger.loading = true;
+        self.ledger.notice = None;
+        self.ledger.error = None;
+        cx.notify();
+        let body = serde_json::json!({
+            "to": to,
+            "amount_units": amount_units,
+        })
+        .to_string();
+        let task = cx.background_spawn(async move {
+            http_call(&addr, "POST", "/api/v1/ledger/transfer", Some(&body))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.ledger.loading = false;
+                let outcome = match result {
+                    Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
+                        Ok(value) if value.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                            let net = value.get("net_units").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let tax = value
+                                .get("tax_burned_units")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            Ok(format!(
+                                "转账成功：到账 {}，销毁税 {}",
+                                format_arc_units(net),
+                                format_arc_units(tax)
+                            ))
+                        }
+                        Ok(value) => Err(value
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("转账失败")
+                            .to_string()),
+                        Err(e) => Err(format!("解析转账响应失败: {e}")),
+                    },
+                    Err(e) => Err(e),
+                };
+                match outcome {
+                    Ok(message) => {
+                        app.ledger.notice = Some(message.clone());
+                        app.append_log(&format!("[Ledger] {message}"));
+                        app.refresh_ledger(cx);
+                    }
+                    Err(message) => {
+                        app.ledger.error = Some(message.clone());
+                        app.append_log(&format!("[Ledger] 转账失败：{message}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_diagnostics(&mut self, cx: &mut Context<Self>) {
         let addr = self.api_addr.clone();
         let task = cx
@@ -2360,6 +2718,9 @@ impl DesktopApp {
         };
         base.on_click(cx.listener(move |this, _, _, cx| {
             this.page = page;
+            if page == Page::Ledger {
+                this.refresh_ledger(cx);
+            }
             cx.notify();
         }))
         .into_any_element()
@@ -3779,6 +4140,297 @@ impl DesktopApp {
             .into_any_element()
     }
 
+    fn render_ledger(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let radius = cx.theme().radius_lg;
+        let success = cx.theme().success;
+        let danger = cx.theme().danger;
+        let loading = self.ledger.loading;
+        let loaded = self.ledger.loaded;
+        let error = self.ledger.error.clone();
+        let notice = self.ledger.notice.clone();
+        let account = self.ledger.account.clone();
+        let checkpoint = self.ledger.checkpoint.clone();
+        let can_faucet = account.as_ref().is_some_and(|a| a.registered) && !loading;
+        let has_account = account.is_some();
+        let checkpoint_card = checkpoint.map(|checkpoint| {
+            let signature_ok = checkpoint.signature_verified;
+            let signature_text = if signature_ok {
+                "检查点 Ed25519 签名有效"
+            } else if checkpoint.relay.is_empty() {
+                "检查点未签名"
+            } else {
+                "检查点签名校验失败"
+            };
+            v_flex()
+                .w_full()
+                .p_3()
+                .gap_1()
+                .rounded(radius)
+                .border_1()
+                .border_color(border)
+                .bg(cx.theme().background)
+                .child(div().text_sm().font_semibold().child("账本检查点"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("网络：{}", checkpoint.network_id)),
+                )
+                .child(div().text_xs().text_color(muted).child(format!(
+                    "序号：{} · Relay：{}",
+                    checkpoint.seq,
+                    truncate_display(&checkpoint.relay, 24)
+                )))
+                .child(div().text_xs().text_color(muted).child(format!(
+                    "事件链哈希：{}",
+                    truncate_display(&checkpoint.hash, 32)
+                )))
+                .child(div().text_xs().text_color(muted).child(format!(
+                    "创世哈希：{}",
+                    truncate_display(&checkpoint.genesis_hash, 32)
+                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if signature_ok { success } else { danger })
+                        .child(signature_text),
+                )
+                .into_any_element()
+        });
+        let mut root = v_flex()
+            .flex_1()
+            .m_3()
+            .p_4()
+            .gap_3()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().secondary)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xl().font_semibold().child("Arca Credit (ARC)"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("测试网账本 · 1 ARC = 100,000,000 units"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(secondary_button(
+                                cx.theme(),
+                                "ledger-refresh",
+                                if loading {
+                                    "查询中…"
+                                } else {
+                                    "刷新余额"
+                                },
+                                loading,
+                                cx.listener(|this, _, _, cx| this.refresh_ledger(cx)),
+                            ))
+                            .child(secondary_button(
+                                cx.theme(),
+                                "ledger-faucet",
+                                "领取测试 Faucet",
+                                !can_faucet,
+                                cx.listener(|this, _, _, cx| this.request_ledger_faucet(cx)),
+                            )),
+                    ),
+            );
+        if let Some(notice) = notice {
+            root = root.child(
+                div()
+                    .w_full()
+                    .p_2()
+                    .rounded(radius)
+                    .bg(cx.theme().muted)
+                    .text_sm()
+                    .text_color(success)
+                    .child(notice),
+            );
+        }
+        if let Some(error) = error {
+            root = root.child(
+                div()
+                    .w_full()
+                    .p_2()
+                    .rounded(radius)
+                    .bg(cx.theme().muted)
+                    .text_sm()
+                    .text_color(danger)
+                    .child(format!("账本错误：{error}")),
+            );
+        }
+        if let Some(account) = account {
+            root = root
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_stretch()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .p_3()
+                                .gap_1()
+                                .rounded(radius)
+                                .border_1()
+                                .border_color(border)
+                                .bg(cx.theme().background)
+                                .child(div().text_xs().text_color(muted).child("可用余额"))
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_semibold()
+                                        .child(format_arc_units(account.balance_units)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format!("{} units", account.balance_units)),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .p_3()
+                                .gap_1()
+                                .rounded(radius)
+                                .border_1()
+                                .border_color(border)
+                                .bg(cx.theme().background)
+                                .child(div().text_xs().text_color(muted).child("近 60 分钟在线"))
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_semibold()
+                                        .child(format!("{} / 60 分钟", account.online_minutes)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("存储奖励需 > 50 分钟"),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .p_3()
+                                .gap_1()
+                                .rounded(radius)
+                                .border_1()
+                                .border_color(border)
+                                .bg(cx.theme().background)
+                                .child(div().text_xs().text_color(muted).child("节点身份"))
+                                .child(div().text_xl().font_semibold().child(if account.is_relay {
+                                    "Relay"
+                                } else {
+                                    "Peer"
+                                }))
+                                .child(div().text_xs().text_color(muted).child(
+                                    if account.registered {
+                                        "账本账户已注册".to_string()
+                                    } else {
+                                        "尚未注册（连接 relay 后自动注册）".to_string()
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .p_3()
+                        .gap_2()
+                        .rounded(radius)
+                        .border_1()
+                        .border_color(border)
+                        .bg(cx.theme().background)
+                        .child(div().text_sm().font_semibold().child("转账 ARC"))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(styled_input(&self.ledger_to, cx.theme())),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(190.))
+                                        .child(styled_input(&self.ledger_amount, cx.theme())),
+                                )
+                                .child(secondary_button(
+                                    cx.theme(),
+                                    "ledger-transfer",
+                                    if loading { "处理中…" } else { "转账" },
+                                    loading,
+                                    cx.listener(|this, _, _, cx| this.request_ledger_transfer(cx)),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("转账会按 relay 配置销毁一定比例税费；转账关系将用于需求解锁的关联账户判定。"),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .p_3()
+                        .gap_1()
+                        .rounded(radius)
+                        .border_1()
+                        .border_color(border)
+                        .bg(cx.theme().background)
+                        .child(div().text_sm().font_semibold().child("账户检查点"))
+                        .child(div().text_xs().text_color(muted).child(format!(
+                            "事件链哈希：{}",
+                            truncate_display(&account.checkpoint_hash, 40)
+                        )))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("余额由 relay 账本记录；本机仅展示查询结果。"),
+                        ),
+                );
+        } else if !loaded && loading {
+            root = root.child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("正在查询 relay 账本…"),
+            );
+        } else if !has_account {
+            root = root.child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("尚未查询账本，点击右上角“刷新余额”。"),
+            );
+        }
+        if let Some(card) = checkpoint_card {
+            root = root.child(card);
+        }
+        root.into_any_element()
+    }
+
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
@@ -4428,6 +5080,7 @@ impl Render for DesktopApp {
             Page::Download => self.render_download(cx),
             Page::Upload => self.render_upload(cx),
             Page::Network => self.render_network(cx),
+            Page::Ledger => self.render_ledger(cx),
             Page::Settings => self.render_settings(cx),
             Page::Diagnostics => self.render_diagnostics(cx),
         };

@@ -458,6 +458,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcanet-ledger"
+version = "0.3.7-alpha"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "arcanet-node"
 version = "0.3.7-alpha"
 dependencies = [
@@ -466,6 +475,7 @@ dependencies = [
  "arcanet-config",
  "arcanet-core",
  "arcanet-import",
+ "arcanet-ledger",
  "arcanet-p2p",
  "arcanet-storage",
  "base64 0.22.1",
@@ -488,8 +498,10 @@ name = "arcanet-p2p"
 version = "0.3.7-alpha"
 dependencies = [
  "anyhow",
+ "arcanet-config",
  "arcanet-core",
  "arcanet-import",
+ "arcanet-ledger",
  "arcanet-storage",
  "async-trait",
  "blake3",
@@ -5207,6 +5219,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1356c9e376a94a75ae830c42cdaea3d4fe1290ba409a22c809033d1b7dcab0a6"
 dependencies = [
  "async-trait",
+ "cbor4ii",
  "futures",
  "futures-bounded",
  "futures-timer",
@@ -5214,6 +5227,7 @@ dependencies = [
  "libp2p-identity",
  "libp2p-swarm",
  "rand 0.8.8",
+ "serde",
  "smallvec",
  "tracing",
  "void",

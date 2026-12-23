@@ -84,6 +84,7 @@ pub struct Config {
     pub log: LogConfig,
     pub volunteer: VolunteerConfig,
     pub system: SystemConfig,
+    pub ledger: LedgerConfig,
 }
 
 impl Default for Config {
@@ -98,6 +99,7 @@ impl Default for Config {
             log: LogConfig::default(),
             volunteer: VolunteerConfig::default(),
             system: SystemConfig::default(),
+            ledger: LedgerConfig::default(),
         }
     }
 }
@@ -226,6 +228,54 @@ pub struct SystemConfig {
     pub auto_start: bool,
 }
 
+/// Arca Credit (ARC) testnet ledger settings. Disabled by default so existing
+/// free-mode nodes remain unchanged until explicitly enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LedgerConfig {
+    pub enabled: bool,
+    pub network_id: String,
+    pub allow_single_relay: bool,
+    /// Relative to data_dir unless absolute. One MD5 per line or JSON array.
+    pub catalog_path: String,
+    /// Relative to data_dir unless absolute. JSON map manifest_id -> manifest.
+    pub manifests_path: String,
+    pub storage_challenge_interval_hours: u64,
+    pub download_timeout_secs: u64,
+    pub online_daily_expected_units: u64,
+    pub online_daily_cap_units: u64,
+    pub storage_daily_expected_per_1000mb_units: u64,
+    pub storage_daily_cap_units: u64,
+    pub faucet_amount_units: u64,
+    pub transfer_tax_percent: u64,
+    pub transfer_min_interval_slots: u64,
+    pub transfer_daily_limit_units: u64,
+    pub transfer_min_account_age_slots: u64,
+}
+
+impl Default for LedgerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            network_id: "arcanet-testnet-1".into(),
+            allow_single_relay: true,
+            catalog_path: String::new(),
+            manifests_path: String::new(),
+            storage_challenge_interval_hours: 4,
+            download_timeout_secs: 600,
+            online_daily_expected_units: 30_000_000,
+            online_daily_cap_units: 5_000_000_000,
+            storage_daily_expected_per_1000mb_units: 30_000_000,
+            storage_daily_cap_units: 10_000_000_000,
+            faucet_amount_units: 100_000_000,
+            transfer_tax_percent: 10,
+            transfer_min_interval_slots: 1,
+            transfer_daily_limit_units: 1_000_000_000,
+            transfer_min_account_age_slots: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogConfig {
@@ -326,6 +376,24 @@ impl Config {
         if self.tasks.manifest_dir.as_os_str().is_empty() {
             return Err(ConfigError::Invalid(
                 "tasks.manifest_dir must not be empty".into(),
+            ));
+        }
+        if self.ledger.enabled && !(1..=4).contains(&self.ledger.storage_challenge_interval_hours) {
+            return Err(ConfigError::Invalid(
+                "ledger.storage_challenge_interval_hours must be 1..=4".into(),
+            ));
+        }
+        if self.ledger.enabled
+            && (self.ledger.download_timeout_secs == 0 || self.ledger.faucet_amount_units == 0)
+        {
+            return Err(ConfigError::Invalid(
+                "ledger.download_timeout_secs and ledger.faucet_amount_units must be non-zero"
+                    .into(),
+            ));
+        }
+        if self.ledger.enabled && self.ledger.transfer_tax_percent > 100 {
+            return Err(ConfigError::Invalid(
+                "ledger.transfer_tax_percent must be 0..=100".into(),
             ));
         }
         Ok(())
@@ -439,6 +507,90 @@ impl Config {
                             reason: e.to_string(),
                         })?;
             }
+            "ledger.enabled" => {
+                self.ledger.enabled =
+                    value
+                        .parse::<bool>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.network_id" => self.ledger.network_id = value.to_string(),
+            "ledger.allow_single_relay" => {
+                self.ledger.allow_single_relay =
+                    value
+                        .parse::<bool>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.catalog_path" => self.ledger.catalog_path = value.to_string(),
+            "ledger.manifests_path" => self.ledger.manifests_path = value.to_string(),
+            "ledger.storage_challenge_interval_hours" => {
+                self.ledger.storage_challenge_interval_hours =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.download_timeout_secs" => {
+                self.ledger.download_timeout_secs =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.faucet_amount_units" => {
+                self.ledger.faucet_amount_units =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.transfer_tax_percent" => {
+                self.ledger.transfer_tax_percent =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.transfer_min_interval_slots" => {
+                self.ledger.transfer_min_interval_slots =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.transfer_daily_limit_units" => {
+                self.ledger.transfer_daily_limit_units =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "ledger.transfer_min_account_age_slots" => {
+                self.ledger.transfer_min_account_age_slots =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
             "log.level" => self.log.level = value.to_string(),
             "volunteer.display_name" => self.volunteer.display_name = value.to_string(),
             "volunteer.consent_attribution" => {
@@ -474,6 +626,26 @@ impl Config {
             "ui.theme" => self.ui.theme.clone(),
             "ui.close_to_tray" => self.ui.close_to_tray.to_string(),
             "system.auto_start" => self.system.auto_start.to_string(),
+            "ledger.enabled" => self.ledger.enabled.to_string(),
+            "ledger.network_id" => self.ledger.network_id.clone(),
+            "ledger.allow_single_relay" => self.ledger.allow_single_relay.to_string(),
+            "ledger.catalog_path" => self.ledger.catalog_path.clone(),
+            "ledger.manifests_path" => self.ledger.manifests_path.clone(),
+            "ledger.storage_challenge_interval_hours" => {
+                self.ledger.storage_challenge_interval_hours.to_string()
+            }
+            "ledger.download_timeout_secs" => self.ledger.download_timeout_secs.to_string(),
+            "ledger.faucet_amount_units" => self.ledger.faucet_amount_units.to_string(),
+            "ledger.transfer_tax_percent" => self.ledger.transfer_tax_percent.to_string(),
+            "ledger.transfer_min_interval_slots" => {
+                self.ledger.transfer_min_interval_slots.to_string()
+            }
+            "ledger.transfer_daily_limit_units" => {
+                self.ledger.transfer_daily_limit_units.to_string()
+            }
+            "ledger.transfer_min_account_age_slots" => {
+                self.ledger.transfer_min_account_age_slots.to_string()
+            }
             "log.level" => self.log.level.clone(),
             "volunteer.display_name" => self.volunteer.display_name.clone(),
             "volunteer.consent_attribution" => self.volunteer.consent_attribution.to_string(),

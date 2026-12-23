@@ -60,7 +60,7 @@ pub struct ImportProgress {
 }
 
 /// Final counts returned by [`run_import`] / [`run_import_with_progress`].
-#[derive(Debug, Clone, Default, Copy)]
+#[derive(Debug, Clone, Default)]
 pub struct ImportReport {
     pub scanned: usize,
     pub imported: usize,
@@ -68,6 +68,8 @@ pub struct ImportReport {
     pub skipped_large: usize,
     pub skipped_quota: usize,
     pub errors: usize,
+    /// Newly imported (book_id, md5) pairs, used for ledger import claims.
+    pub imported_books: Vec<(String, String)>,
 }
 
 impl ImportReport {
@@ -1212,6 +1214,7 @@ where
 
     let mut scanned = 0usize;
     let mut imported = 0usize;
+    let mut imported_books: Vec<(String, String)> = Vec::new();
     let mut skipped_existing = 0usize;
     let mut skipped_large = 0usize;
     let mut skipped_quota = 0usize;
@@ -1500,6 +1503,7 @@ where
         let envelope = ManifestEnvelope::new(encoded.manifest, metadata_record)?;
         write_atomic(&manifest_path, &envelope.to_json()?)?;
         imported += 1;
+        imported_books.push((book_id.clone(), md5.clone()));
         println!(
             "[Import] {name} -> book_id={} manifest_id={} size={} type={type_hint} md5={} chunks={}",
             book_id,
@@ -1519,6 +1523,7 @@ where
         skipped_large,
         skipped_quota,
         errors,
+        imported_books,
     };
     on_progress(&ImportProgress {
         phase: "done",

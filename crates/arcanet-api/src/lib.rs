@@ -585,6 +585,125 @@ async fn events(
     Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
 }
 
+async fn ledger_call(
+    request: arcanet_p2p::ledger_protocol::LedgerRequest,
+) -> axum::response::Response {
+    let result =
+        tokio::task::spawn_blocking(move || arcanet_p2p::send_ledger_command(request)).await;
+    let response = match result {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"ok": false, "error": e})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    let checkpoint_signature_valid = arcanet_p2p::verify_checkpoint_signature(&response);
+    match response {
+        arcanet_p2p::ledger_protocol::LedgerResponse::Ok { message } => {
+            Json(json!({"ok": true, "message": message})).into_response()
+        }
+        arcanet_p2p::ledger_protocol::LedgerResponse::Account {
+            registered,
+            is_relay,
+            balance_units,
+            online_minutes,
+            checkpoint_hash,
+        } => Json(json!({
+            "ok": true,
+            "registered": registered,
+            "is_relay": is_relay,
+            "balance_units": balance_units,
+            "online_minutes": online_minutes,
+            "checkpoint_hash": checkpoint_hash,
+        }))
+        .into_response(),
+        arcanet_p2p::ledger_protocol::LedgerResponse::Checkpoint {
+            network_id,
+            genesis_hash,
+            seq,
+            hash,
+            relay,
+            relay_signature,
+        } => Json(json!({
+            "ok": true,
+            "network_id": network_id,
+            "genesis_hash": genesis_hash,
+            "seq": seq,
+            "hash": hash,
+            "relay": relay,
+            "signature_verified": checkpoint_signature_valid,
+            "relay_signature_hex": relay_signature
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        }))
+        .into_response(),
+        arcanet_p2p::ledger_protocol::LedgerResponse::Transferred {
+            from,
+            to,
+            amount_units,
+            net_units,
+            tax_burned_units,
+            balance_units,
+        } => Json(json!({
+            "ok": true,
+            "from": from,
+            "to": to,
+            "amount_units": amount_units,
+            "net_units": net_units,
+            "tax_burned_units": tax_burned_units,
+            "balance_units": balance_units,
+        }))
+        .into_response(),
+        arcanet_p2p::ledger_protocol::LedgerResponse::Error { message } => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": message})),
+        )
+            .into_response(),
+        other => Json(json!({"ok": true, "result": format!("{other:?}")})).into_response(),
+    }
+}
+
+async fn ledger_account() -> axum::response::Response {
+    ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::QueryAccount).await
+}
+
+async fn ledger_faucet() -> axum::response::Response {
+    ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::Faucet).await
+}
+
+async fn ledger_checkpoint() -> axum::response::Response {
+    ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::QueryCheckpoint).await
+}
+
+async fn ledger_reset() -> axum::response::Response {
+    ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::ResetTestnet).await
+}
+
+#[derive(serde::Deserialize)]
+struct LedgerTransferBody {
+    to: String,
+    amount_units: u64,
+}
+
+async fn ledger_transfer(Json(body): Json<LedgerTransferBody>) -> axum::response::Response {
+    ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::Transfer {
+        to: body.to,
+        amount_units: body.amount_units,
+    })
+    .await
+}
+
 pub fn router_with_control(config_path: PathBuf, control: Option<DaemonControl>) -> Router {
     let state = Arc::new(ApiState {
         config_path,
@@ -601,6 +720,11 @@ pub fn router_with_control(config_path: PathBuf, control: Option<DaemonControl>)
         .route("/api/v1/tasks/upload", post(task_upload))
         .route("/api/v1/tasks/import", post(task_import))
         .route("/api/v1/tasks/rebalance", post(task_rebalance))
+        .route("/api/v1/ledger/account", get(ledger_account))
+        .route("/api/v1/ledger/faucet", post(ledger_faucet))
+        .route("/api/v1/ledger/checkpoint", get(ledger_checkpoint))
+        .route("/api/v1/ledger/reset", post(ledger_reset))
+        .route("/api/v1/ledger/transfer", post(ledger_transfer))
         .with_state(state)
 }
 

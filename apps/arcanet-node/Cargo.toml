@@ -15,6 +15,7 @@ arcanet-api = { path = "../../crates/arcanet-api" }
 arcanet-config = { path = "../../crates/arcanet-config" }
 arcanet-core = { path = "../../crates/arcanet-core" }
 arcanet-import = { path = "../../crates/arcanet-import" }
+arcanet-ledger = { path = "../../crates/arcanet-ledger" }
 arcanet-p2p = { path = "../../crates/arcanet-p2p" }
 arcanet-storage = { path = "../../crates/arcanet-storage" }
 base64.workspace = true

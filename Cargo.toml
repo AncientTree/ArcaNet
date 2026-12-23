@@ -5,6 +5,7 @@ members = [
     "crates/arcanet-core",
     "crates/arcanet-storage",
     "crates/arcanet-import",
+    "crates/arcanet-ledger",
     "crates/arcanet-p2p",
     "apps/arcanet-node",
     "apps/arcanet-gpui-spike",
@@ -17,6 +18,7 @@ default-members = [
     "crates/arcanet-core",
     "crates/arcanet-storage",
     "crates/arcanet-import",
+    "crates/arcanet-ledger",
     "crates/arcanet-p2p",
     "apps/arcanet-node",
 ]
@@ -57,6 +59,7 @@ libp2p = { version = "0.54", features = [
     "dcutr",
     "autonat",
     "request-response",
+    "cbor",
     "dns",
     "macros",
 ] }
