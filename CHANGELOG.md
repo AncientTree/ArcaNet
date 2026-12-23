@@ -2,6 +2,19 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.6-alpha] - 2026-12-23
+
+### Added
+
+- 新增 `arcanet-node migrate --to <目录>`：临时目录复制、逐文件内容校验、更新 `identity.data_dir` 后清理旧数据目录
+- 桌面端新增“任务限制”设置：可开启单文件体积上限并按 MB 输入，默认关闭（不限制）；上传和导入均应用该限制
+- 导入/上传结果在 GUI 日志中显示具体成功/失败/跳过数量与文件名；导入过程在底部状态栏与日志窗口显示文本进度条、`xx/xxx` 计数及当前文件
+- `DaemonStatus` 新增 `task_progress` 字段，实时暴露导入阶段进度
+
+### Changed
+
+- 大批量导入优化：`encode_book_chunks` 逐分片编码降低大文件内存峰值；`Vault` 延迟写入 `.meta.json` 避免百万分片反复重写元数据；`import --md5-cache` 可复用 MD5 清单跳过重复全量扫描
+
 ## [0.3.5-alpha] - 2026-12-22
 
 M3 开发中：统一配置 + Canonical 编码 v1 + 迁移导入基础（**不兼容 v0.2 旧数据/旧 CLI**）。
