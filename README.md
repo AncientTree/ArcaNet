@@ -314,6 +314,12 @@ ArcaNet/
 - [需求追踪矩阵与测试补充](docs/management/04-需求追踪矩阵与测试补充.md)（REQ→测试追踪）
 - [进度跟踪文档](docs/management/05-进度跟踪文档.md)（功能/问题/风险/版本四表）
 - [Windows 内网部署方案](docs/management/06-Windows内网部署方案.md)（依赖盘点、断网验证、离线包、验收）
+- [隐私模式威胁模型与设计](docs/management/07-隐私模式威胁模型与设计.md)（三档 off/relay/tor、三跳中继、边界声明）
+- [文件审计系统设计](docs/management/08-文件审计系统设计.md)（A 层违法内容 / B 层法域合规、三层检测管道）
+- [架构升级方案（最终版）](docs/management/09-架构升级方案.md)（硬内核 + 七 Seam + 四 Profile、Distribution 多模式分发、Phase 0~3）
+- [存储节点选型与多后端分发分析](docs/management/10-存储节点选型与多后端分发分析.md)（社区/志愿者/付费节点对比、数百 TB 可行性与风险结论）
+- [开源项目复用与工程增强清单](docs/management/11-开源项目复用与工程增强清单.md)（按痛点分级的开源组件选型、风险证据与 Phase 映射）
+- [存储节点层架构与治理方案](docs/management/12-存储节点层架构与治理方案.md)（L0~L3 节点角色、准入治理、k-of-n 按重要度分档与降级规则、租约修复与恢复演练；D-03 已定案）
 - [测试用例矩阵与自动化脚本](tests/test_cases.md) / [自动化执行脚本](tests/run_tests.py)
 
 ### 其他文档
