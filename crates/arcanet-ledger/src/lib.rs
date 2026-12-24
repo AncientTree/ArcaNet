@@ -21,8 +21,8 @@ pub use download::{
     SettlementOutcome,
 };
 pub use engine::{
-    AccountHistoryEntry, AccountInfo, DownloadState, EventRecord, LedgerEngine, TransferReceipt,
-    ACCOUNT_HISTORY_LIMIT,
+    AccountHistoryEntry, AccountInfo, DownloadState, EventRecord, InventoryBatchAck, LedgerEngine,
+    TransferReceipt, VerifiedInventory, ACCOUNT_HISTORY_LIMIT, MAX_INVENTORY_BATCH_CHUNKS,
 };
 pub use ledger::{Ledger, LedgerError};
 pub use lottery::{
@@ -30,7 +30,10 @@ pub use lottery::{
     scale_by_daily_cap, OnlineEpochPlan, StorageEpochPlan,
 };
 pub use params::ArcParams;
-pub use storage::{verify_storage_weight, InventoryEntry, LegalManifest, StorageRegistry};
+pub use storage::{
+    decode_chunk_id_bytes, encode_chunk_id_hex, verify_storage_weight, InventoryEntry,
+    LegalManifest, StorageRegistry,
+};
 pub use units::{format_arc, percent_u64, UNITS_PER_ARC};
 pub use vesting::{
     process_vesting_period, AuditState, BookDemandTracker, ImportBatch, ImportRewardGrant,

@@ -75,6 +75,16 @@ pub enum LedgerRequest {
     SubmitInventory {
         entries: Vec<InventoryEntry>,
     },
+    /// Streaming compact inventory upload. `data` is a concatenation of raw
+    /// 32-byte BLAKE3 chunk digests; the final batch (`done=true`) triggers
+    /// verification and a random storage challenge.
+    InventoryBatch {
+        sync_id: u64,
+        seq: u64,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+        done: bool,
+    },
     /// Answer a storage challenge. Phase 1 sends the full chunk (<=256 KiB);
     /// the optional fields are reserved for phase-2 4 KiB Merkle proofs.
     SubmitStorageProof {
@@ -144,6 +154,9 @@ pub enum LedgerResponse {
         balance_units: u64,
         online_minutes: u64,
         checkpoint_hash: String,
+        /// Whether this account has already claimed the one-time testnet faucet.
+        #[serde(default)]
+        faucet_claimed: bool,
     },
     Checkpoint {
         network_id: String,

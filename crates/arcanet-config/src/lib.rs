@@ -250,6 +250,9 @@ pub struct LedgerConfig {
     pub storage_daily_expected_per_1000mb_units: u64,
     pub storage_daily_cap_units: u64,
     pub faucet_amount_units: u64,
+    /// Local UI hint: whether this machine has already claimed the testnet
+    /// faucet. The relay ledger still enforces one claim per account.
+    pub faucet_claimed: bool,
     pub transfer_tax_percent: u64,
     pub transfer_min_interval_slots: u64,
     pub transfer_daily_limit_units: u64,
@@ -273,6 +276,7 @@ impl Default for LedgerConfig {
             storage_daily_expected_per_1000mb_units: 30_000_000,
             storage_daily_cap_units: 10_000_000_000,
             faucet_amount_units: 100_000_000,
+            faucet_claimed: false,
             transfer_tax_percent: 10,
             transfer_min_interval_slots: 1,
             transfer_daily_limit_units: 1_000_000_000,
@@ -633,6 +637,15 @@ impl Config {
                             reason: e.to_string(),
                         })?;
             }
+            "ledger.faucet_claimed" => {
+                self.ledger.faucet_claimed =
+                    value
+                        .parse::<bool>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
             "ledger.transfer_tax_percent" => {
                 self.ledger.transfer_tax_percent =
                     value
@@ -716,6 +729,7 @@ impl Config {
             "ledger.online_interval_min_secs" => self.ledger.online_interval_min_secs.to_string(),
             "ledger.online_interval_max_secs" => self.ledger.online_interval_max_secs.to_string(),
             "ledger.faucet_amount_units" => self.ledger.faucet_amount_units.to_string(),
+            "ledger.faucet_claimed" => self.ledger.faucet_claimed.to_string(),
             "ledger.transfer_tax_percent" => self.ledger.transfer_tax_percent.to_string(),
             "ledger.transfer_min_interval_slots" => {
                 self.ledger.transfer_min_interval_slots.to_string()

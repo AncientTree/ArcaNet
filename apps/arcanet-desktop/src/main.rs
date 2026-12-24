@@ -38,6 +38,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 const ROW_HEIGHT: Pixels = px(32.);
+const LIBRARY_PAGE_SIZE: usize = 25;
 
 fn hex_color(value: u32) -> Hsla {
     rgb(value).into()
@@ -593,6 +594,96 @@ fn load_books(config: &Config) -> Vec<BookRow> {
     rows
 }
 
+const BOOKS_CACHE_FILE: &str = ".desktop_books_cache.json";
+
+fn books_cache_path(config: &Config) -> PathBuf {
+    config.identity.data_dir.join(BOOKS_CACHE_FILE)
+}
+
+fn read_books_cache(path: &Path, manifest_dir: &Path) -> Option<Vec<BookRow>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let cached_dir = value.get("manifest_dir")?.as_str()?;
+    if cached_dir != manifest_dir.to_string_lossy() {
+        return None;
+    }
+    let items = value.get("rows")?.as_array()?;
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        let get = |key: &str| -> Option<String> {
+            item.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        rows.push(BookRow {
+            original_filename: get("original_filename")?,
+            title: get("title")?,
+            author: get("author")?,
+            format: get("format")?,
+            size: item.get("size")?.as_u64()?,
+            md5: get("md5")?,
+            duxiu_ssid: get("duxiu_ssid")?,
+            book_id: get("book_id")?,
+        });
+    }
+    Some(rows)
+}
+
+fn write_books_cache(path: &Path, manifest_dir: &Path, rows: &[BookRow]) {
+    let items: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "original_filename": row.original_filename,
+                "title": row.title,
+                "author": row.author,
+                "format": row.format,
+                "size": row.size,
+                "md5": row.md5,
+                "duxiu_ssid": row.duxiu_ssid,
+                "book_id": row.book_id,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "manifest_dir": manifest_dir.to_string_lossy(),
+        "rows": items,
+    });
+    let Ok(text) = serde_json::to_string(&payload) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn load_books_cached(config: &Config) -> Vec<BookRow> {
+    let manifest_dir = config.manifest_dir();
+    let cache_path = books_cache_path(config);
+    let manifest_mtime = std::fs::metadata(&manifest_dir)
+        .and_then(|meta| meta.modified())
+        .ok();
+    let cache_mtime = std::fs::metadata(&cache_path)
+        .and_then(|meta| meta.modified())
+        .ok();
+    if let (Some(manifest_mtime), Some(cache_mtime)) = (manifest_mtime, cache_mtime) {
+        if cache_mtime >= manifest_mtime {
+            if let Some(rows) = read_books_cache(&cache_path, &manifest_dir) {
+                return rows;
+            }
+        }
+    }
+    let rows = load_books(config);
+    if manifest_dir.is_dir() {
+        write_books_cache(&cache_path, &manifest_dir, &rows);
+    }
+    rows
+}
+
 fn format_size(bytes: u64) -> String {
     if bytes >= 1 << 20 {
         format!("{:.1} MB", bytes as f64 / (1 << 20) as f64)
@@ -927,8 +1018,103 @@ fn is_hex64(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Fast path: summarize `vault/.meta.json` without keeping the whole map in memory.
+/// The vault metadata is maintained by the node on every chunk put/remove; when it
+/// is unavailable we fall back to scanning the bucket directories.
+fn scan_vault_meta(root: &Path) -> Option<(usize, u64)> {
+    use std::io::{BufReader, Read};
+    let meta_path = root.join(".meta.json");
+    let file = std::fs::File::open(&meta_path).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    const NEEDLE: &[u8] = b"\"size\":";
+    #[derive(Clone, Copy)]
+    enum State {
+        Search(usize),
+        SkipWs,
+        Digits(u64),
+    }
+    let mut state = State::Search(0);
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            state = match state {
+                State::Search(matched) => {
+                    if b == NEEDLE[matched] {
+                        if matched + 1 == NEEDLE.len() {
+                            State::SkipWs
+                        } else {
+                            State::Search(matched + 1)
+                        }
+                    } else if b == NEEDLE[0] {
+                        State::Search(1)
+                    } else {
+                        State::Search(0)
+                    }
+                }
+                State::SkipWs => {
+                    if b.is_ascii_whitespace() {
+                        State::SkipWs
+                    } else if b.is_ascii_digit() {
+                        State::Digits((b - b'0') as u64)
+                    } else if b == NEEDLE[0] {
+                        State::Search(1)
+                    } else {
+                        State::Search(0)
+                    }
+                }
+                State::Digits(value) => {
+                    if b.is_ascii_digit() {
+                        State::Digits(
+                            value
+                                .saturating_mul(10)
+                                .saturating_add((b - b'0') as u64),
+                        )
+                    } else {
+                        count += 1;
+                        bytes = bytes.saturating_add(value);
+                        if b == NEEDLE[0] {
+                            State::Search(1)
+                        } else {
+                            State::Search(0)
+                        }
+                    }
+                }
+            };
+        }
+    }
+    if let State::Digits(value) = state {
+        count += 1;
+        bytes = bytes.saturating_add(value);
+    }
+    if count == 0 {
+        None
+    } else {
+        Some((count, bytes))
+    }
+}
+
+fn scan_vault_stats(root: &Path) -> Option<(usize, u64)> {
+    let text = std::fs::read_to_string(root.join(".stats.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let count = value.get("chunk_count")?.as_u64()? as usize;
+    let bytes = value.get("usage_bytes")?.as_u64()?;
+    Some((count, bytes))
+}
+
 fn scan_vault(data_dir: &Path) -> (usize, u64) {
     let root = data_dir.join("vault");
+    if let Some(stats) = scan_vault_stats(&root) {
+        return stats;
+    }
+    if let Some(stats) = scan_vault_meta(&root) {
+        return stats;
+    }
     let Ok(buckets) = std::fs::read_dir(&root) else {
         return (0, 0);
     };
@@ -1015,6 +1201,7 @@ struct LedgerAccountView {
     balance_units: u64,
     online_minutes: u64,
     checkpoint_hash: String,
+    faucet_claimed: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1033,6 +1220,14 @@ struct LedgerHistoryEntryView {
     delta_units: i64,
     balance_after_units: u64,
     detail: String,
+    timestamp_unix: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum LedgerSubview {
+    #[default]
+    Overview,
+    History,
 }
 
 #[derive(Clone, Default)]
@@ -1047,6 +1242,8 @@ struct LedgerView {
     history_loaded: bool,
     history_error: Option<String>,
     history_entries: Vec<LedgerHistoryEntryView>,
+    subview: LedgerSubview,
+    checkpoint_expanded: bool,
 }
 
 /// Format integer ledger units (1 ARC = 100,000,000 units) without floats.
@@ -1119,6 +1316,181 @@ fn format_history_detail(detail: &serde_json::Value) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn ledger_event_label(kind: &str) -> &str {
+    match kind {
+        "faucet" => "测试网初始发放",
+        "online_lottery" => "在线奖励",
+        "storage_reward" => "存储奖励",
+        "transfer_in" => "转账转入",
+        "transfer_out" => "转账转出",
+        "download_escrow" => "下载托管冻结",
+        "download_provider" => "下载分成（提供分片）",
+        "download_random_peer" => "下载网络奖励（在线节点）",
+        "download_random_relay" => "下载中继奖励",
+        "download_refund" => "下载退款",
+        "import_immediate" => "导入即时奖励",
+        "import_unlock" => "导入解锁奖励",
+        "import_vesting" => "导入分期奖励",
+        other => other,
+    }
+}
+
+/// Convert Unix seconds to UTC civil date/time parts (year, month, day, hour, minute, second).
+fn unix_to_utc_parts(unix: u64) -> (u32, u32, u32, u32, u32, u32) {
+    let unix = unix.min(i64::MAX as u64) as i64;
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400) as u32;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (mp + if mp < 10 { 3 } else { -9 }) as u32;
+    if month <= 2 {
+        year += 1;
+    }
+    (
+        year as u32,
+        month,
+        day,
+        secs / 3_600,
+        (secs % 3_600) / 60,
+        secs % 60,
+    )
+}
+
+fn format_utc_timestamp(unix: u64) -> String {
+    let (year, month, day, hour, minute, second) = unix_to_utc_parts(unix);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+#[cfg(windows)]
+fn format_local_timestamp(unix: u64) -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+    let (year, month, day, hour, minute, second) = unix_to_utc_parts(unix);
+    let utc = SYSTEMTIME {
+        wYear: year as u16,
+        wMonth: month as u16,
+        wDayOfWeek: 0,
+        wDay: day as u16,
+        wHour: hour as u16,
+        wMinute: minute as u16,
+        wSecond: second as u16,
+        wMilliseconds: 0,
+    };
+    let mut local = SYSTEMTIME::default();
+    let ok = unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) };
+    if ok != 0 {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond
+        )
+    } else {
+        format_utc_timestamp(unix)
+    }
+}
+
+#[cfg(unix)]
+fn format_local_timestamp(unix: u64) -> String {
+    let time = unix.min(i64::MAX as u64) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&time, &mut tm).is_null() };
+    if ok {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    } else {
+        format_utc_timestamp(unix)
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn format_local_timestamp(unix: u64) -> String {
+    format_utc_timestamp(unix)
+}
+
+fn ledger_history_row(
+    entry: &LedgerHistoryEntryView,
+    muted: Hsla,
+    success: Hsla,
+    danger: Hsla,
+) -> AnyElement {
+    let amount_color = if entry.delta_units >= 0 {
+        success
+    } else {
+        danger
+    };
+    let time_text = if entry.timestamp_unix > 0 {
+        format_local_timestamp(entry.timestamp_unix)
+    } else {
+        String::new()
+    };
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .gap_2()
+        .items_start()
+        .py(px(5.))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .child(ledger_event_label(&entry.kind).to_string()),
+                        )
+                        .when(!time_text.is_empty(), |el| {
+                            el.child(div().text_xs().text_color(muted).child(time_text))
+                        }),
+                )
+                .when(!entry.detail.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .truncate()
+                            .child(entry.detail.clone()),
+                    )
+                }),
+        )
+        .child(
+            v_flex()
+                .w(px(190.))
+                .flex_shrink_0()
+                .items_end()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(amount_color)
+                        .child(format_signed_arc_units(entry.delta_units)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("余额 {}", format_arc_units(entry.balance_after_units))),
+                ),
+        )
+        .into_any_element()
 }
 
 fn peer_id_display_parts(id: &str) -> (String, String) {
@@ -1366,12 +1738,11 @@ struct DesktopApp {
     input_state: Entity<InputState>,
     all_books: Rc<Vec<BookRow>>,
     rows: Rc<Vec<BookRow>>,
+    library_page: usize,
     // Download / upload forms
     download_alias: Entity<InputState>,
     download_output: Entity<InputState>,
     upload_files: Vec<UploadFileEntry>,
-    upload_title: Entity<InputState>,
-    upload_author: Entity<InputState>,
     import_pack: Entity<InputState>,
     import_metadata: Entity<InputState>,
     // Ledger transfer form
@@ -1408,6 +1779,8 @@ struct DesktopApp {
     node_owned: Rc<Cell<bool>>,
     node_starting: Rc<Cell<bool>>,
     refreshing: bool,
+    books_loading: bool,
+    books_reload_pending: bool,
     last_result_seen: Option<String>,
     last_result_seen_seq: u64,
     last_progress_log_key: Option<(String, usize)>,
@@ -1444,8 +1817,8 @@ impl DesktopApp {
             (config, shared.config_path.clone())
         };
         apply_app_theme(theme_mode_for(&config.ui.theme), Some(window), cx);
-        let all_books = Rc::new(load_books(&config));
-        let rows = Rc::new(filter_books(&all_books, ""));
+        let all_books = Rc::new(Vec::new());
+        let rows = Rc::new(Vec::new());
         let input_state = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("搜索文件名 / 书名 / 作者 / MD5 / duxiu / book_id")
@@ -1458,10 +1831,6 @@ impl DesktopApp {
             InputState::new(window, cx)
                 .placeholder("输出文件路径（留空保存到 <data_dir>/downloads/）")
         });
-        let upload_title = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("标题（仅单文件生效，留空用文件名）")
-        });
-        let upload_author = cx.new(|cx| InputState::new(window, cx).placeholder("作者（可选）"));
         let import_pack = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("数据包目录或文件绝对路径（如 ATor/AAC upload_files 解包目录）")
@@ -1511,11 +1880,11 @@ impl DesktopApp {
 
         let mut subscriptions = vec![cx.subscribe_in(&input_state, window, {
             let input_state = input_state.clone();
-            let all_books = all_books.clone();
             move |this: &mut Self, _, ev: &InputEvent, _window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let query = input_state.read(cx).value();
-                    this.rows = Rc::new(filter_books(&all_books, query.as_str()));
+                    this.rows = Rc::new(filter_books(this.all_books.as_slice(), query.as_str()));
+                    this.library_page = 0;
                     cx.notify();
                 }
             }
@@ -1553,7 +1922,6 @@ impl DesktopApp {
             }
         }));
 
-        let dashboard = compute_dashboard(&config, &all_books);
         let api_bind = config.api.bind.clone();
         let initial_bootstraps = config.network.bootstraps.clone();
         let initial_targets = config.tasks.upload_targets.clone();
@@ -1588,11 +1956,10 @@ impl DesktopApp {
             input_state,
             all_books,
             rows,
+            library_page: 0,
             download_alias,
             download_output,
             upload_files: Vec::new(),
-            upload_title,
-            upload_author,
             import_pack,
             import_metadata,
             ledger_to,
@@ -1617,7 +1984,7 @@ impl DesktopApp {
             cfg_max_file_size_enabled: Rc::new(Cell::new(initial_max_file_size_mb > 0)),
             cfg_max_file_size_mb,
             shared: shared.clone(),
-            dashboard,
+            dashboard: DashboardStats::default(),
             ledger: LedgerView::default(),
             daemon: initial_daemon,
             api_addr: api_connect_addr(&api_bind),
@@ -1625,6 +1992,8 @@ impl DesktopApp {
             node_owned: shared.node_owned.clone(),
             node_starting: shared.node_starting.clone(),
             refreshing: false,
+            books_loading: false,
+            books_reload_pending: false,
             last_result_seen: None,
             last_result_seen_seq: 0,
             last_progress_log_key: None,
@@ -1645,6 +2014,7 @@ impl DesktopApp {
         }));
         app.ensure_node_started(cx);
         app.start_status_poll(cx);
+        app.reload_books(cx);
         app
     }
 
@@ -1664,10 +2034,33 @@ impl DesktopApp {
     }
 
     fn reload_books(&mut self, cx: &mut Context<Self>) {
-        self.all_books = Rc::new(load_books(&self.config));
-        self.dashboard = compute_dashboard(&self.config, &self.all_books);
-        let query = self.input_state.read(cx).value();
-        self.rows = Rc::new(filter_books(&self.all_books, query.as_str()));
+        if self.books_loading {
+            self.books_reload_pending = true;
+            return;
+        }
+        self.books_loading = true;
+        let config = self.config.clone();
+        let task = cx.background_spawn(async move {
+            let all_books = load_books_cached(&config);
+            let dashboard = compute_dashboard(&config, &all_books);
+            (all_books, dashboard)
+        });
+        cx.spawn(async move |this, cx| {
+            let (all_books, dashboard) = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.books_loading = false;
+                app.all_books = Rc::new(all_books);
+                app.dashboard = dashboard;
+                let query = app.input_state.read(cx).value();
+                app.rows = Rc::new(filter_books(app.all_books.as_slice(), query.as_str()));
+                if app.books_reload_pending {
+                    app.books_reload_pending = false;
+                    app.reload_books(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_daemon_status(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
@@ -1955,7 +2348,7 @@ impl DesktopApp {
     }
 
     fn refresh_node_now(&mut self, cx: &mut Context<Self>) {
-        self.dashboard = compute_dashboard(&self.config, &self.all_books);
+        self.reload_books(cx);
         if !self.daemon.running {
             self.ensure_node_started(cx);
             return;
@@ -2100,12 +2493,10 @@ impl DesktopApp {
                 return;
             }
         }
-        let title = self.upload_title.read(cx).value().trim().to_string();
-        let author = self.upload_author.read(cx).value().trim().to_string();
         let body = serde_json::json!({
             "files": files,
-            "title": if title.is_empty() { serde_json::Value::Null } else { serde_json::json!(title) },
-            "author": author,
+            "title": serde_json::Value::Null,
+            "author": "",
             "local_only": local_only,
         });
         let label = if local_only { "本地导入" } else { "上传" };
@@ -2193,6 +2584,10 @@ impl DesktopApp {
         match account {
             Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
                 Ok(value) if value.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                    let faucet_claimed = value
+                        .get("faucet_claimed")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     self.ledger.account = Some(LedgerAccountView {
                         registered: value
                             .get("registered")
@@ -2215,7 +2610,11 @@ impl DesktopApp {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string(),
+                        faucet_claimed,
                     });
+                    if faucet_claimed {
+                        self.mark_faucet_claimed();
+                    }
                 }
                 Ok(value) => {
                     self.ledger.account = None;
@@ -2318,6 +2717,42 @@ impl DesktopApp {
         .detach();
     }
 
+    fn on_ledger_subview_select(
+        &mut self,
+        value: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if value.eq_ignore_ascii_case("history") {
+            self.open_ledger_history(cx);
+        } else {
+            self.ledger.subview = LedgerSubview::Overview;
+            cx.notify();
+        }
+    }
+
+    fn open_ledger_history(&mut self, cx: &mut Context<Self>) {
+        self.ledger.subview = LedgerSubview::History;
+        if !self.ledger.history_loading {
+            self.request_ledger_history(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn mark_faucet_claimed(&mut self) {
+        if self.config.ledger.faucet_claimed {
+            return;
+        }
+        let mut next = self.config.clone();
+        next.ledger.faucet_claimed = true;
+        if let Err(e) = next.save(&self.config_path) {
+            self.append_log(&format!("[Ledger] 记录 Faucet 已领取状态到配置失败：{e}"));
+        }
+        self.config = next.clone();
+        self.shared.config.replace(next);
+    }
+
     fn request_ledger_faucet(&mut self, cx: &mut Context<Self>) {
         if self.ledger.loading {
             return;
@@ -2356,7 +2791,9 @@ impl DesktopApp {
                     Ok(message) => {
                         app.ledger.notice = Some(format!("测试网 Faucet 成功：{message}"));
                         app.append_log(&format!("[Ledger] Faucet 成功：{message}"));
+                        app.mark_faucet_claimed();
                         app.refresh_ledger(cx);
+                        app.request_ledger_history(cx);
                     }
                     Err(message) => {
                         app.ledger.error = Some(message.clone());
@@ -2411,12 +2848,22 @@ impl DesktopApp {
                                                 .get("detail")
                                                 .map(format_history_detail)
                                                 .unwrap_or_default(),
+                                            timestamp_unix: row
+                                                .get("timestamp_unix")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0),
                                         })
                                         .collect::<Vec<_>>()
                                 })
                                 .unwrap_or_default();
+                            let claimed_before = entries
+                                .iter()
+                                .any(|entry| entry.kind.as_str() == "faucet");
                             app.ledger.history_entries = entries;
                             app.ledger.history_error = None;
+                            if claimed_before {
+                                app.mark_faucet_claimed();
+                            }
                         }
                         Ok(value) => {
                             app.ledger.history_entries.clear();
@@ -2513,6 +2960,7 @@ impl DesktopApp {
                         app.ledger.notice = Some(message.clone());
                         app.append_log(&format!("[Ledger] {message}"));
                         app.refresh_ledger(cx);
+                        app.request_ledger_history(cx);
                     }
                     Err(message) => {
                         app.ledger.error = Some(message.clone());
@@ -2835,6 +3283,9 @@ impl DesktopApp {
             this.page = page;
             if page == Page::Ledger {
                 this.refresh_ledger(cx);
+                if !this.ledger.history_loaded && !this.ledger.history_loading {
+                    this.request_ledger_history(cx);
+                }
             }
             cx.notify();
         }))
@@ -3395,9 +3846,21 @@ impl DesktopApp {
         let muted_color = cx.theme().muted_foreground;
         let border_color = cx.theme().border;
         let radius = cx.theme().radius_lg;
+        let page_count = row_count.div_ceil(LIBRARY_PAGE_SIZE).max(1);
+        if self.library_page >= page_count {
+            self.library_page = page_count - 1;
+        }
+        let page = self.library_page;
+        let page_start = page * LIBRARY_PAGE_SIZE;
+        let page_end = (page_start + LIBRARY_PAGE_SIZE).min(row_count);
         let rows = self.rows.clone();
         let mut row_elements: Vec<AnyElement> = Vec::new();
-        for (ix, row) in rows.iter().enumerate() {
+        for (ix, row) in rows
+            .iter()
+            .enumerate()
+            .skip(page_start)
+            .take(LIBRARY_PAGE_SIZE)
+        {
             let md5_to_copy = row.md5.clone();
             let copied = self.copied_md5.as_ref().is_some_and(|(md5, at)| {
                 *md5 == row.md5 && at.elapsed() < Duration::from_millis(1200)
@@ -3405,6 +3868,8 @@ impl DesktopApp {
             row_elements.push(
                 h_flex()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h(ROW_HEIGHT)
                     .px_2()
                     .gap_3()
@@ -3415,6 +3880,7 @@ impl DesktopApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .truncate()
                             .text_sm()
                             .child(row.original_filename.clone()),
@@ -3422,15 +3888,23 @@ impl DesktopApp {
                     .child(
                         div()
                             .w(px(56.))
+                            .flex_shrink_0()
                             .min_w_0()
                             .truncate()
                             .text_xs()
                             .child(row.format.clone()),
                     )
-                    .child(div().w(px(76.)).text_sm().child(format_size(row.size)))
+                    .child(
+                        div()
+                            .w(px(76.))
+                            .flex_shrink_0()
+                            .text_sm()
+                            .child(format_size(row.size)),
+                    )
                     .child(
                         div()
                             .w(px(160.))
+                            .flex_shrink_0()
                             .min_w_0()
                             .truncate()
                             .text_xs()
@@ -3440,6 +3914,7 @@ impl DesktopApp {
                     .child(
                         div()
                             .w(px(110.))
+                            .flex_shrink_0()
                             .min_w_0()
                             .truncate()
                             .text_xs()
@@ -3449,6 +3924,7 @@ impl DesktopApp {
                     .child(
                         h_flex()
                             .w(px(240.))
+                            .flex_shrink_0()
                             .min_w_0()
                             .items_center()
                             .gap_1()
@@ -3505,6 +3981,7 @@ impl DesktopApp {
         }
         v_flex()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .m_3()
             .p_4()
@@ -3513,9 +3990,11 @@ impl DesktopApp {
             .border_1()
             .border_color(border_color)
             .bg(cx.theme().secondary)
+            .overflow_hidden()
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .items_center()
                     .gap_3()
                     .child(
@@ -3538,10 +4017,7 @@ impl DesktopApp {
                         false,
                         cx.listener(|this, _, _, cx| {
                             this.reload_books(cx);
-                            this.append_log(&format!(
-                                "已刷新本地书目：{} 本",
-                                this.all_books.len()
-                            ));
+                            this.append_log("正在后台刷新本地书目…");
                             cx.notify();
                         }),
                     )),
@@ -3549,23 +4025,35 @@ impl DesktopApp {
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_2()
                     .gap_3()
                     .text_xs()
                     .text_color(muted_color)
-                    .child(div().flex_1().child("原始文件名"))
-                    .child(div().w(px(56.)).child("格式"))
-                    .child(div().w(px(76.)).child("大小"))
-                    .child(div().w(px(160.)).child("书名"))
-                    .child(div().w(px(110.)).child("作者"))
-                    .child(div().w(px(240.)).child("MD5")),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .child("原始文件名"),
+                    )
+                    .child(div().w(px(56.)).flex_shrink_0().child("格式"))
+                    .child(div().w(px(76.)).flex_shrink_0().child("大小"))
+                    .child(div().w(px(160.)).flex_shrink_0().child("书名"))
+                    .child(div().w(px(110.)).flex_shrink_0().child("作者"))
+                    .child(div().w(px(240.)).flex_shrink_0().child("MD5")),
             )
             .child(
                 div()
                     .id("library-view")
                     .relative()
+                    .w_full()
+                    .min_w_0()
                     .flex_1()
                     .min_h_64()
+                    .overflow_hidden()
                     .when(row_count == 0, |el| {
                         el.child(div().text_sm().text_color(muted_color).child(
                             "还没有匹配的本地书目。可用“获取/下载”“上传/分享”或 CLI import 导入。",
@@ -3575,11 +4063,56 @@ impl DesktopApp {
                         el.child(
                             v_flex()
                                 .id("library-list")
+                                .w_full()
+                                .min_w_0()
                                 .size_full()
                                 .min_h_0()
                                 .overflow_y_scrollbar()
                                 .children(row_elements),
                         )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div().text_xs().text_color(muted_color).child(format!(
+                            "第 {} / {} 页 · 当前 {}-{} / 共 {} 本",
+                            page + 1,
+                            page_count,
+                            if row_count == 0 { 0 } else { page_start + 1 },
+                            page_end,
+                            row_count
+                        )),
+                    )
+                    .child({
+                        let prev_page = page.saturating_sub(1);
+                        let next_page = (page + 1).min(page_count - 1);
+                        h_flex()
+                            .gap_2()
+                            .child(secondary_button(
+                                cx.theme(),
+                                "library-prev-page",
+                                "上一页",
+                                page == 0,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.library_page = prev_page;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(secondary_button(
+                                cx.theme(),
+                                "library-next-page",
+                                "下一页",
+                                page + 1 >= page_count,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.library_page = next_page;
+                                    cx.notify();
+                                }),
+                            ))
                     }),
             )
             .into_any_element()
@@ -3747,28 +4280,13 @@ impl DesktopApp {
                 div()
                     .text_xs()
                     .text_color(muted)
-                    .child("文件路径支持鼠标选中并复制（也可点“复制路径”），可把文件名中间的标题部分复制后粘贴到下方标题框。"),
+                    .child("文件路径支持鼠标选中并复制（也可点“复制路径”）。"),
             )
-            .child(div().text_sm().child("标题（仅单文件生效）"))
-            .child(styled_input(&self.upload_title, cx.theme()))
-            .child(div().text_sm().child("作者（多文件时应用于全部）"))
-            .child(styled_input(&self.upload_author, cx.theme()))
             .child(
                 h_flex()
                     .flex_wrap()
                     .gap_2()
                     .items_center()
-                    .child(primary_button(
-                        cx.theme(),
-                        "do-upload",
-                        if busy {
-                            "执行中…"
-                        } else {
-                            "上传并分发（需 4 个存储节点）"
-                        },
-                        busy,
-                        cx.listener(|this, _, _, cx| this.start_upload(false, cx)),
-                    ))
                     .child(secondary_button(
                         cx.theme(),
                         "do-import-files-local",
@@ -3779,6 +4297,17 @@ impl DesktopApp {
                         },
                         busy,
                         cx.listener(|this, _, _, cx| this.start_upload(true, cx)),
+                    ))
+                    .child(secondary_button(
+                        cx.theme(),
+                        "do-upload",
+                        if busy {
+                            "执行中…"
+                        } else {
+                            "上传并分发（需 4 个存储节点）"
+                        },
+                        busy,
+                        cx.listener(|this, _, _, cx| this.start_upload(false, cx)),
                     )),
             )
             .child(div().h(px(1.)).w_full().bg(cx.theme().border).my_2())
@@ -3838,7 +4367,7 @@ impl DesktopApp {
                     .flex_wrap()
                     .gap_2()
                     .items_center()
-                    .child(primary_button(
+                    .child(secondary_button(
                         cx.theme(),
                         "do-import-local",
                         if busy { "执行中…" } else { "仅导入到本地（不分发）" },
@@ -4261,6 +4790,8 @@ impl DesktopApp {
         let radius = cx.theme().radius_lg;
         let success = cx.theme().success;
         let danger = cx.theme().danger;
+        let link = cx.theme().link;
+        let hover_bg = cx.theme().muted;
         let loading = self.ledger.loading;
         let loaded = self.ledger.loaded;
         let error = self.ledger.error.clone();
@@ -4271,65 +4802,132 @@ impl DesktopApp {
         let history_loaded = self.ledger.history_loaded;
         let history_error = self.ledger.history_error.clone();
         let history_entries = self.ledger.history_entries.clone();
-        let can_faucet = account.as_ref().is_some_and(|a| a.registered) && !loading;
+        let subview = self.ledger.subview;
+        let checkpoint_expanded = self.ledger.checkpoint_expanded;
+        let faucet_claimed = self.config.ledger.faucet_claimed
+            || account.as_ref().is_some_and(|a| a.faucet_claimed);
+        let show_faucet = !faucet_claimed;
+        let can_faucet = account.as_ref().is_some_and(|a| a.registered) && !loading && !faucet_claimed;
         let has_account = account.is_some();
-        let history_card = if history_loaded || history_loading || history_error.is_some() {
-            let rows: Vec<AnyElement> = history_entries
-                .iter()
-                .rev()
-                .map(|entry| {
-                    let amount_color = if entry.delta_units >= 0 {
-                        success
-                    } else {
-                        danger
-                    };
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .py(px(3.))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .items_start()
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div().text_xs().font_medium().child(entry.kind.clone()),
-                                        )
-                                        .when(!entry.detail.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .truncate()
-                                                    .child(entry.detail.clone()),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    v_flex()
-                                        .w(px(170.))
-                                        .items_end()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(amount_color)
-                                                .child(format_signed_arc_units(entry.delta_units)),
-                                        )
-                                        .child(div().text_xs().text_color(muted).child(format!(
-                                            "余额 {}",
-                                            format_arc_units(entry.balance_after_units)
-                                        ))),
-                                ),
-                        )
-                        .into_any_element()
-                })
-                .collect();
+        let subview_group = self.segmented_control(
+            "ledger-subview",
+            &[("overview", "账户概览"), ("history", "变动历史")],
+            match subview {
+                LedgerSubview::Overview => "overview",
+                LedgerSubview::History => "history",
+            },
+            Self::on_ledger_subview_select,
+            cx,
+        );
+        let verify_card = {
             let mut card = v_flex()
                 .w_full()
+                .flex_shrink_0()
+                .rounded(radius)
+                .border_1()
+                .border_color(border)
+                .bg(cx.theme().background)
+                .child(
+                    h_flex()
+                        .id("ledger-verify-toggle")
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ledger.checkpoint_expanded = !this.ledger.checkpoint_expanded;
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().text_sm().font_semibold().child("账本校验详情"))
+                                .child(div().text_xs().text_color(muted).child(if checkpoint_expanded {
+                                    "点击收起"
+                                } else {
+                                    "点击展开"
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(if checkpoint_expanded { "▾" } else { "▸" }),
+                        ),
+                );
+            if checkpoint_expanded {
+                let mut details = v_flex().w_full().px_3().pb_3().gap_1();
+                if let Some(account) = &account {
+                    details = details.child(div().text_xs().text_color(muted).child(format!(
+                        "账户检查点：{}",
+                        truncate_display(&account.checkpoint_hash, 40)
+                    )));
+                }
+                if let Some(checkpoint) = &checkpoint {
+                    let signature_ok = checkpoint.signature_verified;
+                    let signature_text = if signature_ok {
+                        "检查点 Ed25519 签名有效"
+                    } else if checkpoint.relay.is_empty() {
+                        "检查点未签名"
+                    } else {
+                        "检查点签名校验失败"
+                    };
+                    details = details
+                        .child(div().text_xs().text_color(muted).child(format!(
+                            "网络：{} · 序号：{}",
+                            checkpoint.network_id, checkpoint.seq
+                        )))
+                        .child(div().text_xs().text_color(muted).child(format!(
+                            "Relay：{}",
+                            truncate_display(&checkpoint.relay, 24)
+                        )))
+                        .child(div().text_xs().text_color(muted).child(format!(
+                            "事件链哈希：{}",
+                            truncate_display(&checkpoint.hash, 32)
+                        )))
+                        .child(div().text_xs().text_color(muted).child(format!(
+                            "创世哈希：{}",
+                            truncate_display(&checkpoint.genesis_hash, 32)
+                        )))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if signature_ok { success } else { danger })
+                                .child(signature_text),
+                        );
+                } else {
+                    details = details.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("账本检查点尚未加载"),
+                    );
+                }
+                details = details.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("余额由 relay 账本记录；本机仅展示查询结果。"),
+                );
+                card = card.child(details);
+            }
+            card.into_any_element()
+        };
+        let recent_rows: Vec<AnyElement> = history_entries
+            .iter()
+            .rev()
+            .take(5)
+            .map(|entry| ledger_history_row(entry, muted, success, danger))
+            .collect();
+        let recent_card = {
+            let mut card = v_flex()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
                 .p_3()
                 .gap_2()
                 .rounded(radius)
@@ -4338,83 +4936,272 @@ impl DesktopApp {
                 .bg(cx.theme().background)
                 .child(
                     h_flex()
+                        .w_full()
+                        .flex_shrink_0()
                         .items_center()
                         .justify_between()
-                        .child(div().text_sm().font_semibold().child("账户变动历史"))
+                        .child(div().text_sm().font_semibold().child("最近变动"))
                         .child(
                             div()
+                                .id("ledger-view-all")
+                                .px(px(6.))
+                                .py(px(3.))
+                                .rounded(px(4.))
                                 .text_xs()
-                                .text_color(muted)
-                                .child(format!("{} 条记录", history_entries.len())),
+                                .text_color(link)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_ledger_history(cx)
+                                }))
+                                .child(format!("查看全部 ({}) →", history_entries.len())),
                         ),
                 );
-            if let Some(err) = history_error {
+            if let Some(err) = history_error.clone() {
                 card = card.child(div().text_xs().text_color(danger).child(err));
             } else if history_loading && history_entries.is_empty() {
-                card = card.child(div().text_xs().text_color(muted).child("正在加载账户历史…"));
+                card = card.child(div().text_xs().text_color(muted).child("正在加载账户变动历史…"));
+            } else if !history_loaded {
+                card = card
+                    .child(div().text_xs().text_color(muted).child("点击“查看全部”加载账户变动历史"));
             } else if history_entries.is_empty() {
                 card = card.child(div().text_xs().text_color(muted).child("暂无账户变动记录"));
             } else {
-                card = card.child(
-                    v_flex()
-                        .id("ledger-history-list")
-                        .w_full()
-                        .max_h(px(240.))
-                        .overflow_y_scrollbar()
-                        .children(rows),
-                );
+                card = card.child(v_flex().w_full().gap_0().children(recent_rows));
             }
-            Some(card.into_any_element())
-        } else {
-            None
+            card
         };
-        let checkpoint_card = checkpoint.map(|checkpoint| {
-            let signature_ok = checkpoint.signature_verified;
-            let signature_text = if signature_ok {
-                "检查点 Ed25519 签名有效"
-            } else if checkpoint.relay.is_empty() {
-                "检查点未签名"
-            } else {
-                "检查点签名校验失败"
-            };
-            v_flex()
-                .w_full()
-                .p_3()
-                .gap_1()
-                .rounded(radius)
-                .border_1()
-                .border_color(border)
-                .bg(cx.theme().background)
-                .child(div().text_sm().font_semibold().child("账本检查点"))
-                .child(
+        let subview_content: AnyElement = match subview {
+            LedgerSubview::Overview => {
+                let mut overview = v_flex().flex_1().min_h_0().w_full().gap_3();
+                if let Some(account) = account {
+                    overview = overview
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_3()
+                                .items_stretch()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .p_3()
+                                        .gap_1()
+                                        .rounded(radius)
+                                        .border_1()
+                                        .border_color(border)
+                                        .bg(cx.theme().background)
+                                        .child(div().text_xs().text_color(muted).child("可用余额"))
+                                        .child(
+                                            div()
+                                                .text_xl()
+                                                .font_semibold()
+                                                .child(format_arc_units(account.balance_units)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(format!("{} units", account.balance_units)),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .p_3()
+                                        .gap_1()
+                                        .rounded(radius)
+                                        .border_1()
+                                        .border_color(border)
+                                        .bg(cx.theme().background)
+                                        .child(div().text_xs().text_color(muted).child("近 60 分钟在线"))
+                                        .child(
+                                            div()
+                                                .text_xl()
+                                                .font_semibold()
+                                                .child(format!("{} / 60 分钟", account.online_minutes)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("存储奖励需 > 50 分钟"),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .p_3()
+                                        .gap_1()
+                                        .rounded(radius)
+                                        .border_1()
+                                        .border_color(border)
+                                        .bg(cx.theme().background)
+                                        .child(div().text_xs().text_color(muted).child("节点身份"))
+                                        .child(div().text_xl().font_semibold().child(if account.is_relay {
+                                            "Relay"
+                                        } else {
+                                            "Peer"
+                                        }))
+                                        .child(div().text_xs().text_color(muted).child(
+                                            if account.registered {
+                                                "账本账户已注册".to_string()
+                                            } else {
+                                                "尚未注册（连接 relay 后自动注册）".to_string()
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .flex_shrink_0()
+                                .p_3()
+                                .gap_2()
+                                .rounded(radius)
+                                .border_1()
+                                .border_color(border)
+                                .bg(cx.theme().background)
+                                .child(div().text_sm().font_semibold().child("转账 ARC"))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(styled_input(&self.ledger_to, cx.theme())),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(190.))
+                                                .child(styled_input(&self.ledger_amount, cx.theme())),
+                                        )
+                                        .child(secondary_button(
+                                            cx.theme(),
+                                            "ledger-transfer",
+                                            if loading { "处理中…" } else { "转账" },
+                                            loading,
+                                            cx.listener(|this, _, _, cx| this.request_ledger_transfer(cx)),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("转账会按 relay 配置销毁一定比例税费；转账关系将用于需求解锁的关联账户判定。"),
+                                ),
+                        );
+                } else if !loaded && loading {
+                    overview = overview.child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("正在查询 relay 账本…"),
+                    );
+                } else if !has_account {
+                    overview = overview.child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("尚未查询账本，点击右上角“刷新余额”。"),
+                    );
+                }
+                overview
+                    .child(verify_card)
+                    .child(recent_card)
+                    .into_any_element()
+            }
+            LedgerSubview::History => {
+                let history_rows: Vec<AnyElement> = history_entries
+                    .iter()
+                    .rev()
+                    .map(|entry| ledger_history_row(entry, muted, success, danger))
+                    .collect();
+                let list_body: AnyElement = if let Some(err) = history_error.clone() {
                     div()
+                        .p_3()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(err)
+                        .into_any_element()
+                } else if history_loading && history_entries.is_empty() {
+                    div()
+                        .p_3()
                         .text_xs()
                         .text_color(muted)
-                        .child(format!("网络：{}", checkpoint.network_id)),
-                )
-                .child(div().text_xs().text_color(muted).child(format!(
-                    "序号：{} · Relay：{}",
-                    checkpoint.seq,
-                    truncate_display(&checkpoint.relay, 24)
-                )))
-                .child(div().text_xs().text_color(muted).child(format!(
-                    "事件链哈希：{}",
-                    truncate_display(&checkpoint.hash, 32)
-                )))
-                .child(div().text_xs().text_color(muted).child(format!(
-                    "创世哈希：{}",
-                    truncate_display(&checkpoint.genesis_hash, 32)
-                )))
-                .child(
+                        .child("正在加载账户变动历史…")
+                        .into_any_element()
+                } else if history_entries.is_empty() {
                     div()
+                        .p_3()
                         .text_xs()
-                        .text_color(if signature_ok { success } else { danger })
-                        .child(signature_text),
-                )
-                .into_any_element()
-        });
+                        .text_color(muted)
+                        .child("暂无账户变动记录")
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .id("ledger-history-list")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scrollbar()
+                        .pl(px(12.))
+                        .pr(px(16.))
+                        .py(px(4.))
+                        .children(history_rows)
+                        .into_any_element()
+                };
+                let list_card = v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().background)
+                    .child(list_body);
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_lg().font_semibold().child("账户变动历史"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("共 {} 条记录", history_entries.len())),
+                                    ),
+                            )
+                            .child(secondary_button(
+                                cx.theme(),
+                                "ledger-history-refresh",
+                                if history_loading { "刷新中…" } else { "刷新" },
+                                history_loading,
+                                cx.listener(|this, _, _, cx| this.request_ledger_history(cx)),
+                            )),
+                    )
+                    .child(list_card)
+                    .into_any_element()
+            }
+        };
         let mut root = v_flex()
             .flex_1()
+            .min_h_0()
             .m_3()
             .p_4()
             .gap_3()
@@ -4422,12 +5209,16 @@ impl DesktopApp {
             .border_1()
             .border_color(border)
             .bg(cx.theme().secondary)
+            .overflow_hidden()
             .child(
                 h_flex()
+                    .w_full()
+                    .flex_shrink_0()
                     .items_center()
-                    .justify_between()
+                    .gap_3()
                     .child(
                         v_flex()
+                            .min_w_0()
                             .gap_1()
                             .child(div().text_xl().font_semibold().child("Arca Credit (ARC)"))
                             .child(
@@ -4437,44 +5228,35 @@ impl DesktopApp {
                                     .child("测试网账本 · 1 ARC = 100,000,000 units"),
                             ),
                     )
+                    .child(div().flex_1())
+                    .child(subview_group)
                     .child(
                         h_flex()
                             .gap_2()
+                            .flex_shrink_0()
                             .child(secondary_button(
                                 cx.theme(),
                                 "ledger-refresh",
-                                if loading {
-                                    "查询中…"
-                                } else {
-                                    "刷新余额"
-                                },
+                                if loading { "查询中…" } else { "刷新余额" },
                                 loading,
                                 cx.listener(|this, _, _, cx| this.refresh_ledger(cx)),
                             ))
-                            .child(secondary_button(
-                                cx.theme(),
-                                "ledger-faucet",
-                                "领取测试 Faucet",
-                                !can_faucet,
-                                cx.listener(|this, _, _, cx| this.request_ledger_faucet(cx)),
-                            ))
-                            .child(secondary_button(
-                                cx.theme(),
-                                "ledger-history",
-                                if history_loading {
-                                    "加载历史…"
-                                } else {
-                                    "查看变动历史"
-                                },
-                                loading || history_loading,
-                                cx.listener(|this, _, _, cx| this.request_ledger_history(cx)),
-                            )),
+                            .when(show_faucet, |el| {
+                                el.child(secondary_button(
+                                    cx.theme(),
+                                    "ledger-faucet",
+                                    "领取测试 Faucet",
+                                    !can_faucet,
+                                    cx.listener(|this, _, _, cx| this.request_ledger_faucet(cx)),
+                                ))
+                            }),
                     ),
             );
         if let Some(notice) = notice {
             root = root.child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .p_2()
                     .rounded(radius)
                     .bg(cx.theme().muted)
@@ -4487,6 +5269,7 @@ impl DesktopApp {
             root = root.child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .p_2()
                     .rounded(radius)
                     .bg(cx.theme().muted)
@@ -4495,168 +5278,7 @@ impl DesktopApp {
                     .child(format!("账本错误：{error}")),
             );
         }
-        if let Some(account) = account {
-            root = root
-                .child(
-                    h_flex()
-                        .gap_3()
-                        .items_stretch()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .p_3()
-                                .gap_1()
-                                .rounded(radius)
-                                .border_1()
-                                .border_color(border)
-                                .bg(cx.theme().background)
-                                .child(div().text_xs().text_color(muted).child("可用余额"))
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_semibold()
-                                        .child(format_arc_units(account.balance_units)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(format!("{} units", account.balance_units)),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .p_3()
-                                .gap_1()
-                                .rounded(radius)
-                                .border_1()
-                                .border_color(border)
-                                .bg(cx.theme().background)
-                                .child(div().text_xs().text_color(muted).child("近 60 分钟在线"))
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_semibold()
-                                        .child(format!("{} / 60 分钟", account.online_minutes)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("存储奖励需 > 50 分钟"),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .p_3()
-                                .gap_1()
-                                .rounded(radius)
-                                .border_1()
-                                .border_color(border)
-                                .bg(cx.theme().background)
-                                .child(div().text_xs().text_color(muted).child("节点身份"))
-                                .child(div().text_xl().font_semibold().child(if account.is_relay {
-                                    "Relay"
-                                } else {
-                                    "Peer"
-                                }))
-                                .child(div().text_xs().text_color(muted).child(
-                                    if account.registered {
-                                        "账本账户已注册".to_string()
-                                    } else {
-                                        "尚未注册（连接 relay 后自动注册）".to_string()
-                                    },
-                                )),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .p_3()
-                        .gap_2()
-                        .rounded(radius)
-                        .border_1()
-                        .border_color(border)
-                        .bg(cx.theme().background)
-                        .child(div().text_sm().font_semibold().child("转账 ARC"))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(styled_input(&self.ledger_to, cx.theme())),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(190.))
-                                        .child(styled_input(&self.ledger_amount, cx.theme())),
-                                )
-                                .child(secondary_button(
-                                    cx.theme(),
-                                    "ledger-transfer",
-                                    if loading { "处理中…" } else { "转账" },
-                                    loading,
-                                    cx.listener(|this, _, _, cx| this.request_ledger_transfer(cx)),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("转账会按 relay 配置销毁一定比例税费；转账关系将用于需求解锁的关联账户判定。"),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .p_3()
-                        .gap_1()
-                        .rounded(radius)
-                        .border_1()
-                        .border_color(border)
-                        .bg(cx.theme().background)
-                        .child(div().text_sm().font_semibold().child("账户检查点"))
-                        .child(div().text_xs().text_color(muted).child(format!(
-                            "事件链哈希：{}",
-                            truncate_display(&account.checkpoint_hash, 40)
-                        )))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("余额由 relay 账本记录；本机仅展示查询结果。"),
-                        ),
-                );
-        } else if !loaded && loading {
-            root = root.child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("正在查询 relay 账本…"),
-            );
-        } else if !has_account {
-            root = root.child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("尚未查询账本，点击右上角“刷新余额”。"),
-            );
-        }
-        if let Some(card) = checkpoint_card {
-            root = root.child(card);
-        }
-        if let Some(card) = history_card {
-            root = root.child(card);
-        }
-        root.into_any_element()
+        root.child(subview_content).into_any_element()
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -5412,6 +6034,7 @@ impl Render for DesktopApp {
                     .child(
                         h_flex()
                             .flex_1()
+                            .min_w_0()
                             .min_h_0()
                             .items_stretch()
                             .child(content),

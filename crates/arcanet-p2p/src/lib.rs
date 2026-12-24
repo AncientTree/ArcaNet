@@ -364,13 +364,86 @@ fn stop_announce_chunk(kad: &mut kad::Behaviour<kad::store::MemoryStore>, chunk_
     kad.stop_providing(&key);
 }
 
-fn enqueue_vault_chunks(vault: &Vault, queue: &mut std::collections::VecDeque<String>) -> usize {
-    let Ok(ids) = vault.list_chunk_ids() else {
-        return 0;
-    };
-    let len = ids.len();
-    queue.extend(ids);
-    len
+fn is_chunk_filename(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Lazily walks vault bucket directories so provider announcements never load
+/// all chunk IDs into memory at once.
+struct VaultProviderFeed {
+    buckets: Vec<PathBuf>,
+    next_bucket: usize,
+    current: Option<fs::ReadDir>,
+}
+
+impl VaultProviderFeed {
+    fn new(vault: &Vault) -> Self {
+        let mut buckets = Vec::new();
+        if let Ok(rd) = fs::read_dir(vault.root()) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let valid = entry.file_name().to_str().is_some_and(|name| {
+                    name.len() == 2
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                });
+                if valid {
+                    buckets.push(path);
+                }
+            }
+        }
+        buckets.sort();
+        Self {
+            buckets,
+            next_bucket: 0,
+            current: None,
+        }
+    }
+
+    fn fill(&mut self, queue: &mut std::collections::VecDeque<String>, limit: usize) -> usize {
+        let mut added = 0usize;
+        while added < limit {
+            if self.current.is_none() {
+                let Some(path) = self.buckets.get(self.next_bucket) else {
+                    break;
+                };
+                self.next_bucket += 1;
+                self.current = fs::read_dir(path).ok();
+                if self.current.is_none() {
+                    continue;
+                }
+            }
+            let mut bucket_done = false;
+            while added < limit {
+                let Some(entry) = self.current.as_mut().and_then(|rd| rd.next()) else {
+                    bucket_done = true;
+                    break;
+                };
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if is_chunk_filename(name) {
+                    queue.push_back(name.to_string());
+                    added += 1;
+                }
+            }
+            if bucket_done {
+                self.current = None;
+            }
+        }
+        added
+    }
 }
 
 fn announce_manifest(kad: &mut kad::Behaviour<kad::store::MemoryStore>, lookup_key: &str) {
@@ -826,6 +899,9 @@ pub async fn run_relay_node(
             }
             SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
                 peer_addrs.remove(&peer_id);
+                if let Some(engine) = ledger_engine.as_mut() {
+                    engine.abort_inventory_upload(&peer_id.to_string());
+                }
                 info!("[Disconnected] Peer={} cause={:?}", peer_id, cause);
             }
             SwarmEvent::Behaviour(RelayBehaviourEvent::Identify(identify::Event::Received {
@@ -964,11 +1040,11 @@ pub async fn run_relay_node(
                                 Ok(plan) => {
                                     let _ = engine.save(&ledger_path);
                                     info!(
-                                        "[Ledger] 在线抽奖完成: eligible={} winners={} prize={} units",
+                                        "[Ledger] 在线奖励发放完成: eligible={} winners={} prize={} units",
                                         plan.eligible, plan.winners, plan.prize_per_winner_units
                                     );
                                 }
-                                Err(e) => warn!("[Ledger] 在线抽奖失败: {e}"),
+                                Err(e) => warn!("[Ledger] 在线奖励发放失败: {e}"),
                             }
                         }
                         let next_seed = SystemTime::now()
@@ -1063,68 +1139,175 @@ pub async fn run_relay_node(
     }
 }
 
-fn collect_ledger_inventory(
-    manifest_dir: &Path,
-    vault: &Vault,
-) -> Vec<arcanet_ledger::InventoryEntry> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let Ok(rd) = fs::read_dir(manifest_dir) else {
-        return out;
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(envelope) = ManifestEnvelope::from_json(&text) else {
-            continue;
-        };
-        for stripe in &envelope.core.stripes {
-            for chunk_id in stripe {
-                if out.len() >= 1024 {
-                    return out;
-                }
-                if !seen.insert(chunk_id.clone()) {
+/// Number of chunk ids per streaming inventory batch (256 KiB payload).
+const INVENTORY_BATCH_CHUNKS: usize = 8192;
+
+/// Lazily walks vault buckets and emits raw 32-byte chunk digests, so a large
+/// local library can be reported to the relay without loading all chunk ids
+/// into memory.
+struct VaultInventoryFeed {
+    buckets: Vec<PathBuf>,
+    next_bucket: usize,
+    current: Option<fs::ReadDir>,
+    exhausted: bool,
+}
+
+impl VaultInventoryFeed {
+    fn new(vault: &Vault) -> Self {
+        let mut buckets = Vec::new();
+        if let Ok(rd) = fs::read_dir(vault.root()) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
                     continue;
                 }
-                if vault.contains(chunk_id).unwrap_or(false) {
-                    out.push(arcanet_ledger::InventoryEntry {
-                        manifest_id: envelope.manifest_id.clone(),
-                        chunk_id: chunk_id.clone(),
-                        bytes: 0,
-                    });
+                let valid = entry.file_name().to_str().is_some_and(|name| {
+                    name.len() == 2
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                });
+                if valid {
+                    buckets.push(path);
                 }
             }
         }
+        buckets.sort();
+        let exhausted = buckets.is_empty();
+        Self {
+            buckets,
+            next_bucket: 0,
+            current: None,
+            exhausted,
+        }
     }
-    out
+
+    fn fill(&mut self, out: &mut Vec<u8>, limit: usize) -> usize {
+        let mut added = 0usize;
+        while added < limit {
+            if self.current.is_none() {
+                let Some(path) = self.buckets.get(self.next_bucket) else {
+                    self.exhausted = true;
+                    break;
+                };
+                self.next_bucket += 1;
+                self.current = fs::read_dir(path).ok();
+                if self.current.is_none() {
+                    continue;
+                }
+            }
+            let mut bucket_done = false;
+            while added < limit {
+                let Some(entry) = self.current.as_mut().and_then(|rd| rd.next()) else {
+                    bucket_done = true;
+                    break;
+                };
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if is_chunk_filename(name) {
+                    if let Some(bytes) = arcanet_ledger::decode_chunk_id_bytes(name) {
+                        out.extend_from_slice(&bytes);
+                        added += 1;
+                    }
+                }
+            }
+            if bucket_done {
+                self.current = None;
+            }
+        }
+        if added < limit {
+            self.exhausted = true;
+        }
+        added
+    }
 }
 
-fn collect_ledger_manifest_registrations(
+struct InventoryUpload {
+    sync_id: u64,
+    next_seq: u64,
+    feed: VaultInventoryFeed,
+    in_flight: Option<OutboundRequestId>,
+    awaiting_final: bool,
+    sent_chunks: u64,
+    sent_batches: u64,
+    started: Instant,
+    /// Vault (chunk_count, usage_bytes) snapshot when this scan started.
+    vault_stats: (usize, u64),
+}
+
+impl InventoryUpload {
+    fn new(vault: &Vault, vault_stats: (usize, u64)) -> Self {
+        let sync_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1)
+            | 1;
+        Self {
+            sync_id,
+            next_seq: 0,
+            feed: VaultInventoryFeed::new(vault),
+            in_flight: None,
+            awaiting_final: false,
+            sent_chunks: 0,
+            sent_batches: 0,
+            started: Instant::now(),
+            vault_stats,
+        }
+    }
+
+    fn build_batch(&mut self) -> (Vec<u8>, bool) {
+        let mut data = Vec::with_capacity(INVENTORY_BATCH_CHUNKS * 32);
+        let count = self.feed.fill(&mut data, INVENTORY_BATCH_CHUNKS);
+        self.sent_chunks += count as u64;
+        self.sent_batches += 1;
+        let done = self.feed.exhausted || count < INVENTORY_BATCH_CHUNKS;
+        (data, done)
+    }
+}
+
+fn send_ledger_manifest_registrations(
+    ledger: &mut LedgerBehaviour,
+    relay: PeerId,
     manifest_dir: &Path,
-) -> Vec<ledger_protocol::ManifestRegistration> {
-    let mut by_id: BTreeMap<String, ledger_protocol::ManifestRegistration> = BTreeMap::new();
+    seen_files: &mut HashSet<String>,
+    max_requests: usize,
+) -> usize {
+    if max_requests == 0 {
+        return 0;
+    }
     let Ok(rd) = fs::read_dir(manifest_dir) else {
-        return Vec::new();
+        return 0;
     };
+    let mut requests = 0usize;
+    let mut batch: Vec<ledger_protocol::ManifestRegistration> = Vec::new();
+    let mut chunk_total = 0usize;
     for entry in rd.flatten() {
+        if requests >= max_requests {
+            break;
+        }
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
+        let Some(file_key) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if seen_files.contains(&file_key) {
+            continue;
+        }
         let Ok(text) = fs::read_to_string(&path) else {
+            seen_files.insert(file_key);
             continue;
         };
         let Ok(envelope) = ManifestEnvelope::from_json(&text) else {
+            seen_files.insert(file_key);
             continue;
         };
-        if by_id.contains_key(&envelope.manifest_id) {
-            continue;
-        }
         let mut seen = HashSet::new();
         let mut chunks = Vec::new();
         for stripe in &envelope.core.stripes {
@@ -1141,39 +1324,11 @@ fn collect_ledger_manifest_registrations(
             }
         }
         if chunks.is_empty() || envelope.core.original_size == 0 {
+            seen_files.insert(file_key);
             continue;
         }
-        by_id.insert(
-            envelope.manifest_id.clone(),
-            ledger_protocol::ManifestRegistration {
-                manifest_id: envelope.manifest_id.clone(),
-                book_id: envelope.core.book_id.clone(),
-                md5: envelope.metadata.md5.unwrap_or_default(),
-                original_size: envelope.core.original_size,
-                chunks,
-            },
-        );
-    }
-    by_id.into_values().collect()
-}
-
-/// Send legal manifest registrations in bounded batches. Returns the number
-/// of request-response requests queued.
-fn send_ledger_manifest_registrations(
-    ledger: &mut LedgerBehaviour,
-    relay: PeerId,
-    manifest_dir: &Path,
-) -> usize {
-    let registrations = collect_ledger_manifest_registrations(manifest_dir);
-    if registrations.is_empty() {
-        return 0;
-    }
-    let mut requests = 0usize;
-    let mut batch: Vec<ledger_protocol::ManifestRegistration> = Vec::new();
-    let mut chunk_total = 0usize;
-    for reg in registrations {
-        let chunks = reg.chunks.len();
-        if !batch.is_empty() && (batch.len() >= 32 || chunk_total + chunks > 2048) {
+        let chunks_len = chunks.len();
+        if !batch.is_empty() && (batch.len() >= 32 || chunk_total + chunks_len > 2048) {
             let _ = ledger.send_request(
                 &relay,
                 LedgerRequest::RegisterManifests {
@@ -1182,11 +1337,22 @@ fn send_ledger_manifest_registrations(
             );
             requests += 1;
             chunk_total = 0;
+            if requests >= max_requests {
+                // Re-process this manifest on the next call.
+                break;
+            }
         }
-        chunk_total += chunks;
-        batch.push(reg);
+        seen_files.insert(file_key);
+        chunk_total += chunks_len;
+        batch.push(ledger_protocol::ManifestRegistration {
+            manifest_id: envelope.manifest_id,
+            book_id: envelope.core.book_id,
+            md5: envelope.metadata.md5.unwrap_or_default(),
+            original_size: envelope.core.original_size,
+            chunks,
+        });
     }
-    if !batch.is_empty() {
+    if requests < max_requests && !batch.is_empty() {
         let _ = ledger.send_request(
             &relay,
             LedgerRequest::RegisterManifests { manifests: batch },
@@ -1361,6 +1527,7 @@ fn handle_ledger_request(
                 balance_units: engine.ledger.balance(&peer_id),
                 online_minutes: engine.online_minutes_in_window(&peer_id, slot),
                 checkpoint_hash: engine.checkpoint_hash(),
+                faucet_claimed: engine.faucet_claimed.contains(&peer_id),
             }
         }
         LedgerRequest::QueryAccountOf { peer: target } => {
@@ -1377,6 +1544,7 @@ fn handle_ledger_request(
                 balance_units: engine.ledger.balance(&target),
                 online_minutes: engine.online_minutes_in_window(&target, slot),
                 checkpoint_hash: engine.checkpoint_hash(),
+                faucet_claimed: engine.faucet_claimed.contains(&target),
             }
         }
         LedgerRequest::QueryCheckpoint => LedgerResponse::Checkpoint {
@@ -1540,6 +1708,73 @@ fn handle_ledger_request(
                 proof_mode: "chunk".into(),
             }
         }
+        LedgerRequest::InventoryBatch {
+            sync_id,
+            seq,
+            data,
+            done,
+        } => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            let ack = match engine.submit_inventory_batch(&peer_id, sync_id, seq, &data, done) {
+                Ok(ack) => ack,
+                Err(e) => {
+                    return LedgerResponse::Error { message: e };
+                }
+            };
+            if !done {
+                return LedgerResponse::Ok {
+                    message: format!("inventory batch accepted: legal_chunks={}", ack.legal_chunks),
+                };
+            }
+            let count = engine.compact_inventory_chunk_count(&peer_id);
+            if count == 0 || ack.weight_bytes == 0 {
+                info!(
+                    "[Ledger] 分片库存同步完成 peer={} legal_chunks=0 weight_bytes=0",
+                    short_id(&peer_id)
+                );
+                return LedgerResponse::Ok {
+                    message: "inventory synced: chunks=0 weight=0".into(),
+                };
+            }
+            info!(
+                "[Ledger] 分片库存同步完成 peer={} legal_chunks={} weight_bytes={}",
+                short_id(&peer_id),
+                count,
+                ack.weight_bytes
+            );
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            let idx = (nonce as usize) % count;
+            let Some(chunk_bytes) = engine.compact_inventory_chunk_at(&peer_id, idx) else {
+                return LedgerResponse::Error {
+                    message: "inventory empty after verification".into(),
+                };
+            };
+            let chunk_id = arcanet_ledger::encode_chunk_id_hex(&chunk_bytes);
+            let challenge_id = blake3::hash(format!("{peer_id}|{chunk_id}|{nonce}").as_bytes())
+                .to_hex()
+                .to_string();
+            challenges.insert(
+                challenge_id.clone(),
+                PendingStorageChallenge {
+                    peer: peer_id,
+                    chunk_id: chunk_id.clone(),
+                    created: Instant::now(),
+                },
+            );
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                chunk_id,
+                nonce,
+                proof_mode: "chunk".into(),
+            }
+        }
         LedgerRequest::SubmitStorageProof {
             challenge_id,
             chunk_id,
@@ -1576,17 +1811,7 @@ fn handle_ledger_request(
             if let Err(e) = save(engine) {
                 return LedgerResponse::Error { message: e };
             }
-            let weight = engine
-                .inventories
-                .get(&peer_id)
-                .map(|entries| {
-                    arcanet_ledger::verify_storage_weight(
-                        &peer_id,
-                        entries,
-                        &engine.storage_registry,
-                    )
-                })
-                .unwrap_or(0);
+            let weight = engine.peer_storage_weight(&peer_id);
             LedgerResponse::StorageAccepted {
                 weight_bytes: weight,
                 valid_until_hour: valid_until,
@@ -3496,10 +3721,13 @@ fn drive_task(
                         })
                         .find(|id| swarm.is_connected(id));
                     if let Some(relay) = relay {
+                        let mut seen_files = HashSet::new();
                         let batches = send_ledger_manifest_registrations(
                             &mut swarm.behaviour_mut().ledger,
                             relay,
                             manifest_dir,
+                            &mut seen_files,
+                            1,
                         );
                         if batches > 0 {
                             info!("[Ledger] 上传完成，已发送 {} 批 Manifest 自动登记", batches);
@@ -4390,22 +4618,24 @@ fn drive_task(
                         .behaviour_mut()
                         .ledger
                         .send_request(&relay, LedgerRequest::RegisterNonCatalogBooks { book_ids });
+                    let mut seen_files = HashSet::new();
                     let batches = send_ledger_manifest_registrations(
                         &mut swarm.behaviour_mut().ledger,
                         relay,
                         manifest_dir,
+                        &mut seen_files,
+                        1,
                     );
                     if batches > 0 {
                         info!("[Ledger] 导入完成，已发送 {} 批 Manifest 自动登记", batches);
                     }
                 }
             }
-            let chunk_count = enqueue_vault_chunks(vault, obs.provider_queue);
             let manifest_count =
                 prepare_local_manifest_providers(manifest_dir, manifest_store, obs.provider_queue);
             info!(
-                "[Import] 已排队公告本地 {} 个分片与 {} 个加密 Manifest（供其他 peer 通过 MD5 下载）",
-                chunk_count, manifest_count
+                "[Import] 已排队公告本地 {} 个加密 Manifest，分片将由后台按需公告",
+                manifest_count
             );
             if share && !dry_run {
                 info!("[Import] 导入完成，开始 Rebalance 分发到网络");
@@ -4815,8 +5045,10 @@ pub async fn run_peer_node(
     let mut peer_addrs: HashMap<PeerId, Multiaddr> = HashMap::new();
     let mut pending_providers: std::collections::VecDeque<String> =
         std::collections::VecDeque::new();
+    let mut vault_provider_feed: Option<VaultProviderFeed> = None;
     let mut provider_queries: HashSet<kad::QueryId> = HashSet::new();
     let mut provider_tick = tokio::time::interval(Duration::from_millis(250));
+    let mut provider_backoff_until: Option<Instant> = None;
     let mut announced_existing = false;
     // Peers we have seen (directly, via Identify, or Kademlia) so they can be
     // re-dialed after idle/network disconnects without needing `dial_peer`.
@@ -4831,6 +5063,7 @@ pub async fn run_peer_node(
     let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
     let mut last_heartbeat_wall = SystemTime::now();
     let mut ledger_tick = tokio::time::interval(Duration::from_secs(15));
+    let mut inventory_tick = tokio::time::interval(Duration::from_millis(50));
     let mut ledger_cmd_tick = tokio::time::interval(Duration::from_millis(200));
     let (ledger_cmd_tx, ledger_cmd_rx) = std::sync::mpsc::channel::<LedgerCommand>();
     let _ = LEDGER_COMMAND_TX.set(Mutex::new(ledger_cmd_tx));
@@ -4842,8 +5075,12 @@ pub async fn run_peer_node(
     let ledger_client_enabled = std::env::var("ARCANET_LEDGER_ENABLED")
         .map(|value| value == "1")
         .unwrap_or(false);
-    let mut last_inventory_submit: Option<Instant> = None;
-    let mut last_manifest_submit: Option<Instant> = None;
+    let mut inventory_upload: Option<InventoryUpload> = None;
+    let mut last_synced_inventory: Option<(usize, u64)> = None;
+    let mut inventory_pending_since: Option<(usize, u64, Instant)> = None;
+    let mut inventory_retry_after: Option<Instant> = None;
+    let mut inventory_failures: u32 = 0;
+    let mut manifest_reg_seen: HashSet<String> = HashSet::new();
     let boot_ids: HashSet<PeerId> = bootstraps
         .iter()
         .filter_map(|addr| match addr.iter().last() {
@@ -4914,7 +5151,9 @@ pub async fn run_peer_node(
                             }
                         }
                         if !announced_existing && swarm.connected_peers().next().is_some() {
-                            let count = enqueue_vault_chunks(&vault, &mut pending_providers);
+                            let mut feed = VaultProviderFeed::new(&vault);
+                            let count = feed.fill(&mut pending_providers, 256);
+                            vault_provider_feed = Some(feed);
                             let manifest_count = prepare_local_manifest_providers(
                                 &manifest_dir,
                                 &manifest_store,
@@ -4923,7 +5162,7 @@ pub async fn run_peer_node(
                             announced_existing = true;
                             if count > 0 || manifest_count > 0 {
                                 info!(
-                                    "[Provider] 已排队公告本地 {} 个分片与 {} 个加密 Manifest（限速发布）",
+                                    "[Provider] 开始按需公告本地分片（首批 {} 个）与 {} 个加密 Manifest（限速发布）",
                                     count, manifest_count
                                 );
                             }
@@ -4932,6 +5171,16 @@ pub async fn run_peer_node(
                     SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
                         peer_addrs.remove(&peer_id);
                         peer_relayed.remove(&peer_id);
+                        if boot_ids.contains(&peer_id) {
+                            // Relay restarted or connection dropped: re-register
+                            // and resync inventory after reconnect.
+                            ledger_registered = false;
+                            inventory_upload = None;
+                            last_synced_inventory = None;
+                            inventory_pending_since = None;
+                            inventory_retry_after = None;
+                            inventory_failures = 0;
+                        }
                         info!("[Disconnected] Peer={} cause={:?}", peer_id, cause);
                     }
                     SwarmEvent::Behaviour(PeerBehaviourEvent::Identify(identify::Event::Received {
@@ -5200,6 +5449,50 @@ pub async fn run_peer_node(
                                     response,
                                 },
                         } => {
+                            if inventory_upload
+                                .as_ref()
+                                .is_some_and(|upload| upload.in_flight == Some(request_id))
+                            {
+                                let mut success_final = false;
+                                let mut abort = false;
+                                if let Some(upload) = inventory_upload.as_mut() {
+                                    upload.in_flight = None;
+                                    match &response {
+                                        LedgerResponse::Ok { .. }
+                                        | LedgerResponse::StorageChallenge { .. } => {
+                                            if upload.awaiting_final {
+                                                success_final = true;
+                                            }
+                                        }
+                                        _ => abort = true,
+                                    }
+                                }
+                                if success_final {
+                                    if let Some(upload) = inventory_upload.take() {
+                                        info!(
+                                            "[Ledger] 分片库存同步完成：chunks={} batches={} elapsed={:.1}s",
+                                            upload.sent_chunks,
+                                            upload.sent_batches,
+                                            upload.started.elapsed().as_secs_f64()
+                                        );
+                                        last_synced_inventory = Some(upload.vault_stats);
+                                    }
+                                    inventory_pending_since = None;
+                                    inventory_retry_after = None;
+                                    inventory_failures = 0;
+                                } else if abort {
+                                    if let Some(upload) = inventory_upload.take() {
+                                        warn!(
+                                            "[Ledger] 分片库存上传中止：chunks={} batches={} response={:?}",
+                                            upload.sent_chunks, upload.sent_batches, response
+                                        );
+                                    }
+                                    inventory_failures = inventory_failures.saturating_add(1);
+                                    let backoff = if inventory_failures >= 2 { 3600 } else { 10 };
+                                    inventory_retry_after =
+                                        Some(Instant::now() + Duration::from_secs(backoff));
+                                }
+                            }
                             if let Some(reply) = ledger_cmd_pending.remove(&request_id) {
                                 let _ = reply.send(response);
                             } else {
@@ -5256,6 +5549,21 @@ pub async fn run_peer_node(
                             error,
                         } => {
                             warn!("[Ledger] 出站请求失败 peer={} err={}", peer, error);
+                            if inventory_upload
+                                .as_ref()
+                                .is_some_and(|upload| upload.in_flight == Some(request_id))
+                            {
+                                if let Some(upload) = inventory_upload.take() {
+                                    warn!(
+                                        "[Ledger] 分片库存上传因请求失败中止：chunks={} batches={}",
+                                        upload.sent_chunks, upload.sent_batches
+                                    );
+                                }
+                                inventory_failures = inventory_failures.saturating_add(1);
+                                let backoff = if inventory_failures >= 2 { 3600 } else { 10 };
+                                inventory_retry_after =
+                                    Some(Instant::now() + Duration::from_secs(backoff));
+                            }
                             if let Some(PeerTaskState::Downloading(dl)) = task_state.as_mut() {
                                 if dl.ledger_open_request == Some(request_id) {
                                     dl.ledger_failure =
@@ -5275,7 +5583,13 @@ pub async fn run_peer_node(
                 // Keep queued announcements until at least one peer/relay is connected,
                 // otherwise start_providing has nobody to publish to (e.g. solo local import).
                 let connected = swarm.connected_peers().next().is_some();
-                let mut slots = if connected {
+                let backed_off = provider_backoff_until.is_some_and(|until| Instant::now() < until);
+                if connected && !backed_off && pending_providers.len() < 64 {
+                    if let Some(feed) = vault_provider_feed.as_mut() {
+                        feed.fill(&mut pending_providers, 64);
+                    }
+                }
+                let mut slots = if connected && !backed_off {
                     8usize.saturating_sub(provider_queries.len())
                 } else {
                     0
@@ -5294,7 +5608,14 @@ pub async fn run_peer_node(
                             slots -= 1;
                         }
                         Err(e) => {
-                            warn!("[Provider] 公告 {} 失败: {}", short_id(&key), e);
+                            warn!(
+                                "[Provider] 公告 {} 失败，暂停 60 秒: {}",
+                                short_id(&key),
+                                e
+                            );
+                            provider_backoff_until =
+                                Some(Instant::now() + Duration::from_secs(60));
+                            break;
                         }
                     }
                 }
@@ -5467,34 +5788,98 @@ pub async fn run_peer_node(
                                 .behaviour_mut()
                                 .ledger
                                 .send_request(&relay, LedgerRequest::Heartbeat);
-                            if last_inventory_submit
-                                .is_none_or(|last| last.elapsed() >= Duration::from_secs(3600))
-                            {
-                                let entries = collect_ledger_inventory(&manifest_dir, &vault);
-                                if !entries.is_empty() {
-                                    let _ = swarm.behaviour_mut().ledger.send_request(
-                                        &relay,
-                                        LedgerRequest::SubmitInventory { entries },
-                                    );
-                                }
-                                last_inventory_submit = Some(Instant::now());
-                            }
-                            if last_manifest_submit
-                                .is_none_or(|last| last.elapsed() >= Duration::from_secs(3600))
-                            {
-                                let batches = send_ledger_manifest_registrations(
-                                    &mut swarm.behaviour_mut().ledger,
-                                    relay,
-                                    &manifest_dir,
+                            let now = Instant::now();
+                            let retry_ready =
+                                inventory_retry_after.is_none_or(|until| now >= until);
+                            // Inventory is O(1) to check via Vault stats. Only
+                            // scan/upload when the vault changed (or after a
+                            // reconnect/relay restart), debounced until stable
+                            // and no import/upload task is running.
+                            if inventory_upload.is_none() && retry_ready {
+                                let current_stats = (
+                                    vault.chunk_count().unwrap_or(0),
+                                    vault.usage_bytes().unwrap_or(0),
                                 );
-                                if batches > 0 {
-                                    info!("[Ledger] 已发送 {} 批 Manifest 自动登记", batches);
+                                if last_synced_inventory == Some(current_stats) {
+                                    inventory_pending_since = None;
+                                } else if current_task.is_none() {
+                                    match inventory_pending_since {
+                                        Some((count, usage, since))
+                                            if (count, usage) == current_stats
+                                                && since.elapsed() >= Duration::from_secs(5) =>
+                                        {
+                                            inventory_pending_since = None;
+                                            inventory_upload = Some(InventoryUpload::new(
+                                                &vault,
+                                                current_stats,
+                                            ));
+                                            info!(
+                                                "[Ledger] 本地分片库存变化，开始流式重新上报（chunks={} bytes={}）",
+                                                current_stats.0, current_stats.1
+                                            );
+                                        }
+                                        Some((count, usage, _))
+                                            if (count, usage) == current_stats => {}
+                                        _ => {
+                                            inventory_pending_since =
+                                                Some((current_stats.0, current_stats.1, now));
+                                        }
+                                    }
                                 }
-                                last_manifest_submit = Some(Instant::now());
+                            }
+                            let batches = send_ledger_manifest_registrations(
+                                &mut swarm.behaviour_mut().ledger,
+                                relay,
+                                &manifest_dir,
+                                &mut manifest_reg_seen,
+                                4,
+                            );
+                            if batches > 0 {
+                                info!(
+                                    "[Ledger] 已发送 {} 批 Manifest 自动登记（累计 {} 个文件）",
+                                    batches,
+                                    manifest_reg_seen.len()
+                                );
                             }
                         }
                     } else {
                         ledger_registered = false;
+                    }
+                }
+            }
+            _ = inventory_tick.tick() => {
+                if ledger_client_enabled
+                    && inventory_upload
+                        .as_ref()
+                        .is_some_and(|upload| upload.in_flight.is_none())
+                {
+                    let relay = boot_ids
+                        .iter()
+                        .find(|id| **id != local_peer_id && swarm.is_connected(id))
+                        .copied();
+                    if let Some(relay) = relay {
+                        if let Some(upload) = inventory_upload.as_mut() {
+                            let (data, done) = upload.build_batch();
+                            let seq = upload.next_seq;
+                            upload.next_seq += 1;
+                            upload.awaiting_final = done;
+                            let request_id = swarm.behaviour_mut().ledger.send_request(
+                                &relay,
+                                LedgerRequest::InventoryBatch {
+                                    sync_id: upload.sync_id,
+                                    seq,
+                                    data,
+                                    done,
+                                },
+                            );
+                            upload.in_flight = Some(request_id);
+                            if seq % 20 == 0 || done {
+                                info!(
+                                    "[Ledger] 分片库存上传中：batch={} sent_chunks={} done={}",
+                                    seq, upload.sent_chunks, done
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -5673,19 +6058,119 @@ mod ledger_handler_tests {
                 registered,
                 balance_units,
                 online_minutes,
+                faucet_claimed,
                 ..
             } => {
                 assert!(registered);
                 assert_eq!(balance_units, arcanet_ledger::UNITS_PER_ARC);
                 assert!(online_minutes > 0);
+                assert!(faucet_claimed);
             }
             other => panic!("unexpected: {other:?}"),
         }
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::Faucet,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Error { .. }));
         let loaded = arcanet_ledger::LedgerEngine::load(&path).unwrap().unwrap();
         assert_eq!(
             loaded.ledger.balance(&peer.to_string()),
             arcanet_ledger::UNITS_PER_ARC
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_inventory_batches_report_full_weight_and_challenge() {
+        let peer = PeerId::from(Keypair::generate_ed25519().public());
+        let dir = std::env::temp_dir().join(format!(
+            "arcanet-ledger-stream-inventory-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 9).unwrap();
+        let mut challenges = HashMap::new();
+        let proof_data = b"streamed inventory chunk payload".to_vec();
+        let chunk_id = blake3::hash(&proof_data).to_hex().to_string();
+        let chunk_bytes = arcanet_ledger::decode_chunk_id_bytes(&chunk_id).unwrap();
+        let mut manifest = arcanet_ledger::LegalManifest::default();
+        manifest.chunks.insert(chunk_id.clone(), 262_144);
+        // Register after the account so the relay accepts inventory batches.
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::Register,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Ok { .. }));
+        engine.register_manifest("manifest-stream", manifest);
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&chunk_bytes);
+        payload.extend_from_slice(&[0xAB; 32]); // non-whitelisted chunk
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::InventoryBatch {
+                sync_id: 7,
+                seq: 0,
+                data: payload.clone(),
+                done: false,
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Ok { .. }));
+        // Duplicate the same chunk in the final batch: weight must not double.
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::InventoryBatch {
+                sync_id: 7,
+                seq: 1,
+                data: payload,
+                done: true,
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let (challenge_id, challenged_chunk) = match resp {
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                chunk_id,
+                ..
+            } => (challenge_id, chunk_id),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(challenged_chunk, chunk_id);
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SubmitStorageProof {
+                challenge_id,
+                chunk_id,
+                data: proof_data,
+                proof_mode: "chunk".into(),
+                subchunk_merkle: Vec::new(),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        match resp {
+            LedgerResponse::StorageAccepted { weight_bytes, .. } => {
+                assert_eq!(weight_bytes, 262_144);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let peer_id = peer.to_string();
+        assert_eq!(engine.compact_inventory_chunk_count(&peer_id), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -75,10 +76,41 @@ pub struct AccountHistoryEntry {
     pub balance_after_units: u64,
     #[serde(default)]
     pub detail: serde_json::Value,
+    /// Unix timestamp (seconds) when the entry was recorded by the relay.
+    #[serde(default)]
+    pub timestamp_unix: u64,
 }
 
 /// Keep the most recent N entries per account in the persisted ledger state.
 pub const ACCOUNT_HISTORY_LIMIT: usize = 2000;
+
+/// Maximum number of chunk ids accepted in one streaming inventory sync.
+const MAX_COMPACT_INVENTORY_CHUNKS: usize = 4_000_000;
+/// Maximum chunk ids in a single inventory batch request (512 KiB payload).
+pub const MAX_INVENTORY_BATCH_CHUNKS: usize = 16_384;
+
+/// Verified compact inventory for a peer: whitelisted chunk ids (raw 32-byte
+/// BLAKE3 digests) and their canonical total bytes.
+#[derive(Debug, Clone, Default)]
+pub struct VerifiedInventory {
+    pub chunks: Vec<([u8; 32], u64)>,
+    pub weight_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct InventoryUpload {
+    sync_id: u64,
+    next_seq: u64,
+    chunks: Vec<([u8; 32], u64)>,
+}
+
+/// Result of one compact inventory batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InventoryBatchAck {
+    pub done: bool,
+    pub legal_chunks: usize,
+    pub weight_bytes: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LedgerEngine {
@@ -87,10 +119,17 @@ pub struct LedgerEngine {
     pub genesis_hash: String,
     pub ledger: Ledger,
     pub accounts: BTreeMap<String, AccountInfo>,
+    #[serde(default)]
     pub faucet_claimed: BTreeSet<String>,
     pub catalog: Option<CatalogSnapshot>,
     pub storage_registry: StorageRegistry,
     pub inventories: BTreeMap<String, Vec<InventoryEntry>>,
+    /// Memory-only verified compact inventories. Peers resubmit after a relay
+    /// restart/reconnect, so this is never serialized into state.json.
+    #[serde(skip)]
+    pub compact_inventories: BTreeMap<String, VerifiedInventory>,
+    #[serde(skip)]
+    inventory_uploads: BTreeMap<String, InventoryUpload>,
     /// peer -> last hour whose storage proof passed (exclusive end hour).
     pub storage_valid_until_hour: BTreeMap<String, u64>,
     pub import_batches: BTreeMap<String, ImportBatch>,
@@ -128,6 +167,8 @@ impl LedgerEngine {
             catalog: None,
             storage_registry: StorageRegistry::default(),
             inventories: BTreeMap::new(),
+            compact_inventories: BTreeMap::new(),
+            inventory_uploads: BTreeMap::new(),
             storage_valid_until_hour: BTreeMap::new(),
             import_batches: BTreeMap::new(),
             demand: BTreeMap::new(),
@@ -191,12 +232,17 @@ impl LedgerEngine {
             return;
         }
         let balance_after_units = self.ledger.balance(account);
+        let timestamp_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
         let entries = self.account_history.entry(account.to_string()).or_default();
         entries.push(AccountHistoryEntry {
             kind: kind.to_string(),
             delta_units,
             balance_after_units,
             detail,
+            timestamp_unix,
         });
         if entries.len() > ACCOUNT_HISTORY_LIMIT {
             let drain = entries.len() - ACCOUNT_HISTORY_LIMIT;
@@ -505,7 +551,144 @@ impl LedgerEngine {
     }
 
     pub fn submit_inventory(&mut self, peer: &str, entries: Vec<InventoryEntry>) {
+        self.compact_inventories.remove(peer);
         self.inventories.insert(peer.to_string(), entries);
+    }
+
+    /// Append one streaming inventory batch. `data` is a concatenation of
+    /// 32-byte BLAKE3 chunk digests. Chunks not in any registered manifest are
+    /// ignored immediately; on the final batch the verified set replaces the
+    /// peer's previous compact inventory.
+    pub fn submit_inventory_batch(
+        &mut self,
+        peer: &str,
+        sync_id: u64,
+        seq: u64,
+        data: &[u8],
+        done: bool,
+    ) -> Result<InventoryBatchAck, String> {
+        if !data.len().is_multiple_of(32) {
+            return Err("inventory batch not aligned to 32-byte chunk ids".into());
+        }
+        let batch_chunks = data.len() / 32;
+        if batch_chunks > MAX_INVENTORY_BATCH_CHUNKS {
+            return Err("inventory batch too large".into());
+        }
+        let same_sync = self
+            .inventory_uploads
+            .get(peer)
+            .is_some_and(|upload| upload.sync_id == sync_id);
+        if !same_sync {
+            if seq != 0 {
+                return Err("inventory sync unknown; expected seq 0".into());
+            }
+            self.inventory_uploads.insert(
+                peer.to_string(),
+                InventoryUpload {
+                    sync_id,
+                    next_seq: 0,
+                    chunks: Vec::new(),
+                },
+            );
+        }
+        let upload = self
+            .inventory_uploads
+            .get_mut(peer)
+            .ok_or_else(|| "inventory upload state missing".to_string())?;
+        if upload.next_seq != seq {
+            return Err(format!(
+                "inventory sequence mismatch: expected {}, got {seq}",
+                upload.next_seq
+            ));
+        }
+        if upload.chunks.len() + batch_chunks > MAX_COMPACT_INVENTORY_CHUNKS {
+            return Err("inventory too large".into());
+        }
+        self.storage_registry.ensure_chunk_index();
+        let registry = &self.storage_registry;
+        let upload = self
+            .inventory_uploads
+            .get_mut(peer)
+            .ok_or_else(|| "inventory upload state missing".to_string())?;
+        for chunk in data.as_chunks::<32>().0 {
+            if let Some(bytes) = registry.chunk_bytes_for_digest(peer, chunk) {
+                upload.chunks.push((*chunk, bytes));
+            }
+        }
+        upload.next_seq = seq + 1;
+        let staged = upload.chunks.len();
+        if !done {
+            return Ok(InventoryBatchAck {
+                done: false,
+                legal_chunks: staged,
+                weight_bytes: 0,
+            });
+        }
+        let upload = self
+            .inventory_uploads
+            .remove(peer)
+            .ok_or_else(|| "inventory upload state missing".to_string())?;
+        let mut chunks = upload.chunks;
+        // Deduplicate by chunk id, keeping the largest canonical size if a
+        // chunk appears in more than one manifest.
+        chunks.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        chunks.dedup_by(|a, b| a.0 == b.0);
+        let weight_bytes = chunks
+            .iter()
+            .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        let legal_chunks = chunks.len();
+        self.compact_inventories.insert(
+            peer.to_string(),
+            VerifiedInventory {
+                chunks,
+                weight_bytes,
+            },
+        );
+        // New compact flow supersedes the legacy small inventory.
+        self.inventories.remove(peer);
+        if self.inventory_uploads.is_empty() {
+            self.storage_registry.release_chunk_index();
+        }
+        Ok(InventoryBatchAck {
+            done: true,
+            legal_chunks,
+            weight_bytes,
+        })
+    }
+
+    /// Whitelisted inventory weight for a peer, preferring the compact flow.
+    pub fn peer_storage_weight(&self, peer: &str) -> u64 {
+        if let Some(inventory) = self.compact_inventories.get(peer) {
+            return inventory.weight_bytes;
+        }
+        self.inventories
+            .get(peer)
+            .map(|entries| verify_storage_weight(peer, entries, &self.storage_registry))
+            .unwrap_or(0)
+    }
+
+    pub fn compact_inventory_chunk_count(&self, peer: &str) -> usize {
+        self.compact_inventories
+            .get(peer)
+            .map(|inventory| inventory.chunks.len())
+            .unwrap_or(0)
+    }
+
+    pub fn compact_inventory_chunk_at(&self, peer: &str, index: usize) -> Option<[u8; 32]> {
+        self.compact_inventories
+            .get(peer)?
+            .chunks
+            .get(index)
+            .map(|(chunk_id, _)| *chunk_id)
+    }
+
+    /// Drop an incomplete streaming upload (e.g. peer disconnected).
+    pub fn abort_inventory_upload(&mut self, peer: &str) {
+        if self.inventory_uploads.remove(peer).is_some()
+            && self.inventory_uploads.is_empty()
+        {
+            self.storage_registry.release_chunk_index();
+        }
     }
 
     /// Record result of the periodic storage challenge. `valid_until_hour` is
@@ -537,10 +720,14 @@ impl LedgerEngine {
             {
                 continue;
             }
-            let Some(inventory) = self.inventories.get(peer) else {
-                continue;
+            let bytes = if let Some(inventory) = self.compact_inventories.get(peer) {
+                inventory.weight_bytes
+            } else {
+                let Some(inventory) = self.inventories.get(peer) else {
+                    continue;
+                };
+                verify_storage_weight(peer, inventory, &self.storage_registry)
             };
-            let bytes = verify_storage_weight(peer, inventory, &self.storage_registry);
             if bytes > 0 {
                 out.push((peer.clone(), bytes));
             }

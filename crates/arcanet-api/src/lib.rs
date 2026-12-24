@@ -618,6 +618,7 @@ async fn ledger_call(
             balance_units,
             online_minutes,
             checkpoint_hash,
+            faucet_claimed,
         } => Json(json!({
             "ok": true,
             "registered": registered,
@@ -625,6 +626,7 @@ async fn ledger_call(
             "balance_units": balance_units,
             "online_minutes": online_minutes,
             "checkpoint_hash": checkpoint_hash,
+            "faucet_claimed": faucet_claimed,
         }))
         .into_response(),
         arcanet_p2p::ledger_protocol::LedgerResponse::Checkpoint {
