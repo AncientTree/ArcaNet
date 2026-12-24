@@ -1028,6 +1028,14 @@ struct LedgerCheckpointView {
 }
 
 #[derive(Clone, Default)]
+struct LedgerHistoryEntryView {
+    kind: String,
+    delta_units: i64,
+    balance_after_units: u64,
+    detail: String,
+}
+
+#[derive(Clone, Default)]
 struct LedgerView {
     loading: bool,
     loaded: bool,
@@ -1035,6 +1043,10 @@ struct LedgerView {
     notice: Option<String>,
     account: Option<LedgerAccountView>,
     checkpoint: Option<LedgerCheckpointView>,
+    history_loading: bool,
+    history_loaded: bool,
+    history_error: Option<String>,
+    history_entries: Vec<LedgerHistoryEntryView>,
 }
 
 /// Format integer ledger units (1 ARC = 100,000,000 units) without floats.
@@ -1082,6 +1094,31 @@ fn parse_arc_amount(input: &str) -> Result<u64, String> {
         .checked_mul(UNITS_PER_ARC)
         .and_then(|units| units.checked_add(frac_units))
         .ok_or_else(|| "金额过大".to_string())
+}
+
+fn format_signed_arc_units(delta: i64) -> String {
+    if delta == 0 {
+        return "0 ARC".to_string();
+    }
+    let abs = delta.unsigned_abs();
+    if delta < 0 {
+        format!("-{}", format_arc_units(abs))
+    } else {
+        format!("+{}", format_arc_units(abs))
+    }
+}
+
+fn format_history_detail(detail: &serde_json::Value) -> String {
+    let Some(map) = detail.as_object() else {
+        return String::new();
+    };
+    map.iter()
+        .map(|(key, value)| match value {
+            serde_json::Value::String(text) => format!("{key}={text}"),
+            other => format!("{key}={other}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn peer_id_display_parts(id: &str) -> (String, String) {
@@ -2324,6 +2361,81 @@ impl DesktopApp {
                     Err(message) => {
                         app.ledger.error = Some(message.clone());
                         app.append_log(&format!("[Ledger] Faucet 失败：{message}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_ledger_history(&mut self, cx: &mut Context<Self>) {
+        if self.ledger.history_loading {
+            return;
+        }
+        let addr = self.api_addr.clone();
+        self.ledger.history_loading = true;
+        self.ledger.history_error = None;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            http_call(&addr, "GET", "/api/v1/ledger/history?limit=200", None)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.ledger.history_loading = false;
+                app.ledger.history_loaded = true;
+                match result {
+                    Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
+                        Ok(value) if value.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                            let entries = value
+                                .get("entries")
+                                .and_then(|v| v.as_array())
+                                .map(|rows| {
+                                    rows.iter()
+                                        .map(|row| LedgerHistoryEntryView {
+                                            kind: row
+                                                .get("kind")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("unknown")
+                                                .to_string(),
+                                            delta_units: row
+                                                .get("delta_units")
+                                                .and_then(|v| v.as_i64())
+                                                .unwrap_or(0),
+                                            balance_after_units: row
+                                                .get("balance_after_units")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0),
+                                            detail: row
+                                                .get("detail")
+                                                .map(format_history_detail)
+                                                .unwrap_or_default(),
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            app.ledger.history_entries = entries;
+                            app.ledger.history_error = None;
+                        }
+                        Ok(value) => {
+                            app.ledger.history_entries.clear();
+                            app.ledger.history_error = Some(
+                                value
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("账本历史查询失败")
+                                    .to_string(),
+                            );
+                        }
+                        Err(e) => {
+                            app.ledger.history_entries.clear();
+                            app.ledger.history_error = Some(format!("解析历史响应失败: {e}"));
+                        }
+                    },
+                    Err(e) => {
+                        app.ledger.history_entries.clear();
+                        app.ledger.history_error = Some(e);
                     }
                 }
                 cx.notify();
@@ -4155,8 +4267,107 @@ impl DesktopApp {
         let notice = self.ledger.notice.clone();
         let account = self.ledger.account.clone();
         let checkpoint = self.ledger.checkpoint.clone();
+        let history_loading = self.ledger.history_loading;
+        let history_loaded = self.ledger.history_loaded;
+        let history_error = self.ledger.history_error.clone();
+        let history_entries = self.ledger.history_entries.clone();
         let can_faucet = account.as_ref().is_some_and(|a| a.registered) && !loading;
         let has_account = account.is_some();
+        let history_card = if history_loaded || history_loading || history_error.is_some() {
+            let rows: Vec<AnyElement> = history_entries
+                .iter()
+                .rev()
+                .map(|entry| {
+                    let amount_color = if entry.delta_units >= 0 {
+                        success
+                    } else {
+                        danger
+                    };
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .py(px(3.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_start()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div().text_xs().font_medium().child(entry.kind.clone()),
+                                        )
+                                        .when(!entry.detail.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .truncate()
+                                                    .child(entry.detail.clone()),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    v_flex()
+                                        .w(px(170.))
+                                        .items_end()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(amount_color)
+                                                .child(format_signed_arc_units(entry.delta_units)),
+                                        )
+                                        .child(div().text_xs().text_color(muted).child(format!(
+                                            "余额 {}",
+                                            format_arc_units(entry.balance_after_units)
+                                        ))),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            let mut card = v_flex()
+                .w_full()
+                .p_3()
+                .gap_2()
+                .rounded(radius)
+                .border_1()
+                .border_color(border)
+                .bg(cx.theme().background)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_sm().font_semibold().child("账户变动历史"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("{} 条记录", history_entries.len())),
+                        ),
+                );
+            if let Some(err) = history_error {
+                card = card.child(div().text_xs().text_color(danger).child(err));
+            } else if history_loading && history_entries.is_empty() {
+                card = card.child(div().text_xs().text_color(muted).child("正在加载账户历史…"));
+            } else if history_entries.is_empty() {
+                card = card.child(div().text_xs().text_color(muted).child("暂无账户变动记录"));
+            } else {
+                card = card.child(
+                    v_flex()
+                        .id("ledger-history-list")
+                        .w_full()
+                        .max_h(px(240.))
+                        .overflow_y_scrollbar()
+                        .children(rows),
+                );
+            }
+            Some(card.into_any_element())
+        } else {
+            None
+        };
         let checkpoint_card = checkpoint.map(|checkpoint| {
             let signature_ok = checkpoint.signature_verified;
             let signature_text = if signature_ok {
@@ -4246,6 +4457,17 @@ impl DesktopApp {
                                 "领取测试 Faucet",
                                 !can_faucet,
                                 cx.listener(|this, _, _, cx| this.request_ledger_faucet(cx)),
+                            ))
+                            .child(secondary_button(
+                                cx.theme(),
+                                "ledger-history",
+                                if history_loading {
+                                    "加载历史…"
+                                } else {
+                                    "查看变动历史"
+                                },
+                                loading || history_loading,
+                                cx.listener(|this, _, _, cx| this.request_ledger_history(cx)),
                             )),
                     ),
             );
@@ -4429,6 +4651,9 @@ impl DesktopApp {
             );
         }
         if let Some(card) = checkpoint_card {
+            root = root.child(card);
+        }
+        if let Some(card) = history_card {
             root = root.child(card);
         }
         root.into_any_element()

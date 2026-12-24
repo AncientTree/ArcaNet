@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use arcanet_ledger::{BuyerChunkAck, InventoryEntry, SettlementOutcome};
+use arcanet_ledger::{AccountHistoryEntry, BuyerChunkAck, InventoryEntry, SettlementOutcome};
 use libp2p::{
     request_response::{self, ProtocolSupport},
     StreamProtocol,
@@ -31,6 +31,18 @@ pub fn checkpoint_payload(network_id: &str, genesis_hash: &str, seq: u64, hash: 
     format!("arcanet/ledger-checkpoint/v1|{network_id}|{genesis_hash}|{seq}|{hash}").into_bytes()
 }
 
+/// Auto-registration payload for a legal book manifest. Chunk sizes are not
+/// trusted from the client; the relay derives them from `original_size`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestRegistration {
+    pub manifest_id: String,
+    pub book_id: String,
+    #[serde(default)]
+    pub md5: String,
+    pub original_size: u64,
+    pub chunks: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LedgerRequest {
     /// Register the requesting libp2p peer identity (peer id is authenticated
@@ -46,6 +58,18 @@ pub enum LedgerRequest {
         peer: String,
     },
     QueryCheckpoint,
+    /// Query per-account balance history (own account unless `peer` is set).
+    QueryHistory {
+        #[serde(default)]
+        peer: Option<String>,
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Register legal manifests learned from normal import/upload flows so
+    /// storage rewards no longer require a manually exported whitelist file.
+    RegisterManifests {
+        manifests: Vec<ManifestRegistration>,
+    },
     /// Submit the peer's claimed held chunks; relay whitelists them and issues
     /// a random one-chunk storage challenge.
     SubmitInventory {
@@ -161,6 +185,10 @@ pub enum LedgerResponse {
         net_units: u64,
         tax_burned_units: u64,
         balance_units: u64,
+    },
+    History {
+        peer: String,
+        entries: Vec<AccountHistoryEntry>,
     },
     Error {
         message: String,

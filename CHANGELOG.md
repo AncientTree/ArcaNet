@@ -2,6 +2,21 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.8-alpha] - 2026-12-24
+
+### Added
+
+- 新增 Arca Credit（ARC）测试网账本系统：整数账本、在线抽奖、存储奖励、下载托管结算、导入双轨奖励与 150 期 vesting/抽查/销毁状态机
+- relay 账本协议 `/arcanet/ledger/0.1.0`、持久化 `ledger/state.json`、签名检查点、测试网重置与 Faucet
+- 下载托管流程：`BuyerChunkAck` Ed25519 验签、超时自动结算、按字节比例分配提供者奖励与随机奖励
+- 转账系统：可配置税率、冷却时间、每日限额、账户年龄限制与关联账户判定
+- 合法 Manifest 自动登记：Peer 自动上报本地 Manifest，relay 校验后自动计入存储奖励白名单
+- 账户变动历史：记录 Faucet、抽奖、存储、下载、导入、转账等余额变化，并提供 `/api/v1/ledger/history` 与桌面端“查看变动历史”
+- relay 模式启动本地 API，支持按 PeerId 查询账户余额与检查点
+- 桌面端新增 Arca Credit 页面：余额、在线分钟、检查点签名校验、Faucet、转账与账户变动历史
+- 新增 `ledger` CLI 子命令：`account`、`faucet`、`checkpoint`、`history`、`transfer`、`reset`、`build-catalog`、`export-manifests`
+- 桌面端首次启动自动在缺少 `[ledger]` 段时追加 `enabled = true`，不覆盖已有配置；支持可配置在线抽奖间隔 `online_interval_min_secs/max_secs`
+
 ## [0.3.7-alpha] - 2026-12-23
 
 ### Fixed

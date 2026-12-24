@@ -20,7 +20,10 @@ pub use download::{
     settle_download_success, settle_download_timeout, BuyerChunkAck, DownloadEscrow,
     SettlementOutcome,
 };
-pub use engine::{AccountInfo, DownloadState, EventRecord, LedgerEngine, TransferReceipt};
+pub use engine::{
+    AccountHistoryEntry, AccountInfo, DownloadState, EventRecord, LedgerEngine, TransferReceipt,
+    ACCOUNT_HISTORY_LIMIT,
+};
 pub use ledger::{Ledger, LedgerError};
 pub use lottery::{
     next_online_interval_secs, online_winners_count, plan_online_epoch, plan_storage_epoch,

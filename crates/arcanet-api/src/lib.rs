@@ -665,6 +665,12 @@ async fn ledger_call(
             "balance_units": balance_units,
         }))
         .into_response(),
+        arcanet_p2p::ledger_protocol::LedgerResponse::History { peer, entries } => Json(json!({
+            "ok": true,
+            "peer": peer,
+            "entries": entries,
+        }))
+        .into_response(),
         arcanet_p2p::ledger_protocol::LedgerResponse::Error { message } => (
             StatusCode::BAD_REQUEST,
             Json(json!({"ok": false, "error": message})),
@@ -702,6 +708,25 @@ async fn ledger_reset() -> axum::response::Response {
     ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::ResetTestnet).await
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct LedgerHistoryQuery {
+    #[serde(default)]
+    peer: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+async fn ledger_history(Query(query): Query<LedgerHistoryQuery>) -> axum::response::Response {
+    ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::QueryHistory {
+        peer: query
+            .peer
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty()),
+        limit: query.limit.unwrap_or(100),
+    })
+    .await
+}
+
 #[derive(serde::Deserialize)]
 struct LedgerTransferBody {
     to: String,
@@ -735,6 +760,7 @@ pub fn router_with_control(config_path: PathBuf, control: Option<DaemonControl>)
         .route("/api/v1/ledger/account", get(ledger_account))
         .route("/api/v1/ledger/faucet", post(ledger_faucet))
         .route("/api/v1/ledger/checkpoint", get(ledger_checkpoint))
+        .route("/api/v1/ledger/history", get(ledger_history))
         .route("/api/v1/ledger/reset", post(ledger_reset))
         .route("/api/v1/ledger/transfer", post(ledger_transfer))
         .with_state(state)

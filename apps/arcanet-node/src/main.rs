@@ -229,6 +229,15 @@ enum LedgerAction {
     Faucet,
     /// 查询当前账本检查点
     Checkpoint,
+    /// 查看账户余额变动历史
+    History {
+        /// 可选：查询指定 PeerId 的历史
+        #[arg(long)]
+        peer: Option<String>,
+        /// 最多返回多少条
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
     /// 重置测试网账本（新 genesis；仅 relay 节点可执行，不影响书库）
     Reset,
     /// 向其他已注册账户转账 ARC（金额以 ARC 计价，最多 8 位小数）
@@ -908,6 +917,16 @@ async fn handle_ledger_command(config_arg: Option<&Path>, args: LedgerArgs) -> R
                 "{}",
                 api_call(&addr, "GET", "/api/v1/ledger/checkpoint", "").await?
             );
+        }
+        LedgerAction::History { peer, limit } => {
+            let addr = api_connect_addr(&config.api.bind);
+            let path = match peer.map(|p| p.trim().to_string()) {
+                Some(p) if !p.is_empty() => {
+                    format!("/api/v1/ledger/history?peer={p}&limit={limit}")
+                }
+                _ => format!("/api/v1/ledger/history?limit={limit}"),
+            };
+            println!("{}", api_call(&addr, "GET", &path, "").await?);
         }
         LedgerAction::Reset => {
             let addr = api_connect_addr(&config.api.bind);

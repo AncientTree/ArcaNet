@@ -94,6 +94,10 @@ fn storage_engine_counts_only_online_whitelisted_peers() {
     assert!(plan.pool_units > 0);
     assert!(engine.ledger.balance("peer-a") > 0);
     assert_eq!(engine.ledger.balance("peer-b"), 0);
+    assert!(engine
+        .account_history("peer-a", 10)
+        .iter()
+        .any(|entry| entry.kind == "storage_reward" && entry.delta_units > 0));
     // Short online window excludes peer-a; failed challenge excludes it too.
     engine.record_storage_challenge("peer-a", 5, false);
     assert!(engine.eligible_storage_weights(11, 4).is_empty());
@@ -159,6 +163,78 @@ fn catalog_and_non_catalog_import_flows_deduplicate_and_vest() {
         )
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn account_history_tracks_every_balance_source_and_matches_balances() {
+    let mut engine = LedgerEngine::new(ArcParams::testnet(), 40).unwrap();
+    for peer in ["alice", "bob", "relay"] {
+        engine.register_account(peer, peer == "relay", 0);
+    }
+    engine.faucet("alice", UNITS_PER_ARC).unwrap();
+    engine.faucet("bob", UNITS_PER_ARC).unwrap();
+    for slot in 0..=1 {
+        engine.heartbeat("alice", slot);
+        engine.heartbeat("bob", slot);
+        engine.heartbeat("relay", slot);
+    }
+    let eligible = engine.online_eligible(1);
+    let plan = engine.run_online_reward(&eligible, 9, 300_000_000).unwrap();
+    let winner = eligible[plan.winner_indices[0]].clone();
+    assert_eq!(plan.prize_per_winner_units, 1_875_000);
+    assert!(engine.account_history(&winner, 10).iter().any(|entry| {
+        entry.kind == "online_lottery" && entry.delta_units == plan.prize_per_winner_units as i64
+    }));
+
+    engine.transfer("alice", "bob", 10_000_000, 10).unwrap();
+    assert_eq!(engine.account_history("alice", 1)[0].kind, "transfer_out");
+    assert_eq!(
+        engine.account_history("alice", 1)[0].delta_units,
+        -10_000_000
+    );
+    assert_eq!(engine.account_history("bob", 1)[0].kind, "transfer_in");
+    assert_eq!(engine.account_history("bob", 1)[0].delta_units, 9_000_000);
+
+    engine
+        .open_download("dl-hist", "bob", 1000, None, 1)
+        .unwrap();
+    assert_eq!(engine.account_history("bob", 1)[0].kind, "download_escrow");
+    assert_eq!(
+        engine.account_history("bob", 1)[0].delta_units,
+        -(UNITS_PER_ARC as i64)
+    );
+    engine
+        .submit_buyer_ack(ack("dl-hist", "bob", "c1", "alice", 100))
+        .unwrap();
+    engine
+        .settle_download(
+            "dl-hist",
+            &["bob".to_string(), "alice".to_string()],
+            &["relay".to_string()],
+            7,
+        )
+        .unwrap();
+    assert!(engine
+        .account_history("alice", 20)
+        .iter()
+        .any(|entry| { entry.kind == "download_provider" && entry.delta_units == 50_000_000 }));
+    assert!(engine
+        .account_history("alice", 20)
+        .iter()
+        .any(|entry| { entry.kind == "download_random_peer" && entry.delta_units == 15_000_000 }));
+    assert!(engine
+        .account_history("relay", 20)
+        .iter()
+        .any(|entry| { entry.kind == "download_random_relay" && entry.delta_units == 5_000_000 }));
+    for account in ["alice", "bob", "relay"] {
+        let sum: i128 = engine
+            .account_history(account, 1000)
+            .iter()
+            .map(|entry| entry.delta_units as i128)
+            .sum();
+        assert_eq!(sum as i64, engine.ledger.balance(account) as i64);
+    }
+    assert!(engine.ledger.is_conserved());
 }
 
 #[test]

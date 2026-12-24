@@ -16,6 +16,22 @@ pub struct StorageRegistry {
     manifests: BTreeMap<String, LegalManifest>,
 }
 
+impl LegalManifest {
+    /// Bytes credited to `peer` for `chunk_id`.
+    ///
+    /// An empty `allowed_holders` list means no static holder restriction:
+    /// any peer that stores the chunk and passes the random proof challenge
+    /// counts. Non-empty lists remain supported for explicitly restricted
+    /// testnet placement.
+    pub fn chunk_bytes_for(&self, chunk_id: &str, peer: &str) -> Option<u64> {
+        let bytes = *self.chunks.get(chunk_id)?;
+        match self.allowed_holders.get(chunk_id) {
+            Some(holders) if !holders.is_empty() && !holders.iter().any(|h| h == peer) => None,
+            _ => Some(bytes),
+        }
+    }
+}
+
 impl StorageRegistry {
     pub fn register_manifest(&mut self, manifest_id: impl Into<String>, manifest: LegalManifest) {
         self.manifests.insert(manifest_id.into(), manifest);
@@ -52,15 +68,8 @@ pub fn verify_storage_weight(
         let Some(manifest) = registry.manifest(&entry.manifest_id) else {
             continue;
         };
-        let Some(canonical_bytes) = manifest.chunks.get(&entry.chunk_id) else {
-            continue;
-        };
-        let allowed = manifest
-            .allowed_holders
-            .get(&entry.chunk_id)
-            .is_some_and(|holders| holders.iter().any(|h| h == peer));
-        if allowed {
-            total = total.saturating_add(*canonical_bytes);
+        if let Some(canonical_bytes) = manifest.chunk_bytes_for(&entry.chunk_id, peer) {
+            total = total.saturating_add(canonical_bytes);
         }
         let _ = entry.bytes;
     }

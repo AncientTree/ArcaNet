@@ -66,6 +66,20 @@ pub struct EventRecord {
     pub hash: String,
 }
 
+/// One balance-changing entry in an account's history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountHistoryEntry {
+    pub kind: String,
+    /// Positive for credits/rewards, negative for escrow/transfers.
+    pub delta_units: i64,
+    pub balance_after_units: u64,
+    #[serde(default)]
+    pub detail: serde_json::Value,
+}
+
+/// Keep the most recent N entries per account in the persisted ledger state.
+pub const ACCOUNT_HISTORY_LIMIT: usize = 2000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LedgerEngine {
     pub params: ArcParams,
@@ -89,6 +103,9 @@ pub struct LedgerEngine {
     /// Unordered account pairs that have ever transferred to each other.
     #[serde(default)]
     pub transfer_links: BTreeSet<(String, String)>,
+    /// Per-account balance change history (bounded per account).
+    #[serde(default)]
+    pub account_history: BTreeMap<String, Vec<AccountHistoryEntry>>,
     pub events: Vec<EventRecord>,
 }
 
@@ -120,6 +137,7 @@ impl LedgerEngine {
             storage_carry_units: 0,
             burned_unissued_units: 0,
             transfer_links: BTreeSet::new(),
+            account_history: BTreeMap::new(),
             events: Vec::new(),
         })
     }
@@ -160,6 +178,80 @@ impl LedgerEngine {
         self.ledger
             .burned()
             .saturating_add(self.burned_unissued_units)
+    }
+
+    fn push_history(
+        &mut self,
+        account: &str,
+        kind: &str,
+        delta_units: i64,
+        detail: serde_json::Value,
+    ) {
+        if delta_units == 0 {
+            return;
+        }
+        let balance_after_units = self.ledger.balance(account);
+        let entries = self.account_history.entry(account.to_string()).or_default();
+        entries.push(AccountHistoryEntry {
+            kind: kind.to_string(),
+            delta_units,
+            balance_after_units,
+            detail,
+        });
+        if entries.len() > ACCOUNT_HISTORY_LIMIT {
+            let drain = entries.len() - ACCOUNT_HISTORY_LIMIT;
+            entries.drain(..drain);
+        }
+    }
+
+    pub fn account_history(&self, peer: &str, limit: usize) -> Vec<AccountHistoryEntry> {
+        let Some(entries) = self.account_history.get(peer) else {
+            return Vec::new();
+        };
+        let take = limit.max(1);
+        let start = entries.len().saturating_sub(take);
+        entries[start..].to_vec()
+    }
+
+    fn record_settlement_history(
+        &mut self,
+        download_id: &str,
+        buyer: &str,
+        outcome: &SettlementOutcome,
+        timeout: bool,
+    ) {
+        for (provider, units) in &outcome.provider_payouts {
+            self.push_history(
+                provider,
+                "download_provider",
+                *units as i64,
+                serde_json::json!({"download": download_id, "timeout": timeout}),
+            );
+        }
+        if let Some((peer, units)) = &outcome.random_peer {
+            self.push_history(
+                peer,
+                "download_random_peer",
+                *units as i64,
+                serde_json::json!({"download": download_id}),
+            );
+        }
+        if let Some((relay, units)) = &outcome.random_relay {
+            self.push_history(
+                relay,
+                "download_random_relay",
+                *units as i64,
+                serde_json::json!({"download": download_id}),
+            );
+        }
+        if outcome.refund_units > 0 {
+            self.push_history(
+                buyer,
+                "download_refund",
+                outcome.refund_units as i64,
+                serde_json::json!({"download": download_id, "timeout": timeout}),
+            );
+        }
     }
 
     pub fn register_account(&mut self, peer: &str, is_relay: bool, slot: u64) {
@@ -226,6 +318,18 @@ impl LedgerEngine {
         self.ledger
             .transfer_with_burn(from, to, net, tax)
             .map_err(|e| e.to_string())?;
+        self.push_history(
+            from,
+            "transfer_out",
+            -(amount_units.min(i64::MAX as u64) as i64),
+            serde_json::json!({"to": to, "net": net, "tax": tax}),
+        );
+        self.push_history(
+            to,
+            "transfer_in",
+            net.min(i64::MAX as u64) as i64,
+            serde_json::json!({"from": from, "tax": tax}),
+        );
         if let Some(account) = self.accounts.get_mut(from) {
             account.last_transfer_slot = Some(now_slot);
             account.transfer_day = day;
@@ -278,6 +382,12 @@ impl LedgerEngine {
         self.ledger
             .mint(peer, amount)
             .map_err(|e: LedgerError| e.to_string())?;
+        self.push_history(
+            peer,
+            "faucet",
+            amount.min(i64::MAX as u64) as i64,
+            serde_json::json!({}),
+        );
         self.append_event(
             "faucet",
             serde_json::json!({"peer": peer, "amount": amount}),
@@ -344,13 +454,27 @@ impl LedgerEngine {
             self.online_carry_units,
             raw_daily_total_units,
         );
+        let mut winner_peers = Vec::new();
         for idx in &plan.winner_indices {
             let Some(peer) = eligible.get(*idx) else {
                 continue;
             };
-            self.ledger
-                .mint(peer, plan.prize_per_winner_units)
-                .map_err(|e| e.to_string())?;
+            if plan.prize_per_winner_units > 0 {
+                self.ledger
+                    .mint(peer, plan.prize_per_winner_units)
+                    .map_err(|e| e.to_string())?;
+                self.push_history(
+                    peer,
+                    "online_lottery",
+                    plan.prize_per_winner_units.min(i64::MAX as u64) as i64,
+                    serde_json::json!({
+                        "seed": seed,
+                        "eligible": plan.eligible,
+                        "winners": plan.winners,
+                    }),
+                );
+            }
+            winner_peers.push(peer.clone());
         }
         self.online_carry_units = plan.carry_units;
         self.append_event(
@@ -358,6 +482,8 @@ impl LedgerEngine {
             serde_json::json!({
                 "eligible": plan.eligible,
                 "winners": plan.winners,
+                "winner_peers": winner_peers,
+                "prize": plan.prize_per_winner_units,
                 "paid": plan.paid_units,
                 "carry": plan.carry_units,
             }),
@@ -438,9 +564,17 @@ impl LedgerEngine {
             self.storage_carry_units,
             raw_daily_total_units,
         );
+        let mut payout_map = BTreeMap::new();
         for (idx, units) in &plan.payouts {
             if let Some((peer, _)) = eligible.get(*idx) {
                 self.ledger.mint(peer, *units).map_err(|e| e.to_string())?;
+                self.push_history(
+                    peer,
+                    "storage_reward",
+                    (*units).min(i64::MAX as u64) as i64,
+                    serde_json::json!({"hour": now_hour, "atoms": plan.atoms}),
+                );
+                payout_map.insert(peer.clone(), *units);
             }
         }
         self.storage_carry_units = plan.carry_units;
@@ -451,6 +585,7 @@ impl LedgerEngine {
                 "atoms": plan.atoms,
                 "pool": plan.pool_units,
                 "carry": plan.carry_units,
+                "payouts": payout_map,
             }),
         );
         Ok(plan)
@@ -496,6 +631,12 @@ impl LedgerEngine {
             self.ledger
                 .mint(importer, grant.immediate_units)
                 .map_err(|e| e.to_string())?;
+            self.push_history(
+                importer,
+                "import_immediate",
+                grant.immediate_units.min(i64::MAX as u64) as i64,
+                serde_json::json!({"batch": batch_id, "books": eligible_count}),
+            );
         }
         for book in &claimed_books {
             self.rewarded_books.insert(book.clone());
@@ -554,6 +695,12 @@ impl LedgerEngine {
             self.ledger
                 .mint(&importer, grant.immediate_units)
                 .map_err(|e| e.to_string())?;
+            self.push_history(
+                &importer,
+                "import_unlock",
+                grant.immediate_units.min(i64::MAX as u64) as i64,
+                serde_json::json!({"batch": batch_id, "book": book_id}),
+            );
         }
         self.rewarded_books.insert(book_id.to_string());
         self.import_batches
@@ -641,6 +788,15 @@ impl LedgerEngine {
             self.ledger
                 .mint(&importer, outcome.paid_units)
                 .map_err(|e| e.to_string())?;
+            self.push_history(
+                &importer,
+                "import_vesting",
+                outcome.paid_units.min(i64::MAX as u64) as i64,
+                serde_json::json!({
+                    "batch": batch_id,
+                    "burned": outcome.burned_units,
+                }),
+            );
         }
         if outcome.burned_units > 0 {
             self.burned_unissued_units = self
@@ -678,6 +834,14 @@ impl LedgerEngine {
         self.ledger
             .open_escrow(download_id, buyer, price)
             .map_err(|e| e.to_string())?;
+        if price > 0 {
+            self.push_history(
+                buyer,
+                "download_escrow",
+                -(price.min(i64::MAX as u64) as i64),
+                serde_json::json!({"download": download_id, "price": price}),
+            );
+        }
         let escrow = DownloadEscrow {
             download_id: download_id.to_string(),
             buyer: buyer.to_string(),
@@ -739,6 +903,7 @@ impl LedgerEngine {
         self.ledger
             .apply_settlement(download_id, &state.escrow.buyer, &outcome)
             .map_err(|e| e.to_string())?;
+        self.record_settlement_history(download_id, &state.escrow.buyer, &outcome, false);
         self.downloads.remove(download_id);
         self.append_event(
             "download_settle",
@@ -759,6 +924,7 @@ impl LedgerEngine {
         self.ledger
             .apply_settlement(download_id, &state.escrow.buyer, &outcome)
             .map_err(|e| e.to_string())?;
+        self.record_settlement_history(download_id, &state.escrow.buyer, &outcome, true);
         self.downloads.remove(download_id);
         self.append_event(
             "download_timeout",

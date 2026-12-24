@@ -1104,6 +1104,98 @@ fn collect_ledger_inventory(
     out
 }
 
+fn collect_ledger_manifest_registrations(
+    manifest_dir: &Path,
+) -> Vec<ledger_protocol::ManifestRegistration> {
+    let mut by_id: BTreeMap<String, ledger_protocol::ManifestRegistration> = BTreeMap::new();
+    let Ok(rd) = fs::read_dir(manifest_dir) else {
+        return Vec::new();
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(envelope) = ManifestEnvelope::from_json(&text) else {
+            continue;
+        };
+        if by_id.contains_key(&envelope.manifest_id) {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut chunks = Vec::new();
+        for stripe in &envelope.core.stripes {
+            for chunk_id in stripe {
+                if seen.insert(chunk_id.clone()) {
+                    chunks.push(chunk_id.clone());
+                }
+                if chunks.len() >= 8192 {
+                    break;
+                }
+            }
+            if chunks.len() >= 8192 {
+                break;
+            }
+        }
+        if chunks.is_empty() || envelope.core.original_size == 0 {
+            continue;
+        }
+        by_id.insert(
+            envelope.manifest_id.clone(),
+            ledger_protocol::ManifestRegistration {
+                manifest_id: envelope.manifest_id.clone(),
+                book_id: envelope.core.book_id.clone(),
+                md5: envelope.metadata.md5.unwrap_or_default(),
+                original_size: envelope.core.original_size,
+                chunks,
+            },
+        );
+    }
+    by_id.into_values().collect()
+}
+
+/// Send legal manifest registrations in bounded batches. Returns the number
+/// of request-response requests queued.
+fn send_ledger_manifest_registrations(
+    ledger: &mut LedgerBehaviour,
+    relay: PeerId,
+    manifest_dir: &Path,
+) -> usize {
+    let registrations = collect_ledger_manifest_registrations(manifest_dir);
+    if registrations.is_empty() {
+        return 0;
+    }
+    let mut requests = 0usize;
+    let mut batch: Vec<ledger_protocol::ManifestRegistration> = Vec::new();
+    let mut chunk_total = 0usize;
+    for reg in registrations {
+        let chunks = reg.chunks.len();
+        if !batch.is_empty() && (batch.len() >= 32 || chunk_total + chunks > 2048) {
+            let _ = ledger.send_request(
+                &relay,
+                LedgerRequest::RegisterManifests {
+                    manifests: std::mem::take(&mut batch),
+                },
+            );
+            requests += 1;
+            chunk_total = 0;
+        }
+        chunk_total += chunks;
+        batch.push(reg);
+    }
+    if !batch.is_empty() {
+        let _ = ledger.send_request(
+            &relay,
+            LedgerRequest::RegisterManifests { manifests: batch },
+        );
+        requests += 1;
+    }
+    requests
+}
+
 /// Apply current config-derived parameters to a loaded ledger while keeping
 /// the persisted network identity/genesis intact.
 fn apply_runtime_ledger_params(
@@ -1192,14 +1284,10 @@ fn whitelisted_chunks_for(
         let Some(manifest) = registry.manifest(&entry.manifest_id) else {
             continue;
         };
-        if !manifest.chunks.contains_key(&entry.chunk_id) {
+        if manifest.chunk_bytes_for(&entry.chunk_id, peer).is_none() {
             continue;
         }
-        let allowed = manifest
-            .allowed_holders
-            .get(&entry.chunk_id)
-            .is_some_and(|holders| holders.iter().any(|h| h == peer));
-        if allowed && !out.contains(&entry.chunk_id) {
+        if !out.contains(&entry.chunk_id) {
             out.push(entry.chunk_id.clone());
         }
     }
@@ -1299,6 +1387,112 @@ fn handle_ledger_request(
             relay: String::new(),
             relay_signature: Vec::new(),
         },
+        LedgerRequest::QueryHistory { peer, limit } => {
+            let target = peer
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| peer_id.clone());
+            if target.parse::<PeerId>().is_err() {
+                return LedgerResponse::Error {
+                    message: "invalid target peer id".into(),
+                };
+            }
+            let limit = if limit == 0 {
+                100
+            } else {
+                limit.min(1000) as usize
+            };
+            LedgerResponse::History {
+                entries: engine.account_history(&target, limit),
+                peer: target,
+            }
+        }
+        LedgerRequest::RegisterManifests { manifests } => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            if manifests.len() > 128 {
+                return LedgerResponse::Error {
+                    message: "too many manifests in one batch".into(),
+                };
+            }
+            let mut registered = 0usize;
+            let mut skipped = 0usize;
+            for reg in manifests {
+                if reg.manifest_id.trim().is_empty()
+                    || reg.manifest_id.len() > 128
+                    || reg.book_id.trim().is_empty()
+                    || reg.book_id.len() > 128
+                    || reg.original_size == 0
+                    || reg.chunks.is_empty()
+                    || reg.chunks.len() > 8192
+                {
+                    skipped += 1;
+                    continue;
+                }
+                let md5 = reg.md5.trim().to_ascii_lowercase();
+                let known_book = engine.rewarded_books.contains(&reg.book_id)
+                    || engine.demand.contains_key(&reg.book_id);
+                let catalog_ok = match &engine.catalog {
+                    Some(catalog) if !catalog.is_empty() => {
+                        (!md5.is_empty() && catalog.contains_md5(&md5)) || known_book
+                    }
+                    _ => true,
+                };
+                if !catalog_ok {
+                    skipped += 1;
+                    continue;
+                }
+                let shard_len = arcanet_core::canonical_shard_size(reg.original_size) as u64;
+                let mut chunks = BTreeMap::new();
+                let mut all_valid = true;
+                for chunk_id in &reg.chunks {
+                    if !arcanet_core::is_valid_chunk_id(chunk_id) {
+                        all_valid = false;
+                        break;
+                    }
+                    chunks.insert(chunk_id.clone(), shard_len);
+                }
+                if !all_valid || chunks.is_empty() {
+                    skipped += 1;
+                    continue;
+                }
+                let already_registered = engine
+                    .storage_registry
+                    .manifest(&reg.manifest_id)
+                    .is_some_and(|existing| {
+                        existing.chunks.len() == chunks.len()
+                            && chunks
+                                .iter()
+                                .all(|(k, v)| existing.chunks.get(k) == Some(v))
+                    });
+                if already_registered {
+                    continue;
+                }
+                engine.register_manifest(
+                    &reg.manifest_id,
+                    arcanet_ledger::LegalManifest {
+                        chunks,
+                        allowed_holders: BTreeMap::new(),
+                    },
+                );
+                registered += 1;
+            }
+            if registered > 0 {
+                if let Err(e) = save(engine) {
+                    return LedgerResponse::Error { message: e };
+                }
+                info!(
+                    "[Ledger] 自动登记合法 Manifest {} 个（跳过 {} 个）",
+                    registered, skipped
+                );
+            }
+            LedgerResponse::Ok {
+                message: format!("manifests registered={registered} skipped={skipped}"),
+            }
+        }
         LedgerRequest::SubmitInventory { entries } => {
             if !engine.accounts.contains_key(&peer_id) {
                 return LedgerResponse::Error {
@@ -3290,6 +3484,28 @@ fn drive_task(
                     up.total,
                     up.manifest_targets.len()
                 );
+                if std::env::var("ARCANET_LEDGER_ENABLED")
+                    .map(|value| value == "1")
+                    .unwrap_or(false)
+                {
+                    let relay = bootstraps
+                        .iter()
+                        .filter_map(|addr| match addr.iter().last() {
+                            Some(Protocol::P2p(id)) => Some(id),
+                            _ => None,
+                        })
+                        .find(|id| swarm.is_connected(id));
+                    if let Some(relay) = relay {
+                        let batches = send_ledger_manifest_registrations(
+                            &mut swarm.behaviour_mut().ledger,
+                            relay,
+                            manifest_dir,
+                        );
+                        if batches > 0 {
+                            info!("[Ledger] 上传完成，已发送 {} 批 Manifest 自动登记", batches);
+                        }
+                    }
+                }
                 up.results.push(UploadOutcome::success(
                     &up.opts.file,
                     format!(
@@ -4174,6 +4390,14 @@ fn drive_task(
                         .behaviour_mut()
                         .ledger
                         .send_request(&relay, LedgerRequest::RegisterNonCatalogBooks { book_ids });
+                    let batches = send_ledger_manifest_registrations(
+                        &mut swarm.behaviour_mut().ledger,
+                        relay,
+                        manifest_dir,
+                    );
+                    if batches > 0 {
+                        info!("[Ledger] 导入完成，已发送 {} 批 Manifest 自动登记", batches);
+                    }
                 }
             }
             let chunk_count = enqueue_vault_chunks(vault, obs.provider_queue);
@@ -4606,7 +4830,7 @@ pub async fn run_peer_node(
     let mut status_tick = tokio::time::interval(Duration::from_secs(1));
     let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
     let mut last_heartbeat_wall = SystemTime::now();
-    let mut ledger_tick = tokio::time::interval(Duration::from_secs(60));
+    let mut ledger_tick = tokio::time::interval(Duration::from_secs(15));
     let mut ledger_cmd_tick = tokio::time::interval(Duration::from_millis(200));
     let (ledger_cmd_tx, ledger_cmd_rx) = std::sync::mpsc::channel::<LedgerCommand>();
     let _ = LEDGER_COMMAND_TX.set(Mutex::new(ledger_cmd_tx));
@@ -4619,6 +4843,7 @@ pub async fn run_peer_node(
         .map(|value| value == "1")
         .unwrap_or(false);
     let mut last_inventory_submit: Option<Instant> = None;
+    let mut last_manifest_submit: Option<Instant> = None;
     let boot_ids: HashSet<PeerId> = bootstraps
         .iter()
         .filter_map(|addr| match addr.iter().last() {
@@ -5228,28 +5453,45 @@ pub async fn run_peer_node(
                         .find(|id| **id != local_peer_id && swarm.is_connected(id))
                         .copied();
                     if let Some(relay) = relay {
+                        let mut registered_now = false;
                         if !ledger_registered {
                             let _ = swarm
                                 .behaviour_mut()
                                 .ledger
                                 .send_request(&relay, LedgerRequest::Register);
                             ledger_registered = true;
+                            registered_now = true;
                         }
-                        let _ = swarm
-                            .behaviour_mut()
-                            .ledger
-                            .send_request(&relay, LedgerRequest::Heartbeat);
-                        if last_inventory_submit
-                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(3600))
-                        {
-                            let entries = collect_ledger_inventory(&manifest_dir, &vault);
-                            if !entries.is_empty() {
-                                let _ = swarm.behaviour_mut().ledger.send_request(
-                                    &relay,
-                                    LedgerRequest::SubmitInventory { entries },
-                                );
+                        if !registered_now {
+                            let _ = swarm
+                                .behaviour_mut()
+                                .ledger
+                                .send_request(&relay, LedgerRequest::Heartbeat);
+                            if last_inventory_submit
+                                .is_none_or(|last| last.elapsed() >= Duration::from_secs(3600))
+                            {
+                                let entries = collect_ledger_inventory(&manifest_dir, &vault);
+                                if !entries.is_empty() {
+                                    let _ = swarm.behaviour_mut().ledger.send_request(
+                                        &relay,
+                                        LedgerRequest::SubmitInventory { entries },
+                                    );
+                                }
+                                last_inventory_submit = Some(Instant::now());
                             }
-                            last_inventory_submit = Some(Instant::now());
+                            if last_manifest_submit
+                                .is_none_or(|last| last.elapsed() >= Duration::from_secs(3600))
+                            {
+                                let batches = send_ledger_manifest_registrations(
+                                    &mut swarm.behaviour_mut().ledger,
+                                    relay,
+                                    &manifest_dir,
+                                );
+                                if batches > 0 {
+                                    info!("[Ledger] 已发送 {} 批 Manifest 自动登记", batches);
+                                }
+                                last_manifest_submit = Some(Instant::now());
+                            }
                         }
                     } else {
                         ledger_registered = false;
@@ -5723,6 +5965,129 @@ mod ledger_handler_tests {
             arcanet_ledger::ArcParams::testnet().import_immediate_units
         );
         assert!(engine.ledger.is_conserved());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_registered_manifest_counts_storage_without_holder_list() {
+        let peer = PeerId::from(Keypair::generate_ed25519().public());
+        let peer_id = peer.to_string();
+        let dir = std::env::temp_dir().join(format!(
+            "arcanet-ledger-automanifest-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 41).unwrap();
+        let mut challenges = HashMap::new();
+        let _ = handle_ledger_request(
+            peer,
+            LedgerRequest::Register,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let shard_len = arcanet_core::canonical_shard_size(10_000) as u64;
+        let data = vec![7u8; shard_len as usize];
+        let chunk_id = blake3::hash(&data).to_hex().to_string();
+        let entry = arcanet_ledger::InventoryEntry {
+            manifest_id: "manifest-auto".into(),
+            chunk_id: chunk_id.clone(),
+            bytes: shard_len,
+        };
+        // Before registration the chunk has zero weight and is rejected.
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SubmitInventory {
+                entries: vec![entry.clone()],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Error { .. }));
+
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::RegisterManifests {
+                manifests: vec![ledger_protocol::ManifestRegistration {
+                    manifest_id: "manifest-auto".into(),
+                    book_id: "b".repeat(64),
+                    md5: String::new(),
+                    original_size: 10_000,
+                    chunks: vec![chunk_id.clone()],
+                }],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Ok { .. }));
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SubmitInventory {
+                entries: vec![entry],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let (challenge_id, challenged_chunk) = match resp {
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                chunk_id,
+                ..
+            } => (challenge_id, chunk_id),
+            other => panic!("unexpected challenge: {other:?}"),
+        };
+        assert_eq!(challenged_chunk, chunk_id);
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SubmitStorageProof {
+                challenge_id,
+                chunk_id: chunk_id.clone(),
+                data,
+                proof_mode: "chunk".into(),
+                subchunk_merkle: Vec::new(),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        match resp {
+            LedgerResponse::StorageAccepted { weight_bytes, .. } => {
+                assert_eq!(weight_bytes, shard_len);
+            }
+            other => panic!("unexpected proof response: {other:?}"),
+        }
+        let _ = handle_ledger_request(
+            peer,
+            LedgerRequest::Faucet,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::QueryHistory {
+                peer: None,
+                limit: 10,
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        match resp {
+            LedgerResponse::History {
+                peer: target,
+                entries,
+            } => {
+                assert_eq!(target, peer_id);
+                assert!(entries.iter().any(|entry| entry.kind == "faucet"));
+            }
+            other => panic!("unexpected history response: {other:?}"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
