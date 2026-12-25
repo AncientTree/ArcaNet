@@ -141,6 +141,9 @@ pub enum LedgerRequest {
     DemandDownload {
         book_id: String,
     },
+    /// Renew the periodic one-chunk storage challenge using the relay's cached
+    /// inventory. This does not rescan or re-upload the peer's inventory.
+    RequestStorageChallenge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

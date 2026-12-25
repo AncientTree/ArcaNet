@@ -110,7 +110,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc::UnboundedReceiver;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub use chunk::{
     ChunkBehaviour, ChunkCodec, ChunkProtocolRequest, ChunkProtocolResponse, CHUNK_PROTOCOL,
@@ -1086,7 +1086,14 @@ pub async fn run_relay_node(
                                     plan.pool_units
                                 );
                             }
-                            Ok(_) => {}
+                            Ok(plan) => {
+                                info!(
+                                    "[Ledger] 存储奖励跳过: eligible={} atoms=0 pool={} units carry={}",
+                                    eligible.len(),
+                                    plan.pool_units,
+                                    plan.carry_units
+                                );
+                            }
                             Err(e) => warn!("[Ledger] 存储奖励失败: {e}"),
                         }
                         next_storage_due = now + Duration::from_secs(3600);
@@ -1826,6 +1833,46 @@ fn handle_ledger_request(
                 proof_mode: "chunk".into(),
             }
         }
+        LedgerRequest::RequestStorageChallenge => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            let count = engine.peer_storage_chunk_count(&peer_id);
+            if count == 0 {
+                return LedgerResponse::Ok {
+                    message: "no storage inventory to challenge".into(),
+                };
+            }
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            let idx = (nonce as usize) % count;
+            let Some(chunk_id) = engine.peer_storage_chunk_id(&peer_id, idx) else {
+                return LedgerResponse::Error {
+                    message: "inventory chunk lookup failed".into(),
+                };
+            };
+            let challenge_id = blake3::hash(format!("{peer_id}|{chunk_id}|{nonce}").as_bytes())
+                .to_hex()
+                .to_string();
+            challenges.insert(
+                challenge_id.clone(),
+                PendingStorageChallenge {
+                    peer: peer_id,
+                    chunk_id: chunk_id.clone(),
+                    created: Instant::now(),
+                },
+            );
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                chunk_id,
+                nonce,
+                proof_mode: "chunk".into(),
+            }
+        }
         LedgerRequest::SubmitStorageProof {
             challenge_id,
             chunk_id,
@@ -1834,11 +1881,19 @@ fn handle_ledger_request(
             subchunk_merkle: _,
         } => {
             let Some(pending) = challenges.remove(&challenge_id) else {
+                warn!(
+                    "[Ledger] 存储挑战失败 peer={} reason=unknown or expired challenge",
+                    peer_id
+                );
                 return LedgerResponse::Error {
                     message: "unknown or expired challenge".into(),
                 };
             };
             if pending.peer != peer_id || pending.chunk_id != chunk_id {
+                warn!(
+                    "[Ledger] 存储挑战失败 peer={} reason=challenge mismatch",
+                    peer_id
+                );
                 return LedgerResponse::Error {
                     message: "challenge mismatch".into(),
                 };
@@ -1851,18 +1906,33 @@ fn handle_ledger_request(
                 .map(|d| d.as_secs() / 3600)
                 .unwrap_or(0);
             if !valid {
+                warn!(
+                    "[Ledger] 存储挑战失败 peer={} chunk={} proof_mode={} bytes={} reason=invalid proof",
+                    peer_id,
+                    chunk_id,
+                    proof_mode,
+                    data.len()
+                );
                 engine.record_storage_challenge(&peer_id, 0, false);
                 let _ = save(engine);
                 return LedgerResponse::Error {
                     message: "storage proof failed".into(),
                 };
             }
-            let valid_until = current_hour + engine.params.storage_challenge_interval_hours;
+            // `storage_valid_until_hour` is an exclusive hour bound. The +1
+            // makes a configured N-hour interval cover at least N full hours
+            // instead of expiring at the next top-of-hour boundary.
+            let valid_until =
+                current_hour + engine.params.storage_challenge_interval_hours + 1;
             engine.record_storage_challenge(&peer_id, valid_until, true);
             if let Err(e) = save(engine) {
                 return LedgerResponse::Error { message: e };
             }
             let weight = engine.peer_storage_weight(&peer_id);
+            info!(
+                "[Ledger] 存储挑战通过 peer={} weight_bytes={} valid_until_hour={}",
+                peer_id, weight, valid_until
+            );
             LedgerResponse::StorageAccepted {
                 weight_bytes: weight,
                 valid_until_hour: valid_until,
@@ -5133,6 +5203,9 @@ pub async fn run_peer_node(
     let mut inventory_failures: u32 = 0;
     let mut legacy_inventory_mode = false;
     let mut last_legacy_inventory_submit: Option<Instant> = None;
+    let mut storage_refresh_request: Option<OutboundRequestId> = None;
+    let mut next_storage_refresh: Option<Instant> = None;
+    let mut storage_refresh_unsupported = false;
     let mut manifest_reg_seen: HashSet<String> = HashSet::new();
     let boot_ids: HashSet<PeerId> = bootstraps
         .iter()
@@ -5235,6 +5308,9 @@ pub async fn run_peer_node(
                             inventory_failures = 0;
                             legacy_inventory_mode = false;
                             last_legacy_inventory_submit = None;
+                            storage_refresh_request = None;
+                            next_storage_refresh = None;
+                            storage_refresh_unsupported = false;
                         }
                         info!("[Disconnected] Peer={} cause={:?}", peer_id, cause);
                     }
@@ -5531,6 +5607,8 @@ pub async fn run_peer_node(
                                             upload.started.elapsed().as_secs_f64()
                                         );
                                         last_synced_inventory = Some(upload.vault_stats);
+                                        next_storage_refresh =
+                                            Some(Instant::now() + Duration::from_secs(1800));
                                     }
                                     inventory_pending_since = None;
                                     inventory_retry_after = None;
@@ -5548,6 +5626,9 @@ pub async fn run_peer_node(
                                         Some(Instant::now() + Duration::from_secs(backoff));
                                 }
                             }
+                            if storage_refresh_request == Some(request_id) {
+                                storage_refresh_request = None;
+                            }
                             if let Some(reply) = ledger_cmd_pending.remove(&request_id) {
                                 let _ = reply.send(response);
                             } else {
@@ -5556,8 +5637,8 @@ pub async fn run_peer_node(
                                         challenge_id,
                                         chunk_id,
                                         ..
-                                    } => {
-                                        if let Ok(Some(data)) = vault.get_chunk(&chunk_id) {
+                                    } => match vault.get_chunk(&chunk_id) {
+                                        Ok(Some(data)) => {
                                             let _ = swarm.behaviour_mut().ledger.send_request(
                                                 &peer,
                                                 LedgerRequest::SubmitStorageProof {
@@ -5568,6 +5649,31 @@ pub async fn run_peer_node(
                                                     subchunk_merkle: Vec::new(),
                                                 },
                                             );
+                                        }
+                                        Ok(None) => warn!(
+                                            "[Ledger] 存储挑战应答失败：本地缺少分片 {}",
+                                            short_id(&chunk_id)
+                                        ),
+                                        Err(e) => warn!(
+                                            "[Ledger] 存储挑战应答失败：读取分片 {} 出错: {}",
+                                            short_id(&chunk_id),
+                                            e
+                                        ),
+                                    },
+                                    LedgerResponse::StorageAccepted {
+                                        weight_bytes,
+                                        valid_until_hour,
+                                    } => {
+                                        next_storage_refresh =
+                                            Some(Instant::now() + Duration::from_secs(1800));
+                                        info!(
+                                            "[Ledger] 存储挑战通过：weight_bytes={} valid_until_hour={}",
+                                            weight_bytes, valid_until_hour
+                                        );
+                                    }
+                                    LedgerResponse::Ok { message } => {
+                                        if message.contains("no storage inventory") {
+                                            debug!("[Ledger] 存储挑战续期跳过: {message}");
                                         }
                                     }
                                     LedgerResponse::DownloadOpened { download_id, .. } => {
@@ -5585,6 +5691,9 @@ pub async fn run_peer_node(
                                     LedgerResponse::Error { message } => {
                                         if message.contains("register first") {
                                             ledger_registered = false;
+                                        }
+                                        if message.contains("storage proof failed") {
+                                            warn!("[Ledger] 存储挑战应答失败：relay 校验未通过");
                                         }
                                         if let Some(PeerTaskState::Downloading(dl)) =
                                             task_state.as_mut()
@@ -5604,6 +5713,20 @@ pub async fn run_peer_node(
                             error,
                         } => {
                             warn!("[Ledger] 出站请求失败 peer={} err={}", peer, error);
+                            if storage_refresh_request == Some(request_id) {
+                                storage_refresh_request = None;
+                                let error_text = error.to_string();
+                                if inventory_protocol_incompatible(&error_text) {
+                                    storage_refresh_unsupported = true;
+                                    next_storage_refresh = None;
+                                    warn!(
+                                        "[Ledger] 当前 relay 不支持存储挑战续期（旧版本）；升级 relay 后会自动恢复周期续期"
+                                    );
+                                } else {
+                                    next_storage_refresh =
+                                        Some(Instant::now() + Duration::from_secs(60));
+                                }
+                            }
                             if inventory_upload
                                 .as_ref()
                                 .is_some_and(|upload| upload.in_flight == Some(request_id))
@@ -5921,6 +6044,25 @@ pub async fn run_peer_node(
                                     manifest_reg_seen.len()
                                 );
                             }
+                            // Storage proofs expire; renew with one random
+                            // chunk from the relay's cached inventory instead
+                            // of rescanning/re-uploading the full vault.
+                            if !legacy_inventory_mode
+                                && !storage_refresh_unsupported
+                                && inventory_upload.is_none()
+                                && storage_refresh_request.is_none()
+                                && last_synced_inventory.is_some()
+                                && next_storage_refresh.is_none_or(|due| now >= due)
+                            {
+                                let request_id = swarm.behaviour_mut().ledger.send_request(
+                                    &relay,
+                                    LedgerRequest::RequestStorageChallenge,
+                                );
+                                storage_refresh_request = Some(request_id);
+                                next_storage_refresh =
+                                    Some(now + Duration::from_secs(1800));
+                                debug!("[Ledger] 发送存储挑战续期请求");
+                            }
                         }
                     } else {
                         ledger_registered = false;
@@ -6234,8 +6376,8 @@ mod ledger_handler_tests {
             peer,
             LedgerRequest::SubmitStorageProof {
                 challenge_id,
-                chunk_id,
-                data: proof_data,
+                chunk_id: chunk_id.clone(),
+                data: proof_data.clone(),
                 proof_mode: "chunk".into(),
                 subchunk_merkle: Vec::new(),
             },
@@ -6251,6 +6393,39 @@ mod ledger_handler_tests {
         }
         let peer_id = peer.to_string();
         assert_eq!(engine.compact_inventory_chunk_count(&peer_id), 1);
+
+        // Refresh requests reuse the cached inventory and issue a fresh
+        // one-chunk challenge without another inventory upload.
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::RequestStorageChallenge,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let (refresh_challenge, refresh_chunk) = match resp {
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                chunk_id,
+                ..
+            } => (challenge_id, chunk_id),
+            other => panic!("unexpected refresh response: {other:?}"),
+        };
+        assert_eq!(refresh_chunk, chunk_id);
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SubmitStorageProof {
+                challenge_id: refresh_challenge,
+                chunk_id: refresh_chunk,
+                data: proof_data,
+                proof_mode: "chunk".into(),
+                subchunk_merkle: Vec::new(),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::StorageAccepted { .. }));
         let _ = fs::remove_dir_all(&dir);
     }
 

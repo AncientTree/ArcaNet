@@ -18,7 +18,9 @@ use crate::download::{
 use crate::ledger::{Ledger, LedgerError};
 use crate::lottery::{plan_online_epoch, plan_storage_epoch, OnlineEpochPlan, StorageEpochPlan};
 use crate::params::ArcParams;
-use crate::storage::{verify_storage_weight, InventoryEntry, LegalManifest, StorageRegistry};
+use crate::storage::{
+    encode_chunk_id_hex, verify_storage_weight, InventoryEntry, LegalManifest, StorageRegistry,
+};
 use crate::units::percent_u64;
 use crate::vesting::{
     process_vesting_period, BookDemandTracker, ImportBatch, ImportRewardGrant, VestingOutcome,
@@ -680,6 +682,45 @@ impl LedgerEngine {
             .chunks
             .get(index)
             .map(|(chunk_id, _)| *chunk_id)
+    }
+
+    fn legacy_whitelisted_chunks(&self, peer: &str) -> Vec<String> {
+        let Some(entries) = self.inventories.get(peer) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let Some(manifest) = self.storage_registry.manifest(&entry.manifest_id) else {
+                continue;
+            };
+            if manifest.chunk_bytes_for(&entry.chunk_id, peer).is_none() {
+                continue;
+            }
+            if !out.contains(&entry.chunk_id) {
+                out.push(entry.chunk_id.clone());
+            }
+        }
+        out
+    }
+
+    /// Number of whitelisted chunks attributed to `peer`, preferring the
+    /// compact inventory and falling back to legacy inventory entries.
+    pub fn peer_storage_chunk_count(&self, peer: &str) -> usize {
+        if let Some(inventory) = self.compact_inventories.get(peer) {
+            return inventory.chunks.len();
+        }
+        self.legacy_whitelisted_chunks(peer).len()
+    }
+
+    /// Hex chunk id at `index` for issuing a storage challenge.
+    pub fn peer_storage_chunk_id(&self, peer: &str, index: usize) -> Option<String> {
+        if let Some(inventory) = self.compact_inventories.get(peer) {
+            return inventory
+                .chunks
+                .get(index)
+                .map(|(chunk_id, _)| encode_chunk_id_hex(chunk_id));
+        }
+        self.legacy_whitelisted_chunks(peer).get(index).cloned()
     }
 
     /// Drop an incomplete streaming upload (e.g. peer disconnected).
