@@ -1139,6 +1139,57 @@ pub async fn run_relay_node(
     }
 }
 
+/// Legacy small inventory used only when the connected relay predates the
+/// streaming `InventoryBatch` protocol; capped at 1024 chunks by the old
+/// relay's single-request protocol.
+fn collect_legacy_ledger_inventory(
+    manifest_dir: &Path,
+    vault: &Vault,
+) -> Vec<arcanet_ledger::InventoryEntry> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let Ok(rd) = fs::read_dir(manifest_dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(envelope) = ManifestEnvelope::from_json(&text) else {
+            continue;
+        };
+        for stripe in &envelope.core.stripes {
+            for chunk_id in stripe {
+                if out.len() >= 1024 {
+                    return out;
+                }
+                if !seen.insert(chunk_id.clone()) {
+                    continue;
+                }
+                if vault.contains(chunk_id).unwrap_or(false) {
+                    out.push(arcanet_ledger::InventoryEntry {
+                        manifest_id: envelope.manifest_id.clone(),
+                        chunk_id: chunk_id.clone(),
+                        bytes: 0,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn inventory_protocol_incompatible(error: &str) -> bool {
+    error.contains("Eof")
+        || error.contains("enum")
+        || error.contains("unknown variant")
+        || error.contains("Failed to decode")
+}
+
 /// Number of chunk ids per streaming inventory batch (256 KiB payload).
 const INVENTORY_BATCH_CHUNKS: usize = 8192;
 
@@ -5080,6 +5131,8 @@ pub async fn run_peer_node(
     let mut inventory_pending_since: Option<(usize, u64, Instant)> = None;
     let mut inventory_retry_after: Option<Instant> = None;
     let mut inventory_failures: u32 = 0;
+    let mut legacy_inventory_mode = false;
+    let mut last_legacy_inventory_submit: Option<Instant> = None;
     let mut manifest_reg_seen: HashSet<String> = HashSet::new();
     let boot_ids: HashSet<PeerId> = bootstraps
         .iter()
@@ -5180,6 +5233,8 @@ pub async fn run_peer_node(
                             inventory_pending_since = None;
                             inventory_retry_after = None;
                             inventory_failures = 0;
+                            legacy_inventory_mode = false;
+                            last_legacy_inventory_submit = None;
                         }
                         info!("[Disconnected] Peer={} cause={:?}", peer_id, cause);
                     }
@@ -5559,10 +5614,21 @@ pub async fn run_peer_node(
                                         upload.sent_chunks, upload.sent_batches
                                     );
                                 }
-                                inventory_failures = inventory_failures.saturating_add(1);
-                                let backoff = if inventory_failures >= 2 { 3600 } else { 10 };
-                                inventory_retry_after =
-                                    Some(Instant::now() + Duration::from_secs(backoff));
+                                let error_text = error.to_string();
+                                if inventory_protocol_incompatible(&error_text) {
+                                    legacy_inventory_mode = true;
+                                    inventory_retry_after = None;
+                                    last_legacy_inventory_submit = None;
+                                    warn!(
+                                        "[Ledger] 当前 relay 不支持流式库存协议（可能仍是旧版本）；已回退旧版库存上报，升级并重启 relay 后会自动恢复完整库存统计"
+                                    );
+                                } else {
+                                    inventory_failures = inventory_failures.saturating_add(1);
+                                    let backoff =
+                                        if inventory_failures >= 2 { 3600 } else { 10 };
+                                    inventory_retry_after =
+                                        Some(Instant::now() + Duration::from_secs(backoff));
+                                }
                             }
                             if let Some(PeerTaskState::Downloading(dl)) = task_state.as_mut() {
                                 if dl.ledger_open_request == Some(request_id) {
@@ -5795,7 +5861,21 @@ pub async fn run_peer_node(
                             // scan/upload when the vault changed (or after a
                             // reconnect/relay restart), debounced until stable
                             // and no import/upload task is running.
-                            if inventory_upload.is_none() && retry_ready {
+                            if legacy_inventory_mode {
+                                if last_legacy_inventory_submit
+                                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(3600))
+                                {
+                                    let entries =
+                                        collect_legacy_ledger_inventory(&manifest_dir, &vault);
+                                    if !entries.is_empty() {
+                                        let _ = swarm.behaviour_mut().ledger.send_request(
+                                            &relay,
+                                            LedgerRequest::SubmitInventory { entries },
+                                        );
+                                    }
+                                    last_legacy_inventory_submit = Some(now);
+                                }
+                            } else if inventory_upload.is_none() && retry_ready {
                                 let current_stats = (
                                     vault.chunk_count().unwrap_or(0),
                                     vault.usage_bytes().unwrap_or(0),
