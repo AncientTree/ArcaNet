@@ -1054,6 +1054,11 @@ async fn main() -> Result<()> {
             } else {
                 std::env::remove_var("ARCANET_LEDGER_ENABLED");
             }
+            if !config.ledger.primary_relay.trim().is_empty() {
+                std::env::set_var("ARCANET_LEDGER_PRIMARY_RELAY", config.ledger.primary_relay.trim());
+            } else {
+                std::env::remove_var("ARCANET_LEDGER_PRIMARY_RELAY");
+            }
             init_tracing(&config);
             run_command(command, &config, &config_path).await
         }

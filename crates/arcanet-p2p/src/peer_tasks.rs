@@ -2,7 +2,7 @@
 
 use crate::chunk::{ChunkProtocolRequest, ChunkProtocolResponse};
 use crate::download_output::{find_local_manifest_by_md5, resolve_download_output, write_manifest_file};
-use crate::ledger_protocol::{self, LedgerRequest};
+use crate::ledger_protocol::{self, DownloadTicket, LedgerRequest};
 use crate::ledger_sync::send_ledger_manifest_registrations;
 use crate::manifest_store::ManifestStore;
 use crate::peer::{
@@ -250,13 +250,53 @@ pub(crate) struct DownloadRun {
     pub(crate) expected_md5: Option<String>,
     pub(crate) ledger_download_id: Option<String>,
     pub(crate) ledger_relay: Option<PeerId>,
+    pub(crate) ledger_price_units: Option<u64>,
+    pub(crate) ledger_ticket: Option<DownloadTicket>,
     pub(crate) pending_buyer_acks: Vec<(String, String, u64)>,
     pub(crate) ledger_acks: Vec<arcanet_ledger::BuyerChunkAck>,
     pub(crate) ledger_open_request: Option<OutboundRequestId>,
     pub(crate) ledger_open_sent_at: Option<Instant>,
+    pub(crate) ledger_wait_started: Option<Instant>,
     pub(crate) ledger_open_confirmed: bool,
     pub(crate) ledger_failure: Option<String>,
     pub(crate) ledger_settled: bool,
+    pub(crate) ledger_settle_request: Option<OutboundRequestId>,
+    pub(crate) ledger_settle_sent_at: Option<Instant>,
+    pub(crate) ledger_settlement: Option<arcanet_ledger::SettlementOutcome>,
+    pub(crate) ledger_settle_error: Option<String>,
+    pub(crate) output_written: Option<PathBuf>,
+}
+
+fn download_completion_summary(
+    output: &Path,
+    ledger_enabled: bool,
+    price_units: Option<u64>,
+    outcome: Option<&arcanet_ledger::SettlementOutcome>,
+    settle_error: Option<&str>,
+) -> String {
+    let path_text = output.display();
+    if !ledger_enabled {
+        return format!("下载完成：{path_text}");
+    }
+    if let Some(outcome) = outcome {
+        let paid = price_units.unwrap_or_else(|| outcome.total_units());
+        let providers_total: u64 = outcome.provider_payouts.values().sum();
+        let random_total = outcome.random_peer.as_ref().map(|x| x.1).unwrap_or(0)
+            + outcome.random_relay.as_ref().map(|x| x.1).unwrap_or(0);
+        return format!(
+            "下载完成：{path_text}（托管结算：锁定 {}，提供者 {}，随机奖励 {}，销毁 {}，退回 {}）",
+            arcanet_ledger::format_arc(paid),
+            arcanet_ledger::format_arc(providers_total),
+            arcanet_ledger::format_arc(random_total),
+            arcanet_ledger::format_arc(outcome.burned_units),
+            arcanet_ledger::format_arc(outcome.refund_units),
+        );
+    }
+    if price_units.is_none() && settle_error.is_none() {
+        return format!("下载完成（本地命中全部分片，未扣费）：{path_text}");
+    }
+    let reason = settle_error.unwrap_or("等待中继超时自动结算");
+    format!("下载完成：{path_text}（文件已保存，结算回执待确认：{reason}）")
 }
 
 impl DownloadRun {
@@ -333,13 +373,21 @@ fn download_run_from_envelope(
         expected_md5,
         ledger_download_id: None,
         ledger_relay: None,
+        ledger_price_units: None,
+        ledger_ticket: None,
         pending_buyer_acks: Vec::new(),
         ledger_acks: Vec::new(),
         ledger_open_request: None,
         ledger_open_sent_at: None,
+        ledger_wait_started: None,
         ledger_open_confirmed: false,
         ledger_failure: None,
         ledger_settled: false,
+        ledger_settle_request: None,
+        ledger_settle_sent_at: None,
+        ledger_settlement: None,
+        ledger_settle_error: None,
+        output_written: None,
     })
 }
 
@@ -715,6 +763,8 @@ pub(crate) struct PeerObservations<'a> {
     pub(crate) relays: &'a HashSet<PeerId>,
     pub(crate) provider_queue: &'a mut std::collections::VecDeque<String>,
     pub(crate) ledger_keypair: Option<&'a Keypair>,
+    pub(crate) ledger_enabled: bool,
+    pub(crate) primary_ledger_relay: Option<PeerId>,
 }
 
 pub(crate) fn drive_task(
@@ -1148,17 +1198,12 @@ pub(crate) fn drive_task(
                     up.total,
                     up.manifest_targets.len()
                 );
-                if std::env::var("ARCANET_LEDGER_ENABLED")
-                    .map(|value| value == "1")
-                    .unwrap_or(false)
-                {
-                    let relay = bootstraps
-                        .iter()
-                        .filter_map(|addr| match addr.iter().last() {
-                            Some(Protocol::P2p(id)) => Some(id),
-                            _ => None,
-                        })
-                        .find(|id| swarm.is_connected(id));
+                if obs.ledger_enabled {
+                    let relay = crate::ledger_sync::select_ledger_relay(
+                        bootstraps,
+                        swarm,
+                        obs.primary_ledger_relay,
+                    );
                     if let Some(relay) = relay {
                         let mut seen_files = HashSet::new();
                         let batches = send_ledger_manifest_registrations(
@@ -1375,18 +1420,15 @@ pub(crate) fn drive_task(
                 );
             }
 
-            let ledger_enabled = std::env::var("ARCANET_LEDGER_ENABLED")
-                .map(|value| value == "1")
-                .unwrap_or(false);
+            let ledger_enabled = obs.ledger_enabled;
             if ledger_enabled && dl.ledger_download_id.is_none() && !dl.pending.is_empty() {
-                let relay = bootstraps
-                    .iter()
-                    .filter_map(|addr| match addr.iter().last() {
-                        Some(Protocol::P2p(id)) => Some(id),
-                        _ => None,
-                    })
-                    .find(|id| swarm.is_connected(id));
+                let relay = crate::ledger_sync::select_ledger_relay(
+                    bootstraps,
+                    swarm,
+                    obs.primary_ledger_relay,
+                );
                 if let Some(relay) = relay {
+                    dl.ledger_wait_started = None;
                     let local = swarm.local_peer_id().to_string();
                     let nonce = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -1403,12 +1445,21 @@ pub(crate) fn drive_task(
                             book_size: dl.manifest.original_size,
                             download_id: download_id.clone(),
                             book_id: Some(dl.manifest.book_id.clone()),
+                            manifest_id: Some(dl.manifest_id.clone()),
                         },
                     );
                     dl.ledger_download_id = Some(download_id);
                     dl.ledger_relay = Some(relay);
                     dl.ledger_open_request = Some(request_id);
                     dl.ledger_open_sent_at = Some(Instant::now());
+                } else {
+                    let started = dl.ledger_wait_started.get_or_insert_with(Instant::now);
+                    if started.elapsed() > ONE_SHOT_WAIT_TIMEOUT {
+                        bail!(
+                            "已启用账本，但 {} 秒内未连接到可用 relay，无法开启下载托管",
+                            ONE_SHOT_WAIT_TIMEOUT.as_secs()
+                        );
+                    }
                 }
             }
             if dl.ledger_open_confirmed {
@@ -1453,55 +1504,101 @@ pub(crate) fn drive_task(
                 if dl.ledger_download_id.is_some() && !dl.ledger_open_confirmed {
                     return Ok(TaskDrive::Continue);
                 }
-                let plaintext = decode_book(&dl.manifest, &dl.collected)?;
-                if let Some(expected) = &dl.expected_md5 {
-                    let actual = md5_hex(&plaintext);
-                    if actual != *expected {
-                        bail!("还原文件 MD5 校验失败: 请求 {}，实际 {}", expected, actual);
+                let output = if let Some(existing) = dl.output_written.clone() {
+                    existing
+                } else {
+                    let plaintext = decode_book(&dl.manifest, &dl.collected)?;
+                    if let Some(expected) = &dl.expected_md5 {
+                        let actual = md5_hex(&plaintext);
+                        if actual != *expected {
+                            bail!("还原文件 MD5 校验失败: 请求 {}，实际 {}", expected, actual);
+                        }
                     }
-                }
-                let output = resolve_download_output(
-                    &dl.opts.output,
-                    &plaintext,
-                    &dl.manifest,
-                    &dl.metadata,
-                    dl.expected_md5.as_deref(),
-                );
-                if let Some(parent) = output.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
+                    let output = resolve_download_output(
+                        &dl.opts.output,
+                        &plaintext,
+                        &dl.manifest,
+                        &dl.metadata,
+                        dl.expected_md5.as_deref(),
+                    );
+                    if let Some(parent) = output.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
                     }
+                    let tmp = PathBuf::from(format!("{}.part", output.display()));
+                    fs::write(&tmp, &plaintext)?;
+                    if output.exists() {
+                        fs::remove_file(&output)?;
+                    }
+                    fs::rename(&tmp, &output)
+                        .with_context(|| format!("写入输出文件失败: {}", output.display()))?;
+                    info!(
+                        "[Download] 完成: book_id={} manifest_id={} size={} chunks={} output={}",
+                        dl.manifest.book_id,
+                        dl.manifest_id,
+                        plaintext.len(),
+                        dl.total,
+                        output.display()
+                    );
+                    dl.output_written = Some(output.clone());
+                    if let (Some(download_id), Some(relay)) =
+                        (dl.ledger_download_id.clone(), dl.ledger_relay)
+                    {
+                        if !dl.ledger_settled {
+                            let req_id = swarm.behaviour_mut().ledger.send_request(
+                                &relay,
+                                LedgerRequest::SettleDownload {
+                                    download_id,
+                                    acks: dl.ledger_acks.clone(),
+                                },
+                            );
+                            dl.ledger_settle_request = Some(req_id);
+                            dl.ledger_settle_sent_at = Some(Instant::now());
+                            dl.ledger_settled = true;
+                        }
+                    }
+                    output
+                };
+
+                if dl.ledger_download_id.is_none() {
+                    return Ok(TaskDrive::Finished(Some(download_completion_summary(
+                        &output,
+                        ledger_enabled,
+                        None,
+                        None,
+                        None,
+                    ))));
                 }
-                let tmp = PathBuf::from(format!("{}.part", output.display()));
-                fs::write(&tmp, &plaintext)?;
-                if output.exists() {
-                    fs::remove_file(&output)?;
+                if let Some(outcome) = dl.ledger_settlement.as_ref() {
+                    return Ok(TaskDrive::Finished(Some(download_completion_summary(
+                        &output,
+                        true,
+                        dl.ledger_price_units,
+                        Some(outcome),
+                        None,
+                    ))));
                 }
-                fs::rename(&tmp, &output)
-                    .with_context(|| format!("写入输出文件失败: {}", output.display()))?;
-                info!(
-                    "[Download] 完成: book_id={} manifest_id={} size={} chunks={} output={}",
-                    dl.manifest.book_id,
-                    dl.manifest_id,
-                    plaintext.len(),
-                    dl.total,
-                    output.display()
-                );
-                if let (Some(download_id), Some(relay)) =
-                    (dl.ledger_download_id.clone(), dl.ledger_relay)
+                if dl.ledger_settle_error.is_some()
+                    || dl
+                        .ledger_settle_sent_at
+                        .is_some_and(|sent| sent.elapsed() > Duration::from_secs(10))
                 {
-                    if !dl.ledger_settled {
-                        let _ = swarm.behaviour_mut().ledger.send_request(
-                            &relay,
-                            LedgerRequest::SettleDownload {
-                                download_id,
-                                acks: dl.ledger_acks.clone(),
-                            },
-                        );
-                        dl.ledger_settled = true;
-                    }
+                    return Ok(TaskDrive::Finished(Some(download_completion_summary(
+                        &output,
+                        true,
+                        dl.ledger_price_units,
+                        None,
+                        dl.ledger_settle_error.as_deref(),
+                    ))));
                 }
-                return Ok(TaskDrive::Finished(None));
+                return Ok(TaskDrive::Continue);
+            }
+
+            // Gate remote chunk fetches until the relay confirms escrow lock so
+            // failed/unfunded downloads never pull remote chunks beforehand.
+            if ledger_enabled && !dl.ledger_open_confirmed {
+                return Ok(TaskDrive::Continue);
             }
 
             if dl.last_progress.elapsed() > DOWNLOAD_STALL_TIMEOUT {
@@ -1557,7 +1654,17 @@ pub(crate) fn drive_task(
             if budget == 0 {
                 return Ok(TaskDrive::Continue);
             }
-            let provider = ZeroCostPaymentProvider;
+            let ticket_provider = dl.ledger_ticket.as_ref().map(|ticket| TicketPaymentProvider {
+                ticket,
+                price_units: dl
+                    .ledger_price_units
+                    .unwrap_or(arcanet_ledger::UNITS_PER_ARC),
+            });
+            let zero_provider = ZeroCostPaymentProvider;
+            let provider: &dyn PaymentProvider = match &ticket_provider {
+                Some(tp) => tp,
+                None => &zero_provider,
+            };
             let k = dl.manifest.erasure.data_shards as usize;
             let stripes = dl.manifest.stripes.clone();
 
@@ -2030,18 +2137,12 @@ pub(crate) fn drive_task(
                     }
                 },
             )?;
-            if !report.imported_books.is_empty()
-                && std::env::var("ARCANET_LEDGER_ENABLED")
-                    .map(|value| value == "1")
-                    .unwrap_or(false)
-            {
-                let relay = bootstraps
-                    .iter()
-                    .filter_map(|addr| match addr.iter().last() {
-                        Some(Protocol::P2p(id)) => Some(id),
-                        _ => None,
-                    })
-                    .find(|id| swarm.is_connected(id));
+            if !report.imported_books.is_empty() && obs.ledger_enabled {
+                let relay = crate::ledger_sync::select_ledger_relay(
+                    bootstraps,
+                    swarm,
+                    obs.primary_ledger_relay,
+                );
                 if let Some(relay) = relay {
                     let books = report.imported_books.clone();
                     let _ = swarm
@@ -2283,13 +2384,21 @@ pub(crate) fn task_to_state(
                 expected_md5: None,
                 ledger_download_id: None,
                 ledger_relay: None,
+                ledger_price_units: None,
+                ledger_ticket: None,
                 pending_buyer_acks: Vec::new(),
                 ledger_acks: Vec::new(),
                 ledger_open_request: None,
                 ledger_open_sent_at: None,
+                ledger_wait_started: None,
                 ledger_open_confirmed: false,
                 ledger_failure: None,
                 ledger_settled: false,
+                ledger_settle_request: None,
+                ledger_settle_sent_at: None,
+                ledger_settlement: None,
+                ledger_settle_error: None,
+                output_written: None,
             })
         }
         PeerTask::Probe(opts) => PeerTaskState::Probing(ProbeRun {
@@ -2298,5 +2407,68 @@ pub(crate) fn task_to_state(
         }),
         PeerTask::Rebalance(opts) => PeerTaskState::Rebalancing(initial_rebalance_run(opts)),
     })
+}
+
+struct TicketPaymentProvider<'a> {
+    ticket: &'a DownloadTicket,
+    price_units: u64,
+}
+
+impl PaymentProvider for TicketPaymentProvider<'_> {
+    fn authorize(&self) -> Vec<u8> {
+        cbor4ii::serde::to_vec(Vec::new(), self.ticket).unwrap_or_default()
+    }
+
+    fn billed_ac(&self) -> f64 {
+        self.price_units as f64 / arcanet_ledger::UNITS_PER_ARC as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_completion_summary_formats_free_local_and_settled_outcomes() {
+        let out = Path::new("downloads/book.pdf");
+        assert_eq!(
+            download_completion_summary(out, false, None, None, None),
+            "下载完成：downloads/book.pdf"
+        );
+        assert_eq!(
+            download_completion_summary(out, true, None, None, None),
+            "下载完成（本地命中全部分片，未扣费）：downloads/book.pdf"
+        );
+
+        let mut payouts = std::collections::BTreeMap::new();
+        payouts.insert("peerA".to_string(), 50_000_000);
+        let outcome = arcanet_ledger::SettlementOutcome {
+            provider_payouts: payouts,
+            random_peer: Some(("peerB".into(), 15_000_000)),
+            random_relay: Some(("relay1".into(), 5_000_000)),
+            burned_units: 30_000_000,
+            refund_units: 0,
+        };
+        let summary = download_completion_summary(
+            out,
+            true,
+            Some(100_000_000),
+            Some(&outcome),
+            None,
+        );
+        assert!(summary.contains("锁定 1 ARC"));
+        assert!(summary.contains("提供者 0.5 ARC"));
+        assert!(summary.contains("随机奖励 0.2 ARC"));
+        assert!(summary.contains("销毁 0.3 ARC"));
+
+        let fallback = download_completion_summary(
+            out,
+            true,
+            Some(100_000_000),
+            None,
+            Some("timeout"),
+        );
+        assert!(fallback.contains("结算回执待确认：timeout"));
+    }
 }
 

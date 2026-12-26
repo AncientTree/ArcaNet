@@ -1,11 +1,11 @@
 //! Public VPS relay/bootstrap node loop and peer bookkeeping.
 
 use crate::chunk::{self, ChunkBehaviour, ChunkProtocolRequest, ChunkProtocolResponse};
-use crate::ledger_protocol::{self, LedgerBehaviour, LedgerResponse};
+use crate::ledger_protocol::{self, LedgerBehaviour, LedgerRequest, LedgerResponse};
 use crate::ledger_sync::{
-    apply_runtime_ledger_params, handle_ledger_request, load_catalog_snapshot,
-    load_manifest_registry, resolve_data_path, sign_checkpoint_response, LedgerCommand,
-    PendingStorageChallenge, LEDGER_COMMAND_TX,
+    apply_runtime_ledger_params, handle_ledger_request_with_merkle, is_readonly_mirror_blocked,
+    load_catalog_snapshot, load_manifest_registry, resolve_data_path, sign_relay_ledger_response,
+    verify_and_apply_snapshot, LedgerCommand, PendingStorageChallenge, LEDGER_COMMAND_TX,
 };
 use crate::peer::{allow_listen_addr, relay_agent_version, response_summary};
 use crate::types::{
@@ -18,7 +18,7 @@ use libp2p::{
     identity::Keypair,
     kad, noise, ping, relay,
     request_response,
-    swarm::{NetworkBehaviour, SwarmEvent},
+    swarm::{dial_opts::DialOpts, NetworkBehaviour, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,17 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tracing::{info, warn};
+
+fn primary_relay_dial_opts(primary_peer: PeerId, primary_addrs: &[Multiaddr]) -> DialOpts {
+    if primary_addrs.is_empty() {
+        DialOpts::peer_id(primary_peer).build()
+    } else {
+        DialOpts::peer_id(primary_peer)
+            .addresses(primary_addrs.to_vec())
+            .extend_addresses_through_behaviour()
+            .build()
+    }
+}
 
 /// 1. 公网 VPS 引导 + 中继节点行为
 #[derive(NetworkBehaviour)]
@@ -223,13 +234,51 @@ pub async fn run_relay_node(
     } else {
         None
     };
+    let configured_primary = if ledger_config.primary_relay.trim().is_empty() {
+        None
+    } else {
+        match ledger_config.primary_relay.trim().parse::<PeerId>() {
+            Ok(pid) => Some(pid),
+            Err(e) => {
+                warn!(
+                    "[Ledger] ledger.primary_relay '{}' 不是有效 PeerId: {e}",
+                    ledger_config.primary_relay
+                );
+                None
+            }
+        }
+    };
+    let mirror_of = configured_primary.filter(|pid| *pid != local_peer_id);
+    let primary_addrs: Vec<Multiaddr> = ledger_config
+        .primary_relay_addrs
+        .iter()
+        .filter_map(|raw| match raw.trim().parse::<Multiaddr>() {
+            Ok(addr) => Some(addr),
+            Err(e) => {
+                warn!("[Ledger] 无效的 primary_relay_addrs '{}': {e}", raw);
+                None
+            }
+        })
+        .collect();
+    if let Some(primary_peer) = mirror_of {
+        if ledger_engine.is_some() {
+            if let Err(e) = swarm.dial(primary_relay_dial_opts(primary_peer, &primary_addrs)) {
+                warn!("[Ledger] 连接主账本中继 {} 失败: {e}", primary_peer);
+            }
+        }
+    }
     if let Some(engine) = &ledger_engine {
+        let role_label = match mirror_of {
+            Some(primary_peer) => format!("mirror-of:{primary_peer}"),
+            None if ledger_config.allow_single_relay => "primary-single-relay-testnet".into(),
+            None => "primary".into(),
+        };
         info!(
-            "[Relay] 仅中继/发现模式，不存储书籍分片或 Manifest；已记录 {} 个见过 PeerId；账本网络={} genesis={} mode={} online_interval={}-{}s",
+            "[Relay] 仅中继/发现模式，不存储书籍分片或 Manifest；已记录 {} 个见过 PeerId；账本网络={} genesis={} role={} online_interval={}-{}s",
             seen_peers.len(),
             engine.network_id,
             short_id(&engine.genesis_hash),
-            if ledger_config.allow_single_relay { "single-relay-testnet" } else { "ledger-enabled" },
+            role_label,
             engine.params.online_interval_min_secs,
             engine.params.online_interval_max_secs,
         );
@@ -240,6 +289,9 @@ pub async fn run_relay_node(
         );
     }
     let mut ledger_challenges: HashMap<String, PendingStorageChallenge> = HashMap::new();
+    let mut ledger_merkle_roots: HashMap<String, [u8; 32]> = HashMap::new();
+    let mut mirror_sync_request: Option<request_response::OutboundRequestId> = None;
+    let mut next_mirror_sync_due = Instant::now();
     let mut ledger_tick = tokio::time::interval(Duration::from_secs(1));
     let initial_interval = ledger_engine
         .as_ref()
@@ -337,25 +389,35 @@ pub async fn run_relay_node(
                 request_response::Event::ResponseSent { .. } => {}
             },
             SwarmEvent::Behaviour(RelayBehaviourEvent::Ledger(event)) => match event {
-                request_response::Event::Message { peer, message } => {
-                    if let request_response::Message::Request {
+                request_response::Event::Message { peer, message } => match message {
+                    request_response::Message::Request {
                         request, channel, ..
-                    } = message
-                    {
-                        let response = match ledger_engine.as_mut() {
-                            Some(engine) => handle_ledger_request(
-                                peer,
-                                request,
-                                engine,
-                                &mut ledger_challenges,
-                                &ledger_path,
-                            ),
-                            None => LedgerResponse::Error {
-                                message: "ledger disabled on this relay".into(),
-                            },
+                    } => {
+                        let response = if let Some(primary_peer) =
+                            mirror_of.filter(|_| is_readonly_mirror_blocked(&request))
+                        {
+                            LedgerResponse::Error {
+                                message: format!(
+                                    "mirror relay is read-only; send mutations to primary relay {primary_peer}"
+                                ),
+                            }
+                        } else {
+                            match ledger_engine.as_mut() {
+                                Some(engine) => handle_ledger_request_with_merkle(
+                                    peer,
+                                    request,
+                                    engine,
+                                    &mut ledger_challenges,
+                                    &mut ledger_merkle_roots,
+                                    &ledger_path,
+                                ),
+                                None => LedgerResponse::Error {
+                                    message: "ledger disabled on this relay".into(),
+                                },
+                            }
                         };
                         let response =
-                            sign_checkpoint_response(response, &relay_keypair, &local_peer_id);
+                            sign_relay_ledger_response(response, &relay_keypair, &local_peer_id);
                         if let Err(e) = swarm
                             .behaviour_mut()
                             .ledger
@@ -364,8 +426,47 @@ pub async fn run_relay_node(
                             warn!("[Ledger] 响应发送失败 peer={} err={:?}", peer, e);
                         }
                     }
-                }
-                request_response::Event::OutboundFailure { peer, error, .. } => {
+                    request_response::Message::Response {
+                        request_id,
+                        response,
+                    } => {
+                        if Some(request_id) == mirror_sync_request {
+                            mirror_sync_request = None;
+                            if let (Some(primary_peer), Some(engine)) =
+                                (mirror_of, ledger_engine.as_mut())
+                            {
+                                match verify_and_apply_snapshot(
+                                    &response,
+                                    &primary_peer,
+                                    &ledger_path,
+                                ) {
+                                    Ok(Some(updated)) => {
+                                        info!(
+                                            "[Ledger] 镜像账本已从主中继 {} 同步 (seq={} checkpoint={})",
+                                            primary_peer,
+                                            updated.event_count(),
+                                            short_id(&updated.checkpoint_hash())
+                                        );
+                                        *engine = updated;
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        warn!("[Ledger] 主中继快照同步失败: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                request_response::Event::OutboundFailure {
+                    request_id,
+                    peer,
+                    error,
+                    ..
+                } => {
+                    if Some(request_id) == mirror_sync_request {
+                        mirror_sync_request = None;
+                    }
                     warn!("[Ledger] 出站请求失败 peer={} err={}", peer, error);
                 }
                 request_response::Event::InboundFailure { peer, error, .. } => {
@@ -378,20 +479,31 @@ pub async fn run_relay_node(
             }
             _ = relay_cmd_tick.tick() => {
                 while let Ok(command) = relay_cmd_rx.try_recv() {
-                    let response = match ledger_engine.as_mut() {
-                        Some(engine) => handle_ledger_request(
-                            local_peer_id,
-                            command.request,
-                            engine,
-                            &mut ledger_challenges,
-                            &ledger_path,
-                        ),
-                        None => LedgerResponse::Error {
-                            message: "ledger disabled on this relay".into(),
-                        },
+                    let response = if let Some(primary_peer) =
+                        mirror_of.filter(|_| is_readonly_mirror_blocked(&command.request))
+                    {
+                        LedgerResponse::Error {
+                            message: format!(
+                                "mirror relay is read-only; send mutations to primary relay {primary_peer}"
+                            ),
+                        }
+                    } else {
+                        match ledger_engine.as_mut() {
+                            Some(engine) => handle_ledger_request_with_merkle(
+                                local_peer_id,
+                                command.request,
+                                engine,
+                                &mut ledger_challenges,
+                                &mut ledger_merkle_roots,
+                                &ledger_path,
+                            ),
+                            None => LedgerResponse::Error {
+                                message: "ledger disabled on this relay".into(),
+                            },
+                        }
                     };
                     let response =
-                        sign_checkpoint_response(response, &relay_keypair, &local_peer_id);
+                        sign_relay_ledger_response(response, &relay_keypair, &local_peer_id);
                     let _ = command.reply.send(response);
                 }
             }
@@ -399,7 +511,33 @@ pub async fn run_relay_node(
                 ledger_challenges.retain(|_, challenge| {
                     challenge.created.elapsed() < Duration::from_secs(300)
                 });
-                if let Some(engine) = ledger_engine.as_mut() {
+                if let Some(primary_peer) = mirror_of {
+                    if let Some(engine) = ledger_engine.as_ref() {
+                        if Instant::now() >= next_mirror_sync_due {
+                            if swarm.is_connected(&primary_peer) {
+                                if mirror_sync_request.is_none() {
+                                    let req_id = swarm.behaviour_mut().ledger.send_request(
+                                        &primary_peer,
+                                        LedgerRequest::SyncSnapshot {
+                                            after_seq: engine.event_count(),
+                                        },
+                                    );
+                                    mirror_sync_request = Some(req_id);
+                                }
+                            } else {
+                                if let Err(e) =
+                                    swarm.dial(primary_relay_dial_opts(primary_peer, &primary_addrs))
+                                {
+                                    warn!(
+                                        "[Ledger] 重连主账本中继 {} 失败: {e}",
+                                        primary_peer
+                                    );
+                                }
+                            }
+                            next_mirror_sync_due = Instant::now() + Duration::from_secs(30);
+                        }
+                    }
+                } else if let Some(engine) = ledger_engine.as_mut() {
                     let relay_slot = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_secs() / 300)

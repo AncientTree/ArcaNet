@@ -1,11 +1,18 @@
 //! Arca Credit (ARC) relay ledger handlers and peer inventory/manifest sync.
 
-use crate::ledger_protocol::{self, LedgerBehaviour, LedgerRequest, LedgerResponse};
+use crate::ledger_protocol::{self, DownloadTicket, LedgerBehaviour, LedgerRequest, LedgerResponse};
 use crate::peer::is_chunk_filename;
 use crate::types::short_id;
 use arcanet_core::ManifestEnvelope;
 use arcanet_storage::Vault;
-use libp2p::{identity::Keypair, request_response::OutboundRequestId, PeerId};
+use libp2p::{
+    identity::Keypair,
+    multiaddr::Protocol,
+    request_response::OutboundRequestId,
+    swarm::{NetworkBehaviour, Swarm},
+    Multiaddr, PeerId,
+};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -90,6 +97,318 @@ pub(crate) fn sign_checkpoint_response(
         }
         other => other,
     }
+}
+
+pub(crate) fn sign_relay_ledger_response(
+    response: LedgerResponse,
+    keypair: &Keypair,
+    relay_peer: &PeerId,
+) -> LedgerResponse {
+    match sign_checkpoint_response(response, keypair, relay_peer) {
+        LedgerResponse::DownloadOpened {
+            download_id,
+            price_units,
+            ticket: Some(mut ticket),
+        } => {
+            ticket.relay = relay_peer.to_string();
+            let payload = ledger_protocol::download_ticket_payload(
+                &ticket.download_id,
+                &ticket.buyer,
+                &ticket.manifest_id,
+                &ticket.relay,
+                ticket.expires_unix,
+            );
+            ticket.relay_signature = keypair.sign(&payload).unwrap_or_default();
+            LedgerResponse::DownloadOpened {
+                download_id,
+                price_units,
+                ticket: Some(ticket),
+            }
+        }
+        LedgerResponse::Snapshot {
+            network_id,
+            genesis_hash,
+            seq,
+            checkpoint_hash,
+            state_json,
+            ..
+        } => {
+            let state_blake3 = blake3::hash(&state_json).to_hex().to_string();
+            let payload = ledger_protocol::snapshot_payload(
+                &network_id,
+                &genesis_hash,
+                seq,
+                &checkpoint_hash,
+                &state_blake3,
+            );
+            LedgerResponse::Snapshot {
+                primary_relay: relay_peer.to_string(),
+                network_id,
+                genesis_hash,
+                seq,
+                checkpoint_hash,
+                state_json,
+                relay_signature: keypair.sign(&payload).unwrap_or_default(),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Pick the connected ledger relay, preferring `primary` when connected so
+/// mutations land on the authoritative primary relay before falling back to
+/// another connected bootstrap relay (e.g. a read-only mirror).
+pub(crate) fn select_ledger_relay<B: NetworkBehaviour>(
+    bootstraps: &[Multiaddr],
+    swarm: &Swarm<B>,
+    primary: Option<PeerId>,
+) -> Option<PeerId> {
+    let local = *swarm.local_peer_id();
+    if let Some(primary_id) = primary {
+        if primary_id != local && swarm.is_connected(&primary_id) {
+            return Some(primary_id);
+        }
+    }
+    bootstraps
+        .iter()
+        .filter_map(|addr| match addr.iter().last() {
+            Some(Protocol::P2p(id)) if id != local => Some(id),
+            _ => None,
+        })
+        .find(|id| swarm.is_connected(id))
+}
+
+pub(crate) fn is_readonly_mirror_blocked(request: &LedgerRequest) -> bool {
+    !matches!(
+        request,
+        LedgerRequest::QueryAccount
+            | LedgerRequest::QueryAccountOf { .. }
+            | LedgerRequest::QueryCheckpoint
+            | LedgerRequest::QueryHistory { .. }
+            | LedgerRequest::QueryDetails { .. }
+            | LedgerRequest::SyncSnapshot { .. }
+    )
+}
+
+pub(crate) fn verify_and_apply_snapshot(
+    response: &LedgerResponse,
+    expected_primary: &PeerId,
+    ledger_path: &Path,
+) -> Result<Option<arcanet_ledger::LedgerEngine>, String> {
+    match response {
+        LedgerResponse::Ok { .. } => Ok(None),
+        LedgerResponse::Snapshot {
+            primary_relay,
+            network_id,
+            genesis_hash,
+            seq,
+            checkpoint_hash,
+            state_json,
+            relay_signature,
+        } => {
+            let signer = primary_relay
+                .parse::<PeerId>()
+                .map_err(|_| "invalid primary relay peer id in snapshot".to_string())?;
+            if &signer != expected_primary {
+                return Err("snapshot signer mismatch".into());
+            }
+            let public_key = peer_public_key(&signer)
+                .ok_or_else(|| "unsupported primary relay key in snapshot".to_string())?;
+            let state_blake3 = blake3::hash(state_json).to_hex().to_string();
+            let payload = ledger_protocol::snapshot_payload(
+                network_id,
+                genesis_hash,
+                *seq,
+                checkpoint_hash,
+                &state_blake3,
+            );
+            if !public_key.verify(&payload, relay_signature) {
+                return Err("invalid primary relay signature on ledger snapshot".into());
+            }
+            let engine: arcanet_ledger::LedgerEngine = serde_json::from_slice(state_json)
+                .map_err(|e| format!("corrupt ledger snapshot json: {e}"))?;
+            if engine.network_id != *network_id
+                || engine.genesis_hash != *genesis_hash
+                || engine.event_count() != *seq
+                || engine.checkpoint_hash() != *checkpoint_hash
+            {
+                return Err("ledger snapshot metadata does not match engine state".into());
+            }
+            engine.save(ledger_path)?;
+            Ok(Some(engine))
+        }
+        LedgerResponse::Error { message } => Err(message.clone()),
+        other => Err(format!("unexpected snapshot response: {other:?}")),
+    }
+}
+
+pub(crate) fn verify_download_voucher(
+    voucher: &[u8],
+    requester: &PeerId,
+    trusted_relays: &HashSet<PeerId>,
+    now_unix: u64,
+) -> Result<(), String> {
+    if voucher.is_empty() {
+        return Err("missing payment voucher".into());
+    }
+    let ticket: DownloadTicket = cbor4ii::serde::from_slice(voucher)
+        .map_err(|_| "invalid payment voucher encoding".to_string())?;
+    if ticket.buyer != requester.to_string() {
+        return Err("voucher buyer mismatch".into());
+    }
+    if now_unix > ticket.expires_unix.saturating_add(60) {
+        return Err("payment voucher expired".into());
+    }
+    let relay_peer = ticket
+        .relay
+        .parse::<PeerId>()
+        .map_err(|_| "invalid relay peer id in voucher".to_string())?;
+    if !trusted_relays.is_empty() && !trusted_relays.contains(&relay_peer) {
+        return Err("untrusted relay in payment voucher".into());
+    }
+    let public_key =
+        peer_public_key(&relay_peer).ok_or_else(|| "unsupported relay key in voucher".to_string())?;
+    let payload = ledger_protocol::download_ticket_payload(
+        &ticket.download_id,
+        &ticket.buyer,
+        &ticket.manifest_id,
+        &ticket.relay,
+        ticket.expires_unix,
+    );
+    if !public_key.verify(&payload, &ticket.relay_signature) {
+        return Err("invalid relay signature in payment voucher".into());
+    }
+    Ok(())
+}
+
+pub(crate) const SUBCHUNK_SIZE: usize = 4096;
+pub(crate) const MAX_CACHED_MERKLE_ROOTS: usize = 65_536;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SubchunkMerkleProof {
+    pub leaf_index: usize,
+    pub total_leaves: usize,
+    pub siblings: Vec<([u8; 32], bool)>,
+}
+
+fn merkle_hash_leaf(data: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&[0x00]);
+    hasher.update(data);
+    *hasher.finalize().as_bytes()
+}
+
+fn merkle_hash_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&[0x01]);
+    hasher.update(left);
+    hasher.update(right);
+    *hasher.finalize().as_bytes()
+}
+
+pub(crate) fn compute_subchunk_merkle_root(chunk: &[u8]) -> [u8; 32] {
+    let mut level: Vec<[u8; 32]> = if chunk.is_empty() {
+        vec![merkle_hash_leaf(&[])]
+    } else {
+        chunk.chunks(SUBCHUNK_SIZE).map(merkle_hash_leaf).collect()
+    };
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            if pair.len() == 2 {
+                next.push(merkle_hash_node(&pair[0], &pair[1]));
+            } else {
+                next.push(pair[0]);
+            }
+        }
+        level = next;
+    }
+    level[0]
+}
+
+pub(crate) fn build_subchunk_merkle_proof(chunk: &[u8], nonce: u64) -> (Vec<u8>, Vec<u8>) {
+    let leaves: Vec<&[u8]> = if chunk.is_empty() {
+        vec![&[][..]]
+    } else {
+        chunk.chunks(SUBCHUNK_SIZE).collect()
+    };
+    let total_leaves = leaves.len();
+    let leaf_index = (nonce as usize) % total_leaves;
+    let leaf_data = leaves[leaf_index].to_vec();
+    let mut level: Vec<[u8; 32]> = leaves.iter().map(|c| merkle_hash_leaf(c)).collect();
+    let mut idx = leaf_index;
+    let mut siblings = Vec::new();
+    while level.len() > 1 {
+        if idx % 2 == 0 {
+            if idx + 1 < level.len() {
+                siblings.push((level[idx + 1], true));
+            }
+        } else {
+            siblings.push((level[idx - 1], false));
+        }
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            if pair.len() == 2 {
+                next.push(merkle_hash_node(&pair[0], &pair[1]));
+            } else {
+                next.push(pair[0]);
+            }
+        }
+        level = next;
+        idx /= 2;
+    }
+    let proof = SubchunkMerkleProof {
+        leaf_index,
+        total_leaves,
+        siblings,
+    };
+    let proof_bytes = cbor4ii::serde::to_vec(Vec::new(), &proof).unwrap_or_default();
+    (leaf_data, proof_bytes)
+}
+
+pub(crate) fn verify_subchunk_merkle_proof(
+    leaf_data: &[u8],
+    proof_bytes: &[u8],
+    nonce: u64,
+    expected_root: &[u8; 32],
+) -> bool {
+    if leaf_data.len() > SUBCHUNK_SIZE || proof_bytes.is_empty() {
+        return false;
+    }
+    let Ok(proof) = cbor4ii::serde::from_slice::<SubchunkMerkleProof>(proof_bytes) else {
+        return false;
+    };
+    if proof.total_leaves == 0 || proof.leaf_index != (nonce as usize) % proof.total_leaves {
+        return false;
+    }
+    let mut idx = proof.leaf_index;
+    let mut len = proof.total_leaves;
+    let mut sib_iter = proof.siblings.iter();
+    let mut cur = merkle_hash_leaf(leaf_data);
+    while len > 1 {
+        if idx % 2 == 0 {
+            if idx + 1 < len {
+                let Some((sib, is_right)) = sib_iter.next() else {
+                    return false;
+                };
+                if !*is_right {
+                    return false;
+                }
+                cur = merkle_hash_node(&cur, sib);
+            }
+        } else {
+            let Some((sib, is_right)) = sib_iter.next() else {
+                return false;
+            };
+            if *is_right {
+                return false;
+            }
+            cur = merkle_hash_node(sib, &cur);
+        }
+        idx /= 2;
+        len = len.div_ceil(2);
+    }
+    sib_iter.next().is_none() && &cur == expected_root
 }
 
 pub(crate) fn collect_legacy_ledger_inventory(
@@ -439,6 +758,42 @@ pub(crate) struct PendingStorageChallenge {
     pub(crate) peer: String,
     pub(crate) chunk_id: String,
     pub(crate) created: Instant,
+    pub(crate) nonce: u64,
+    pub(crate) expected_merkle_root: Option<[u8; 32]>,
+}
+
+fn issue_storage_challenge(
+    peer_id: String,
+    chunk_id: String,
+    nonce: u64,
+    challenges: &mut HashMap<String, PendingStorageChallenge>,
+    merkle_roots: &HashMap<String, [u8; 32]>,
+) -> LedgerResponse {
+    let challenge_id = blake3::hash(format!("{peer_id}|{chunk_id}|{nonce}").as_bytes())
+        .to_hex()
+        .to_string();
+    let expected_merkle_root = merkle_roots.get(&chunk_id).copied();
+    let proof_mode = if expected_merkle_root.is_some() {
+        "subchunk_merkle".to_string()
+    } else {
+        "chunk".to_string()
+    };
+    challenges.insert(
+        challenge_id.clone(),
+        PendingStorageChallenge {
+            peer: peer_id,
+            chunk_id: chunk_id.clone(),
+            created: Instant::now(),
+            nonce,
+            expected_merkle_root,
+        },
+    );
+    LedgerResponse::StorageChallenge {
+        challenge_id,
+        chunk_id,
+        nonce,
+        proof_mode,
+    }
 }
 
 pub(crate) fn whitelisted_chunks_for(
@@ -461,11 +816,31 @@ pub(crate) fn whitelisted_chunks_for(
     out
 }
 
+#[allow(dead_code)]
 pub(crate) fn handle_ledger_request(
     peer: PeerId,
     request: LedgerRequest,
     engine: &mut arcanet_ledger::LedgerEngine,
     challenges: &mut HashMap<String, PendingStorageChallenge>,
+    ledger_path: &Path,
+) -> LedgerResponse {
+    let mut merkle_roots = HashMap::new();
+    handle_ledger_request_with_merkle(
+        peer,
+        request,
+        engine,
+        challenges,
+        &mut merkle_roots,
+        ledger_path,
+    )
+}
+
+pub(crate) fn handle_ledger_request_with_merkle(
+    peer: PeerId,
+    request: LedgerRequest,
+    engine: &mut arcanet_ledger::LedgerEngine,
+    challenges: &mut HashMap<String, PendingStorageChallenge>,
+    merkle_roots: &mut HashMap<String, [u8; 32]>,
     ledger_path: &Path,
 ) -> LedgerResponse {
     let peer_id = peer.to_string();
@@ -691,23 +1066,7 @@ pub(crate) fn handle_ledger_request(
                 .unwrap_or(1);
             let idx = (nonce as usize) % legal_chunks.len();
             let chunk_id = legal_chunks[idx].clone();
-            let challenge_id = blake3::hash(format!("{peer_id}|{chunk_id}|{nonce}").as_bytes())
-                .to_hex()
-                .to_string();
-            challenges.insert(
-                challenge_id.clone(),
-                PendingStorageChallenge {
-                    peer: peer_id,
-                    chunk_id: chunk_id.clone(),
-                    created: Instant::now(),
-                },
-            );
-            LedgerResponse::StorageChallenge {
-                challenge_id,
-                chunk_id,
-                nonce,
-                proof_mode: "chunk".into(),
-            }
+            issue_storage_challenge(peer_id, chunk_id, nonce, challenges, merkle_roots)
         }
         LedgerRequest::InventoryBatch {
             sync_id,
@@ -758,23 +1117,7 @@ pub(crate) fn handle_ledger_request(
                 };
             };
             let chunk_id = arcanet_ledger::encode_chunk_id_hex(&chunk_bytes);
-            let challenge_id = blake3::hash(format!("{peer_id}|{chunk_id}|{nonce}").as_bytes())
-                .to_hex()
-                .to_string();
-            challenges.insert(
-                challenge_id.clone(),
-                PendingStorageChallenge {
-                    peer: peer_id,
-                    chunk_id: chunk_id.clone(),
-                    created: Instant::now(),
-                },
-            );
-            LedgerResponse::StorageChallenge {
-                challenge_id,
-                chunk_id,
-                nonce,
-                proof_mode: "chunk".into(),
-            }
+            issue_storage_challenge(peer_id, chunk_id, nonce, challenges, merkle_roots)
         }
         LedgerRequest::RequestStorageChallenge => {
             if !engine.accounts.contains_key(&peer_id) {
@@ -798,30 +1141,14 @@ pub(crate) fn handle_ledger_request(
                     message: "inventory chunk lookup failed".into(),
                 };
             };
-            let challenge_id = blake3::hash(format!("{peer_id}|{chunk_id}|{nonce}").as_bytes())
-                .to_hex()
-                .to_string();
-            challenges.insert(
-                challenge_id.clone(),
-                PendingStorageChallenge {
-                    peer: peer_id,
-                    chunk_id: chunk_id.clone(),
-                    created: Instant::now(),
-                },
-            );
-            LedgerResponse::StorageChallenge {
-                challenge_id,
-                chunk_id,
-                nonce,
-                proof_mode: "chunk".into(),
-            }
+            issue_storage_challenge(peer_id, chunk_id, nonce, challenges, merkle_roots)
         }
         LedgerRequest::SubmitStorageProof {
             challenge_id,
             chunk_id,
             data,
             proof_mode,
-            subchunk_merkle: _,
+            subchunk_merkle,
         } => {
             let Some(pending) = challenges.remove(&challenge_id) else {
                 warn!(
@@ -841,9 +1168,22 @@ pub(crate) fn handle_ledger_request(
                     message: "challenge mismatch".into(),
                 };
             }
-            let valid = proof_mode == "chunk"
-                && data.len() <= 256 * 1024
-                && blake3::hash(&data).to_hex().as_str() == chunk_id;
+            let valid = match proof_mode.as_str() {
+                "chunk" => {
+                    let ok = data.len() <= 256 * 1024
+                        && blake3::hash(&data).to_hex().as_str() == chunk_id;
+                    if ok && merkle_roots.len() < MAX_CACHED_MERKLE_ROOTS {
+                        merkle_roots
+                            .entry(chunk_id.clone())
+                            .or_insert_with(|| compute_subchunk_merkle_root(&data));
+                    }
+                    ok
+                }
+                "subchunk_merkle" => pending.expected_merkle_root.is_some_and(|root| {
+                    verify_subchunk_merkle_proof(&data, &subchunk_merkle, pending.nonce, &root)
+                }),
+                _ => false,
+            };
             let current_hour = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() / 3600)
@@ -885,6 +1225,7 @@ pub(crate) fn handle_ledger_request(
             book_size,
             download_id,
             book_id,
+            manifest_id,
         } => {
             if !engine.accounts.contains_key(&peer_id) {
                 return LedgerResponse::Error {
@@ -911,9 +1252,22 @@ pub(crate) fn handle_ledger_request(
                     if let Err(e) = save(engine) {
                         return LedgerResponse::Error { message: e };
                     }
+                    let ticket_manifest = manifest_id
+                        .or_else(|| book_id.clone())
+                        .unwrap_or_default();
+                    let expires_unix =
+                        now_unix.saturating_add(engine.params.download_timeout_secs);
                     LedgerResponse::DownloadOpened {
-                        download_id,
+                        download_id: download_id.clone(),
                         price_units: escrow.price_units,
+                        ticket: Some(DownloadTicket {
+                            download_id,
+                            buyer: peer_id.clone(),
+                            manifest_id: ticket_manifest,
+                            relay: String::new(),
+                            expires_unix,
+                            relay_signature: Vec::new(),
+                        }),
                     }
                 }
                 Err(e) => LedgerResponse::Error { message: e },
@@ -1230,6 +1584,113 @@ pub(crate) fn handle_ledger_request(
                     remaining_units: 0,
                 },
                 Err(e) => LedgerResponse::Error { message: e },
+            }
+        }
+        LedgerRequest::QueryDetails { peer } => {
+            let target = match peer
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(raw) => match raw.parse::<PeerId>() {
+                    Ok(parsed) => parsed.to_string(),
+                    Err(_) => {
+                        return LedgerResponse::Error {
+                            message: "invalid peer id".into(),
+                        };
+                    }
+                },
+                None => peer_id.clone(),
+            };
+            let current_hour = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() / 3600)
+                .unwrap_or(0);
+            let mut storage_weight_bytes = engine.peer_storage_weight(&target);
+            let storage_chunk_count = {
+                let compact = engine.compact_inventory_chunk_count(&target);
+                if compact > 0 {
+                    compact
+                } else {
+                    engine
+                        .inventories
+                        .get(&target)
+                        .map(|entries| {
+                            whitelisted_chunks_for(&target, entries, &engine.storage_registry).len()
+                        })
+                        .unwrap_or(0)
+                }
+            };
+            if storage_chunk_count == 0 {
+                storage_weight_bytes = 0;
+            }
+            let storage_valid_until_hour = engine.storage_valid_until_hour.get(&target).copied();
+            let mut import_batches: Vec<ledger_protocol::ImportBatchSummary> = engine
+                .import_batches
+                .values()
+                .filter(|batch| batch.importer == target)
+                .map(|batch| ledger_protocol::ImportBatchSummary {
+                    batch_id: batch.batch_id.clone(),
+                    book_count: batch.book_count,
+                    catalog_track: batch.catalog_track,
+                    paid_units: batch.paid_units,
+                    remaining_units: batch.remaining_units,
+                    burned_units: batch.burned_units,
+                    periods_paid: batch.periods_paid,
+                    completed: batch.completed,
+                    audit_state: format!("{:?}", batch.audit_state),
+                })
+                .collect();
+            import_batches.sort_by(|a, b| a.batch_id.cmp(&b.batch_id));
+            let active_vesting_batches = import_batches.iter().filter(|b| !b.completed).count();
+            let vesting_remaining_units = import_batches.iter().map(|b| b.remaining_units).sum();
+            let vesting_paid_units = import_batches.iter().map(|b| b.paid_units).sum();
+            let pending_demand_books = engine
+                .demand
+                .iter()
+                .filter(|(book_id, tracker)| {
+                    tracker.importer == target && !engine.rewarded_books.contains(*book_id)
+                })
+                .count();
+            LedgerResponse::Details {
+                peer: target.clone(),
+                registered: engine.accounts.contains_key(&target),
+                balance_units: engine.ledger.balance(&target),
+                download_price_units: engine.params.download_price_units,
+                storage_weight_bytes,
+                storage_chunk_count,
+                storage_valid_until_hour,
+                current_hour,
+                active_vesting_batches,
+                vesting_remaining_units,
+                vesting_paid_units,
+                import_batches,
+                pending_demand_books,
+            }
+        }
+        LedgerRequest::SyncSnapshot { after_seq } => {
+            let seq = engine.event_count();
+            if seq == after_seq && after_seq > 0 {
+                return LedgerResponse::Ok {
+                    message: "snapshot up to date".into(),
+                };
+            }
+            let state_json = match serde_json::to_vec(engine) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return LedgerResponse::Error {
+                        message: format!("serialize ledger snapshot failed: {e}"),
+                    };
+                }
+            };
+            LedgerResponse::Snapshot {
+                primary_relay: String::new(),
+                network_id: engine.network_id.clone(),
+                genesis_hash: engine.genesis_hash.clone(),
+                seq,
+                checkpoint_hash: engine.checkpoint_hash(),
+                state_json,
+                relay_signature: Vec::new(),
             }
         }
     }
@@ -1550,6 +2011,7 @@ mod ledger_handler_tests {
                 book_size: 1000,
                 download_id: "dl-test".into(),
                 book_id: None,
+                manifest_id: None,
             },
             &mut engine,
             &mut challenges,
@@ -1558,6 +2020,7 @@ mod ledger_handler_tests {
             LedgerResponse::DownloadOpened {
                 download_id,
                 price_units,
+                ..
             } => {
                 assert_eq!(price_units, arcanet_ledger::UNITS_PER_ARC);
                 download_id
@@ -1668,6 +2131,7 @@ mod ledger_handler_tests {
                     book_size: 1000,
                     download_id: download_id.clone(),
                     book_id: Some("new-book".into()),
+                    manifest_id: None,
                 },
                 &mut engine,
                 &mut challenges,
@@ -1992,6 +2456,7 @@ mod ledger_handler_tests {
                 book_size: 1000,
                 download_id: "dl-sec".into(),
                 book_id: None,
+                manifest_id: None,
             },
             &mut engine,
             &mut challenges,
@@ -2126,6 +2591,448 @@ mod ledger_handler_tests {
             400_000,
             "catalog immediate + unlocked immediate"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_details_reports_storage_vesting_and_demand() {
+        let alice = PeerId::from(Keypair::generate_ed25519().public());
+        let holder = PeerId::from(Keypair::generate_ed25519().public());
+        let dir =
+            std::env::temp_dir().join(format!("arcanet-ledger-details-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 17).unwrap();
+        let mut challenges = HashMap::new();
+        let _ = handle_ledger_request(
+            alice,
+            LedgerRequest::Register,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        engine.set_catalog(arcanet_ledger::CatalogSnapshot::from_md5s(
+            1,
+            ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()],
+        ));
+        let _ = handle_ledger_request(
+            alice,
+            LedgerRequest::ClaimCatalogImport {
+                books: vec![(
+                    "book-cat".into(),
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                )],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let _ = handle_ledger_request(
+            alice,
+            LedgerRequest::RegisterNonCatalogBook {
+                book_id: "book-pending".into(),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let chunk_id = "1".repeat(64);
+        let mut chunks = BTreeMap::new();
+        chunks.insert(chunk_id.clone(), 4096);
+        engine.register_manifest(
+            "m-details",
+            arcanet_ledger::LegalManifest {
+                chunks,
+                allowed_holders: BTreeMap::new(),
+            },
+        );
+        let _ = handle_ledger_request(
+            holder,
+            LedgerRequest::Register,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let _ = handle_ledger_request(
+            holder,
+            LedgerRequest::SubmitInventory {
+                entries: vec![arcanet_ledger::InventoryEntry {
+                    manifest_id: "m-details".into(),
+                    chunk_id: chunk_id.clone(),
+                    bytes: 4096,
+                }],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        match handle_ledger_request(
+            alice,
+            LedgerRequest::QueryDetails { peer: None },
+            &mut engine,
+            &mut challenges,
+            &path,
+        ) {
+            LedgerResponse::Details {
+                registered,
+                download_price_units,
+                active_vesting_batches,
+                vesting_paid_units,
+                vesting_remaining_units,
+                pending_demand_books,
+                ..
+            } => {
+                assert!(registered);
+                assert_eq!(
+                    download_price_units,
+                    arcanet_ledger::ArcParams::testnet().download_price_units
+                );
+                assert_eq!(active_vesting_batches, 1);
+                assert_eq!(vesting_paid_units, 200_000);
+                assert_eq!(vesting_remaining_units, 9_800_000);
+                assert_eq!(pending_demand_books, 1);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        match handle_ledger_request(
+            alice,
+            LedgerRequest::QueryDetails {
+                peer: Some(holder.to_string()),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        ) {
+            LedgerResponse::Details {
+                storage_weight_bytes,
+                storage_chunk_count,
+                ..
+            } => {
+                assert_eq!(storage_weight_bytes, 4096);
+                assert_eq!(storage_chunk_count, 1);
+            }
+            other => panic!("unexpected holder response: {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subchunk_merkle_proof_roundtrip_and_tamper_rejection() {
+        let peer_kp = Keypair::generate_ed25519();
+        let peer = PeerId::from(peer_kp.public());
+        let dir =
+            std::env::temp_dir().join(format!("arcanet-ledger-merkle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 21).unwrap();
+        let mut challenges = HashMap::new();
+        let mut merkle_roots = HashMap::new();
+        let _ = handle_ledger_request_with_merkle(
+            peer,
+            LedgerRequest::Register,
+            &mut engine,
+            &mut challenges,
+            &mut merkle_roots,
+            &path,
+        );
+        let chunk_data = vec![0x5au8; 10_000];
+        let chunk_id = blake3::hash(&chunk_data).to_hex().to_string();
+        let mut chunks = BTreeMap::new();
+        chunks.insert(chunk_id.clone(), chunk_data.len() as u64);
+        engine.register_manifest(
+            "m-merkle",
+            arcanet_ledger::LegalManifest {
+                chunks,
+                allowed_holders: BTreeMap::new(),
+            },
+        );
+        // 1st challenge uses "chunk" mode and caches the 4 KiB Merkle root.
+        let (cid1, mode1) = match handle_ledger_request_with_merkle(
+            peer,
+            LedgerRequest::SubmitInventory {
+                entries: vec![arcanet_ledger::InventoryEntry {
+                    manifest_id: "m-merkle".into(),
+                    chunk_id: chunk_id.clone(),
+                    bytes: chunk_data.len() as u64,
+                }],
+            },
+            &mut engine,
+            &mut challenges,
+            &mut merkle_roots,
+            &path,
+        ) {
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                proof_mode,
+                ..
+            } => (challenge_id, proof_mode),
+            other => panic!("unexpected challenge: {other:?}"),
+        };
+        assert_eq!(mode1, "chunk");
+        assert!(matches!(
+            handle_ledger_request_with_merkle(
+                peer,
+                LedgerRequest::SubmitStorageProof {
+                    challenge_id: cid1,
+                    chunk_id: chunk_id.clone(),
+                    data: chunk_data.clone(),
+                    proof_mode: "chunk".into(),
+                    subchunk_merkle: Vec::new(),
+                },
+                &mut engine,
+                &mut challenges,
+                &mut merkle_roots,
+                &path,
+            ),
+            LedgerResponse::StorageAccepted { .. }
+        ));
+        assert!(merkle_roots.contains_key(&chunk_id));
+
+        // 2nd challenge uses "subchunk_merkle" mode (4 KiB slice + proof).
+        let (cid2, nonce2, mode2) = match handle_ledger_request_with_merkle(
+            peer,
+            LedgerRequest::RequestStorageChallenge,
+            &mut engine,
+            &mut challenges,
+            &mut merkle_roots,
+            &path,
+        ) {
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                nonce,
+                proof_mode,
+                ..
+            } => (challenge_id, nonce, proof_mode),
+            other => panic!("unexpected renewal challenge: {other:?}"),
+        };
+        assert_eq!(mode2, "subchunk_merkle");
+        let (leaf_data, proof_bytes) = build_subchunk_merkle_proof(&chunk_data, nonce2);
+        assert!(leaf_data.len() <= SUBCHUNK_SIZE);
+        assert!(proof_bytes.len() < 512);
+        assert!(matches!(
+            handle_ledger_request_with_merkle(
+                peer,
+                LedgerRequest::SubmitStorageProof {
+                    challenge_id: cid2,
+                    chunk_id: chunk_id.clone(),
+                    data: leaf_data.clone(),
+                    proof_mode: "subchunk_merkle".into(),
+                    subchunk_merkle: proof_bytes.clone(),
+                },
+                &mut engine,
+                &mut challenges,
+                &mut merkle_roots,
+                &path,
+            ),
+            LedgerResponse::StorageAccepted { .. }
+        ));
+
+        // Tampered subchunk data must fail.
+        let (cid3, nonce3, _) = match handle_ledger_request_with_merkle(
+            peer,
+            LedgerRequest::RequestStorageChallenge,
+            &mut engine,
+            &mut challenges,
+            &mut merkle_roots,
+            &path,
+        ) {
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                nonce,
+                proof_mode,
+                ..
+            } => (challenge_id, nonce, proof_mode),
+            other => panic!("unexpected 3rd challenge: {other:?}"),
+        };
+        let (mut bad_leaf, bad_proof) = build_subchunk_merkle_proof(&chunk_data, nonce3);
+        bad_leaf[0] ^= 0xff;
+        assert!(matches!(
+            handle_ledger_request_with_merkle(
+                peer,
+                LedgerRequest::SubmitStorageProof {
+                    challenge_id: cid3,
+                    chunk_id,
+                    data: bad_leaf,
+                    proof_mode: "subchunk_merkle".into(),
+                    subchunk_merkle: bad_proof,
+                },
+                &mut engine,
+                &mut challenges,
+                &mut merkle_roots,
+                &path,
+            ),
+            LedgerResponse::Error { .. }
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_ticket_voucher_verifies_and_rejects_forgery() {
+        let relay_kp = Keypair::generate_ed25519();
+        let relay_peer = PeerId::from(relay_kp.public());
+        let buyer_kp = Keypair::generate_ed25519();
+        let buyer_peer = PeerId::from(buyer_kp.public());
+        let thief_peer = PeerId::from(Keypair::generate_ed25519().public());
+        let dir =
+            std::env::temp_dir().join(format!("arcanet-ledger-ticket-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 29).unwrap();
+        let mut challenges = HashMap::new();
+        let _ = handle_ledger_request(
+            buyer_peer,
+            LedgerRequest::Register,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let _ = handle_ledger_request(
+            buyer_peer,
+            LedgerRequest::Faucet,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let opened = handle_ledger_request(
+            buyer_peer,
+            LedgerRequest::OpenDownload {
+                book_size: 2048,
+                download_id: "dl-ticket".into(),
+                book_id: Some("b-ticket".into()),
+                manifest_id: Some("m-ticket".into()),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let signed = sign_relay_ledger_response(opened, &relay_kp, &relay_peer);
+        let ticket = match signed {
+            LedgerResponse::DownloadOpened {
+                ticket: Some(ticket),
+                ..
+            } => ticket,
+            other => panic!("expected signed DownloadTicket, got {other:?}"),
+        };
+        assert_eq!(ticket.manifest_id, "m-ticket");
+        let voucher = cbor4ii::serde::to_vec(Vec::new(), &ticket).unwrap();
+        let mut trusted = HashSet::new();
+        trusted.insert(relay_peer);
+
+        let now = ticket.expires_unix.saturating_sub(10);
+        assert!(verify_download_voucher(&voucher, &buyer_peer, &trusted, now).is_ok());
+        assert!(verify_download_voucher(&voucher, &thief_peer, &trusted, now).is_err());
+        assert!(
+            verify_download_voucher(&voucher, &buyer_peer, &trusted, ticket.expires_unix + 120)
+                .is_err()
+        );
+        assert!(verify_download_voucher(&[], &buyer_peer, &trusted, now).is_err());
+
+        let mut untrusted = HashSet::new();
+        untrusted.insert(thief_peer);
+        assert!(verify_download_voucher(&voucher, &buyer_peer, &untrusted, now).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn primary_mirror_snapshot_sync_verifies_signature_and_blocks_mirror_writes() {
+        let primary_kp = Keypair::generate_ed25519();
+        let primary_peer = PeerId::from(primary_kp.public());
+        let alice = PeerId::from(Keypair::generate_ed25519().public());
+        let dir =
+            std::env::temp_dir().join(format!("arcanet-ledger-mirror-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let primary_path = dir.join("primary/state.json");
+        let mirror_path = dir.join("mirror/state.json");
+
+        let mut primary =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 33).unwrap();
+        let mut challenges = HashMap::new();
+        let _ = handle_ledger_request(
+            alice,
+            LedgerRequest::Register,
+            &mut primary,
+            &mut challenges,
+            &primary_path,
+        );
+        let _ = handle_ledger_request(
+            alice,
+            LedgerRequest::Faucet,
+            &mut primary,
+            &mut challenges,
+            &primary_path,
+        );
+
+        let raw = handle_ledger_request(
+            primary_peer,
+            LedgerRequest::SyncSnapshot { after_seq: 0 },
+            &mut primary,
+            &mut challenges,
+            &primary_path,
+        );
+        let signed = sign_relay_ledger_response(raw, &primary_kp, &primary_peer);
+        let synced = verify_and_apply_snapshot(&signed, &primary_peer, &mirror_path)
+            .unwrap()
+            .expect("snapshot applied");
+        assert_eq!(synced.checkpoint_hash(), primary.checkpoint_hash());
+        assert_eq!(
+            synced.ledger.balance(&alice.to_string()),
+            primary.ledger.balance(&alice.to_string())
+        );
+
+        // Same sequence returns up-to-date Ok(None).
+        let up_to_date = handle_ledger_request(
+            primary_peer,
+            LedgerRequest::SyncSnapshot {
+                after_seq: primary.event_count(),
+            },
+            &mut primary,
+            &mut challenges,
+            &primary_path,
+        );
+        assert!(matches!(
+            verify_and_apply_snapshot(&up_to_date, &primary_peer, &mirror_path),
+            Ok(None)
+        ));
+
+        // Tampered snapshot fails verification.
+        if let LedgerResponse::Snapshot {
+            primary_relay,
+            network_id,
+            genesis_hash,
+            seq,
+            checkpoint_hash,
+            mut state_json,
+            relay_signature,
+        } = signed
+        {
+            state_json[0] ^= 0xff;
+            let tampered = LedgerResponse::Snapshot {
+                primary_relay,
+                network_id,
+                genesis_hash,
+                seq,
+                checkpoint_hash,
+                state_json,
+                relay_signature,
+            };
+            assert!(verify_and_apply_snapshot(&tampered, &primary_peer, &mirror_path).is_err());
+        }
+
+        // Mirror read-only guard allows queries and blocks mutations.
+        assert!(!is_readonly_mirror_blocked(&LedgerRequest::QueryAccount));
+        assert!(!is_readonly_mirror_blocked(&LedgerRequest::QueryDetails {
+            peer: None
+        }));
+        assert!(is_readonly_mirror_blocked(&LedgerRequest::Faucet));
+        assert!(is_readonly_mirror_blocked(&LedgerRequest::OpenDownload {
+            book_size: 100,
+            download_id: "dl".into(),
+            book_id: None,
+            manifest_id: None,
+        }));
         let _ = fs::remove_dir_all(&dir);
     }
 }

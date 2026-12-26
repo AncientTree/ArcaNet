@@ -3,8 +3,9 @@
 use crate::chunk::{self, ChunkBehaviour, ChunkProtocolRequest, ChunkProtocolResponse};
 use crate::ledger_protocol::{self, LedgerBehaviour, LedgerRequest, LedgerResponse};
 use crate::ledger_sync::{
-    collect_legacy_ledger_inventory, inventory_protocol_incompatible,
-    send_ledger_manifest_registrations, InventoryUpload, LedgerCommand, LEDGER_COMMAND_TX,
+    build_subchunk_merkle_proof, collect_legacy_ledger_inventory, inventory_protocol_incompatible,
+    send_ledger_manifest_registrations, verify_download_voucher, InventoryUpload, LedgerCommand,
+    LEDGER_COMMAND_TX,
 };
 use crate::manifest_store::ManifestStore;
 use crate::peer_tasks::{
@@ -34,7 +35,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{debug, error, info, warn};
@@ -186,48 +187,77 @@ pub(crate) fn prepare_local_manifest_providers(
 }
 
 
-pub(crate) fn handle_chunk_request(
+pub(crate) enum VoucherPolicy<'a> {
+    Disabled,
+    RequireRelayTicket {
+        trusted_relays: &'a HashSet<PeerId>,
+    },
+}
+
+pub(crate) fn handle_chunk_request_with_policy(
     vault: &Vault,
     manifests: &ManifestStore,
     peer: PeerId,
     request: ChunkProtocolRequest,
+    voucher_policy: VoucherPolicy<'_>,
 ) -> ChunkProtocolResponse {
     match request {
-        ChunkProtocolRequest::Get(req) => match vault.get_chunk(&req.chunk_id) {
-            Ok(Some(data)) => {
-                info!(
-                    "[Chunk] 发送分片 {} ({} 字节) -> {}",
-                    short_id(&req.chunk_id),
-                    data.len(),
-                    peer
-                );
-                ChunkProtocolResponse::Chunk {
-                    chunk_id: req.chunk_id,
-                    data,
+        ChunkProtocolRequest::Get(req) => {
+            if let VoucherPolicy::RequireRelayTicket { trusted_relays } = voucher_policy {
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if let Err(reason) =
+                    verify_download_voucher(&req.voucher, &peer, trusted_relays, now_unix)
+                {
+                    warn!(
+                        "[Chunk] 拒绝未授权分片请求 {} (请求方 {}): {}",
+                        short_id(&req.chunk_id),
+                        peer,
+                        reason
+                    );
+                    return ChunkProtocolResponse::Error {
+                        message: format!("payment voucher rejected: {reason}"),
+                    };
                 }
             }
-            Ok(None) => {
-                info!(
-                    "[Chunk] 未找到分片 {} (请求方 {})",
-                    short_id(&req.chunk_id),
-                    peer
-                );
-                ChunkProtocolResponse::NotFound {
-                    chunk_id: req.chunk_id,
+            match vault.get_chunk(&req.chunk_id) {
+                Ok(Some(data)) => {
+                    info!(
+                        "[Chunk] 发送分片 {} ({} 字节) -> {}",
+                        short_id(&req.chunk_id),
+                        data.len(),
+                        peer
+                    );
+                    ChunkProtocolResponse::Chunk {
+                        chunk_id: req.chunk_id,
+                        data,
+                    }
+                }
+                Ok(None) => {
+                    info!(
+                        "[Chunk] 未找到分片 {} (请求方 {})",
+                        short_id(&req.chunk_id),
+                        peer
+                    );
+                    ChunkProtocolResponse::NotFound {
+                        chunk_id: req.chunk_id,
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        "[Chunk] 读取本地分片 {} 失败 (请求方 {}): {}",
+                        short_id(&req.chunk_id),
+                        peer,
+                        e
+                    );
+                    ChunkProtocolResponse::Error {
+                        message: e.to_string(),
+                    }
                 }
             }
-            Err(e) => {
-                warn!(
-                    "[Chunk] 读取本地分片 {} 失败 (请求方 {}): {}",
-                    short_id(&req.chunk_id),
-                    peer,
-                    e
-                );
-                ChunkProtocolResponse::Error {
-                    message: e.to_string(),
-                }
-            }
-        },
+        }
         ChunkProtocolRequest::Put {
             chunk_id,
             data,
@@ -642,6 +672,9 @@ pub async fn run_peer_node(
     let ledger_client_enabled = std::env::var("ARCANET_LEDGER_ENABLED")
         .map(|value| value == "1")
         .unwrap_or(false);
+    let primary_ledger_relay = std::env::var("ARCANET_LEDGER_PRIMARY_RELAY")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<PeerId>().ok());
     let mut inventory_upload: Option<InventoryUpload> = None;
     let mut last_synced_inventory: Option<(usize, u64)> = None;
     let mut inventory_pending_since: Option<(usize, u64, Instant)> = None;
@@ -819,7 +852,25 @@ pub async fn run_peer_node(
                                         ChunkProtocolRequest::PutManifest { lookup_key, .. } => Some(lookup_key.clone()),
                                         _ => None,
                                     };
-                                    let response = handle_chunk_request(&vault, &manifest_store, peer, request);
+                                    let trusted_relays: HashSet<PeerId> = boot_ids
+                                        .iter()
+                                        .chain(relay_peers.iter())
+                                        .copied()
+                                        .collect();
+                                    let policy = if ledger_client_enabled {
+                                        VoucherPolicy::RequireRelayTicket {
+                                            trusted_relays: &trusted_relays,
+                                        }
+                                    } else {
+                                        VoucherPolicy::Disabled
+                                    };
+                                    let response = handle_chunk_request_with_policy(
+                                        &vault,
+                                        &manifest_store,
+                                        peer,
+                                        request,
+                                        policy,
+                                    );
                                     let stored_ok = matches!(response, ChunkProtocolResponse::Stored { .. });
                                     let manifest_ok = matches!(response, ChunkProtocolResponse::ManifestStored { .. });
                                     if let Err(e) = swarm.behaviour_mut().chunk.send_response(channel, response) {
@@ -1082,17 +1133,26 @@ pub async fn run_peer_node(
                                     LedgerResponse::StorageChallenge {
                                         challenge_id,
                                         chunk_id,
-                                        ..
+                                        nonce,
+                                        proof_mode,
                                     } => match vault.get_chunk(&chunk_id) {
                                         Ok(Some(data)) => {
+                                            let (proof_mode, data, subchunk_merkle) =
+                                                if proof_mode == "subchunk_merkle" {
+                                                    let (leaf, proof) =
+                                                        build_subchunk_merkle_proof(&data, nonce);
+                                                    ("subchunk_merkle".into(), leaf, proof)
+                                                } else {
+                                                    ("chunk".into(), data, Vec::new())
+                                                };
                                             let _ = swarm.behaviour_mut().ledger.send_request(
                                                 &peer,
                                                 LedgerRequest::SubmitStorageProof {
                                                     challenge_id,
                                                     chunk_id,
                                                     data,
-                                                    proof_mode: "chunk".into(),
-                                                    subchunk_merkle: Vec::new(),
+                                                    proof_mode,
+                                                    subchunk_merkle,
                                                 },
                                             );
                                         }
@@ -1122,7 +1182,11 @@ pub async fn run_peer_node(
                                             debug!("[Ledger] 存储挑战续期跳过: {message}");
                                         }
                                     }
-                                    LedgerResponse::DownloadOpened { download_id, .. } => {
+                                    LedgerResponse::DownloadOpened {
+                                        download_id,
+                                        price_units,
+                                        ticket,
+                                    } => {
                                         if let Some(PeerTaskState::Downloading(dl)) =
                                             task_state.as_mut()
                                         {
@@ -1131,6 +1195,21 @@ pub async fn run_peer_node(
                                             {
                                                 dl.ledger_open_confirmed = true;
                                                 dl.ledger_open_request = None;
+                                                dl.ledger_price_units = Some(price_units);
+                                                dl.ledger_ticket = ticket;
+                                            }
+                                        }
+                                    }
+                                    LedgerResponse::Settlement(outcome) => {
+                                        if let Some(PeerTaskState::Downloading(dl)) =
+                                            task_state.as_mut()
+                                        {
+                                            if dl.ledger_settle_request == Some(request_id)
+                                                || (dl.ledger_settled
+                                                    && dl.ledger_settlement.is_none())
+                                            {
+                                                dl.ledger_settle_request = None;
+                                                dl.ledger_settlement = Some(outcome);
                                             }
                                         }
                                     }
@@ -1145,7 +1224,11 @@ pub async fn run_peer_node(
                                             task_state.as_mut()
                                         {
                                             if dl.ledger_open_request == Some(request_id) {
-                                                dl.ledger_failure = Some(message);
+                                                dl.ledger_failure = Some(message.clone());
+                                            }
+                                            if dl.ledger_settle_request == Some(request_id) {
+                                                dl.ledger_settle_request = None;
+                                                dl.ledger_settle_error = Some(message);
                                             }
                                         }
                                     }
@@ -1203,6 +1286,11 @@ pub async fn run_peer_node(
                                 if dl.ledger_open_request == Some(request_id) {
                                     dl.ledger_failure =
                                         Some(format!("托管请求发送失败: {error}"));
+                                }
+                                if dl.ledger_settle_request == Some(request_id) {
+                                    dl.ledger_settle_request = None;
+                                    dl.ledger_settle_error =
+                                        Some(format!("结算请求发送失败: {error}"));
                                 }
                             }
                         }
@@ -1385,10 +1473,11 @@ pub async fn run_peer_node(
                         });
                         continue;
                     }
-                    let relay = boot_ids
-                        .iter()
-                        .find(|id| **id != local_peer_id && swarm.is_connected(id))
-                        .copied();
+                    let relay = crate::ledger_sync::select_ledger_relay(
+                        &bootstraps,
+                        &swarm,
+                        primary_ledger_relay,
+                    );
                     if let Some(relay) = relay {
                         let request_id = swarm
                             .behaviour_mut()
@@ -1404,10 +1493,11 @@ pub async fn run_peer_node(
             }
             _ = ledger_tick.tick() => {
                 if ledger_client_enabled {
-                    let relay = boot_ids
-                        .iter()
-                        .find(|id| **id != local_peer_id && swarm.is_connected(id))
-                        .copied();
+                    let relay = crate::ledger_sync::select_ledger_relay(
+                        &bootstraps,
+                        &swarm,
+                        primary_ledger_relay,
+                    );
                     if let Some(relay) = relay {
                         let mut registered_now = false;
                         if !ledger_registered {
@@ -1521,10 +1611,11 @@ pub async fn run_peer_node(
                         .as_ref()
                         .is_some_and(|upload| upload.in_flight.is_none())
                 {
-                    let relay = boot_ids
-                        .iter()
-                        .find(|id| **id != local_peer_id && swarm.is_connected(id))
-                        .copied();
+                    let relay = crate::ledger_sync::select_ledger_relay(
+                        &bootstraps,
+                        &swarm,
+                        primary_ledger_relay,
+                    );
                     if let Some(relay) = relay {
                         if let Some(upload) = inventory_upload.as_mut() {
                             let (data, done) = upload.build_batch();
@@ -1606,6 +1697,8 @@ pub async fn run_peer_node(
                         relays: &relay_peers,
                         provider_queue: &mut pending_providers,
                         ledger_keypair: Some(&ledger_keypair),
+                        ledger_enabled: ledger_client_enabled,
+                        primary_ledger_relay,
                     };
                     let outcome = drive_task(
                         &mut swarm,
@@ -1700,6 +1793,88 @@ mod listen_addr_tests {
         assert!(!allow_listen_addr(Some(&remote_local), &unspecified));
         assert!(allow_listen_addr(Some(&remote_lan), &private));
         assert!(!allow_listen_addr(Some(&remote_lan), &loopback));
+    }
+
+    #[test]
+    fn chunk_serving_enforces_relay_ticket_when_ledger_policy_enabled() {
+        let dir = std::env::temp_dir().join(format!("arcanet-voucher-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vault = Vault::open(dir.join("vault"), 1024 * 1024).unwrap();
+        let manifests = ManifestStore::new(dir.join("manifest_blobs"));
+        let chunk_data = b"hello paid chunk".to_vec();
+        let chunk_id = blake3::hash(&chunk_data).to_hex().to_string();
+        vault.put_chunk(&chunk_id, &chunk_data).unwrap();
+
+        let relay_kp = Keypair::generate_ed25519();
+        let relay_peer = PeerId::from(relay_kp.public());
+        let buyer_peer = PeerId::from(Keypair::generate_ed25519().public());
+        let mut trusted = HashSet::new();
+        trusted.insert(relay_peer);
+
+        // Free mode allows empty voucher.
+        let free_resp = handle_chunk_request_with_policy(
+            &vault,
+            &manifests,
+            buyer_peer,
+            ChunkProtocolRequest::Get(arcanet_core::ChunkRequest {
+                chunk_id: chunk_id.clone(),
+                voucher: Vec::new(),
+            }),
+            VoucherPolicy::Disabled,
+        );
+        assert!(matches!(free_resp, ChunkProtocolResponse::Chunk { .. }));
+
+        // Ledger mode rejects empty voucher.
+        let denied = handle_chunk_request_with_policy(
+            &vault,
+            &manifests,
+            buyer_peer,
+            ChunkProtocolRequest::Get(arcanet_core::ChunkRequest {
+                chunk_id: chunk_id.clone(),
+                voucher: Vec::new(),
+            }),
+            VoucherPolicy::RequireRelayTicket {
+                trusted_relays: &trusted,
+            },
+        );
+        assert!(matches!(denied, ChunkProtocolResponse::Error { .. }));
+
+        // Ledger mode accepts a relay-signed DownloadTicket.
+        let expires_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 300;
+        let payload = ledger_protocol::download_ticket_payload(
+            "dl-1",
+            &buyer_peer.to_string(),
+            "m-1",
+            &relay_peer.to_string(),
+            expires_unix,
+        );
+        let ticket = ledger_protocol::DownloadTicket {
+            download_id: "dl-1".into(),
+            buyer: buyer_peer.to_string(),
+            manifest_id: "m-1".into(),
+            relay: relay_peer.to_string(),
+            expires_unix,
+            relay_signature: relay_kp.sign(&payload).unwrap(),
+        };
+        let voucher = cbor4ii::serde::to_vec(Vec::new(), &ticket).unwrap();
+        let allowed = handle_chunk_request_with_policy(
+            &vault,
+            &manifests,
+            buyer_peer,
+            ChunkProtocolRequest::Get(arcanet_core::ChunkRequest {
+                chunk_id,
+                voucher,
+            }),
+            VoucherPolicy::RequireRelayTicket {
+                trusted_relays: &trusted,
+            },
+        );
+        assert!(matches!(allowed, ChunkProtocolResponse::Chunk { .. }));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

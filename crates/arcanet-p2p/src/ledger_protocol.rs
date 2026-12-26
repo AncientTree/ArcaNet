@@ -31,6 +31,47 @@ pub fn checkpoint_payload(network_id: &str, genesis_hash: &str, seq: u64, hash: 
     format!("arcanet/ledger-checkpoint/v1|{network_id}|{genesis_hash}|{seq}|{hash}").into_bytes()
 }
 
+/// Canonical bytes signed by a relay for a download payment ticket.
+pub fn download_ticket_payload(
+    download_id: &str,
+    buyer: &str,
+    manifest_id: &str,
+    relay: &str,
+    expires_unix: u64,
+) -> Vec<u8> {
+    format!(
+        "arcanet/download-ticket/v1|{download_id}|{buyer}|{manifest_id}|{relay}|{expires_unix}"
+    )
+    .into_bytes()
+}
+
+/// Canonical bytes signed by a primary relay for a full ledger snapshot.
+pub fn snapshot_payload(
+    network_id: &str,
+    genesis_hash: &str,
+    seq: u64,
+    checkpoint_hash: &str,
+    state_blake3: &str,
+) -> Vec<u8> {
+    format!(
+        "arcanet/ledger-snapshot/v1|{network_id}|{genesis_hash}|{seq}|{checkpoint_hash}|{state_blake3}"
+    )
+    .into_bytes()
+}
+
+/// Relay-signed capability ticket carried in `ChunkRequest.voucher` when the
+/// ledger is enabled so storage peers can verify escrow without contacting a relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadTicket {
+    pub download_id: String,
+    pub buyer: String,
+    pub manifest_id: String,
+    pub relay: String,
+    pub expires_unix: u64,
+    #[serde(with = "serde_bytes")]
+    pub relay_signature: Vec<u8>,
+}
+
 /// Auto-registration payload for a legal book manifest. Chunk sizes are not
 /// trusted from the client; the relay derives them from `original_size`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +82,20 @@ pub struct ManifestRegistration {
     pub md5: String,
     pub original_size: u64,
     pub chunks: Vec<String>,
+}
+
+/// Summary of one import reward vesting batch for API/GUI display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportBatchSummary {
+    pub batch_id: String,
+    pub book_count: u64,
+    pub catalog_track: bool,
+    pub paid_units: u64,
+    pub remaining_units: u64,
+    pub burned_units: u64,
+    pub periods_paid: u32,
+    pub completed: bool,
+    pub audit_state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +158,9 @@ pub enum LedgerRequest {
         /// Optional canonical book_id for the non-catalogue demand track.
         #[serde(default)]
         book_id: Option<String>,
+        /// Optional manifest_id bound into the relay-signed `DownloadTicket`.
+        #[serde(default)]
+        manifest_id: Option<String>,
     },
     /// Provider submits a buyer-signed chunk acknowledgement.
     SubmitBuyerAck(BuyerChunkAck),
@@ -144,6 +202,16 @@ pub enum LedgerRequest {
     /// Renew the periodic one-chunk storage challenge using the relay's cached
     /// inventory. This does not rescan or re-upload the peer's inventory.
     RequestStorageChallenge,
+    /// Query extended per-account details: verified storage weight/challenge
+    /// validity, download price, import vesting batches and demand books.
+    QueryDetails {
+        #[serde(default)]
+        peer: Option<String>,
+    },
+    /// Mirror relay requests a full signed ledger snapshot from the primary relay.
+    SyncSnapshot {
+        after_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +253,8 @@ pub enum LedgerResponse {
     DownloadOpened {
         download_id: String,
         price_units: u64,
+        #[serde(default)]
+        ticket: Option<DownloadTicket>,
     },
     Settlement(SettlementOutcome),
     ImportGrant {
@@ -205,6 +275,32 @@ pub enum LedgerResponse {
     History {
         peer: String,
         entries: Vec<AccountHistoryEntry>,
+    },
+    Details {
+        peer: String,
+        registered: bool,
+        balance_units: u64,
+        download_price_units: u64,
+        storage_weight_bytes: u64,
+        storage_chunk_count: usize,
+        storage_valid_until_hour: Option<u64>,
+        current_hour: u64,
+        active_vesting_batches: usize,
+        vesting_remaining_units: u64,
+        vesting_paid_units: u64,
+        import_batches: Vec<ImportBatchSummary>,
+        pending_demand_books: usize,
+    },
+    Snapshot {
+        primary_relay: String,
+        network_id: String,
+        genesis_hash: String,
+        seq: u64,
+        checkpoint_hash: String,
+        #[serde(with = "serde_bytes")]
+        state_json: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        relay_signature: Vec<u8>,
     },
     Error {
         message: String,
