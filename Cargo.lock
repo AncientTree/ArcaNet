@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "arcanet-api"
-version = "0.3.12-alpha"
+version = "0.3.13-alpha"
 dependencies = [
  "anyhow",
  "arcanet-config",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "arcanet-config"
-version = "0.3.12-alpha"
+version = "0.3.13-alpha"
 dependencies = [
  "serde",
  "tempfile",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "arcanet-core"
-version = "0.3.12-alpha"
+version = "0.3.13-alpha"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "arcanet-desktop"
-version = "0.3.12-alpha"
+version = "0.3.13-alpha"
 dependencies = [
  "arcanet-config",
  "arcanet-core",
@@ -439,14 +439,14 @@ dependencies = [
 
 [[package]]
 name = "arcanet-gpui-spike"
-version = "0.3.12-alpha"
+version = "0.3.13-alpha"
 dependencies = [
  "gpui-kit",
 ]
 
 [[package]]
 name = "arcanet-import"
-version = "0.3.12-alpha"
+version = "0.3.13-alpha"
 dependencies = [
  "anyhow",
  "arcanet-core",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "arcanet-ledger"
-version = "0.3.12-alpha"
+version = "0.3.13-alpha"
 dependencies = [
  "blake3",
  "serde",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "arcanet-node"
-version = "0.3.12-alpha"
+version = "0.3.13-alpha"
 dependencies = [
  "anyhow",
  "arcanet-api",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "arcanet-p2p"
-version = "0.3.12-alpha"
+version = "0.3.13-alpha"
 dependencies = [
  "anyhow",
  "arcanet-config",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "arcanet-storage"
-version = "0.3.12-alpha"
+version = "0.3.13-alpha"
 dependencies = [
  "blake3",
  "serde",

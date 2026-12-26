@@ -2,6 +2,20 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.13-alpha] - 2026-12-26
+
+### Added
+
+- **固定大小日志轮转与 `zstd` 压缩归档**：`[log]` 新增 `max_file_size_mb`（默认 `300`）、`max_backups`（默认 `10`）与 `compress`（默认 `true`）；`arcanet-node` 内置 `RotatingLogSink` 在 `node.log` 达到上限时自动切分重开并在后台线程以 `zstd` 流式压缩为 `.zst` 归档且自动清理最早备份；桌面端改为透传 `ARCANET_LOG_FILE`，不再直接锁住 `node.log` 文件句柄
+
+### Changed
+
+- **节点日志降噪**：外部依赖（如 `libp2p_*`）默认过滤级别收紧至 `warn`；将 `[Ping]`、`[Retry]`、对外供片/存片 `[Chunk]`、本地命中分片、逐片上传/下载/Rebalance 及单片 DHT `provider` 查询降级为 `debug!`
+
+### Fixed
+
+- 修复 macOS 平台下 `arcanet-desktop` `dialogs.rs` 缺少 `Command` / `Stdio` 导入导致的构建失败
+
 ## [0.3.12-alpha] - 2026-12-26
 
 ### Fixed
