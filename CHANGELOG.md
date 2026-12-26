@@ -2,6 +2,14 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.12-alpha] - 2026-12-26
+
+### Fixed
+
+- **单本/多文件导入与上传账本申报统一**：抽取 `prepare_upload_artifact` 与 `flush_ledger_import_claims` 统一管道，使桌面端/CLI 的逐文件「本地导入」（`local_only`）、「上传」与目录「批量导入」全部申报 `ClaimCatalogImport` 与 `RegisterNonCatalogBooks`；节点在连上中继后立即注册，失败或 `"register first"` 时自动将未完成申报放回队列重试
+- **下载未成功全额退款与结算去阻塞**：修改 `settle_download_timeout`，未交付足够重建全书的字节数（`< book_size` 或 0 回执）时一律全额退回买方托管金额；下载失败退出时客户端立即发起 `TimeoutDownload` 触发秒退，不再干等 10 分钟；客户端本地签名缓存 `BuyerChunkAck` 并由 `SettleDownload` 一次性批量提交，消除下载途中逐片写盘导致的结算回执超时
+- **桌面端状态栏防遮挡与历史筛选**：`render_status_bar` 左侧任务状态文本改用自适应截断，右侧状态徽章与「日志 ▲/▼」按钮固定不收缩，防止长文件名将其挤出视野；修正 `LedgerHistoryFilter::Online` 匹配账本事件类型 `"online_lottery"`
+
 ## [0.3.11-alpha] - 2026-12-26
 
 ### Added
