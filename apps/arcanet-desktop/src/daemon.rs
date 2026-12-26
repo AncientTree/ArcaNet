@@ -126,23 +126,16 @@ pub(crate) fn spawn_node_process(config_path: &Path, data_dir: &Path) -> Result<
     let bin = node_binary()?;
     std::fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
     let log_path = data_dir.join("node.log");
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map_err(|e| format!("打开节点日志失败 {}: {e}", log_path.display()))?;
-    let log_err = log
-        .try_clone()
-        .map_err(|e| format!("复制节点日志句柄失败: {e}"))?;
     let mut command = Command::new(&bin);
     command
         .arg("run")
         .arg("--config")
         .arg(config_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .env("NO_COLOR", "1")
+        .env("ARCANET_LOG_FILE", &log_path)
         .env("ARCANET_PARENT_PID", std::process::id().to_string());
     #[cfg(windows)]
     {

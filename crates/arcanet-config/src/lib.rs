@@ -298,12 +298,21 @@ impl Default for LedgerConfig {
 #[serde(default)]
 pub struct LogConfig {
     pub level: String,
+    /// Rotate `node.log` once it reaches this size in MiB (`0` disables size rotation).
+    pub max_file_size_mb: u64,
+    /// Maximum number of rotated log backups to retain (`0` keeps all backups).
+    pub max_backups: usize,
+    /// Compress rotated log backups with zstd (`.zst`).
+    pub compress: bool,
 }
 
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
             level: DEFAULT_LOG_LEVEL.to_string(),
+            max_file_size_mb: 300,
+            max_backups: 10,
+            compress: true,
         }
     }
 }
@@ -696,6 +705,33 @@ impl Config {
                 self.ledger.primary_relay_addrs = parse_string_list(key, value)?;
             }
             "log.level" => self.log.level = value.to_string(),
+            "log.max_file_size_mb" => {
+                self.log.max_file_size_mb =
+                    value
+                        .parse::<u64>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "log.max_backups" => {
+                self.log.max_backups =
+                    value
+                        .parse::<usize>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
+            "log.compress" => {
+                self.log.compress =
+                    value
+                        .parse::<bool>()
+                        .map_err(|e| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            reason: e.to_string(),
+                        })?;
+            }
             "volunteer.display_name" => self.volunteer.display_name = value.to_string(),
             "volunteer.consent_attribution" => {
                 self.volunteer.consent_attribution =
@@ -756,6 +792,9 @@ impl Config {
             "ledger.primary_relay" => self.ledger.primary_relay.clone(),
             "ledger.primary_relay_addrs" => format_string_list(&self.ledger.primary_relay_addrs),
             "log.level" => self.log.level.clone(),
+            "log.max_file_size_mb" => self.log.max_file_size_mb.to_string(),
+            "log.max_backups" => self.log.max_backups.to_string(),
+            "log.compress" => self.log.compress.to_string(),
             "volunteer.display_name" => self.volunteer.display_name.clone(),
             "volunteer.consent_attribution" => self.volunteer.consent_attribution.to_string(),
             other => return Err(ConfigError::UnknownKey(other.to_string())),
@@ -989,5 +1028,20 @@ theme = "dark"
             .get("ledger.primary_relay_addrs")
             .unwrap()
             .contains("/ip4/1.2.3.4/udp/61216/quic-v1"));
+    }
+
+    #[test]
+    fn log_rotation_keys_default_and_roundtrip() {
+        let mut config = Config::default();
+        assert_eq!(config.log.max_file_size_mb, 300);
+        assert_eq!(config.log.max_backups, 10);
+        assert!(config.log.compress);
+
+        config.set("log.max_file_size_mb", "128").unwrap();
+        config.set("log.max_backups", "5").unwrap();
+        config.set("log.compress", "false").unwrap();
+        assert_eq!(config.get("log.max_file_size_mb").unwrap(), "128");
+        assert_eq!(config.get("log.max_backups").unwrap(), "5");
+        assert_eq!(config.get("log.compress").unwrap(), "false");
     }
 }

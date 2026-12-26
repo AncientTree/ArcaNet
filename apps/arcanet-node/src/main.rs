@@ -1,3 +1,4 @@
+mod logging;
 mod migrate;
 
 use anyhow::{bail, Context, Result};
@@ -13,7 +14,6 @@ use clap::{Args, Parser, Subcommand};
 use libp2p::{Multiaddr, PeerId};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(
@@ -388,17 +388,6 @@ fn resolve_network(config: &Config, overrides: &Overrides) -> Result<EffectiveNe
         manifest_dir,
         mode: config.network.mode,
     })
-}
-
-fn init_tracing(config: &Config) {
-    let fallback = EnvFilter::new(if config.log.level.trim().is_empty() {
-        "info".to_string()
-    } else {
-        config.log.level.clone()
-    });
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or(fallback))
-        .try_init();
 }
 
 fn short_id(id: &str) -> &str {
@@ -1048,7 +1037,13 @@ async fn main() -> Result<()> {
             )
         }
         command => {
-            let (config, config_path) = Config::load(config_arg.as_deref())?;
+            let (config, config_path) = match Config::load(config_arg.as_deref()) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    logging::report_early_startup_error(&err);
+                    return Err(err.into());
+                }
+            };
             if config.ledger.enabled {
                 std::env::set_var("ARCANET_LEDGER_ENABLED", "1");
             } else {
@@ -1059,7 +1054,8 @@ async fn main() -> Result<()> {
             } else {
                 std::env::remove_var("ARCANET_LEDGER_PRIMARY_RELAY");
             }
-            init_tracing(&config);
+            let write_node_log = matches!(command, Command::Run(_));
+            logging::init_tracing(&config, write_node_log);
             run_command(command, &config, &config_path).await
         }
     }
