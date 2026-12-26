@@ -1,6 +1,8 @@
 //! Native file and folder picker dialogs across Windows, macOS, and Linux.
 
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::process::{Command, Stdio};
 
 /// Run a Win32 common dialog on a dedicated STA thread.
 ///
