@@ -361,3 +361,153 @@ fn download_engine_offsets_escrow_and_conserves_ledger() {
     assert!(!engine.downloads.contains_key("dl-4"));
     assert!(engine.ledger.is_conserved());
 }
+
+#[test]
+fn partial_ack_timeout_splits_by_delivered_bytes_and_burns_remainder() {
+    let mut engine = LedgerEngine::new(ArcParams::testnet(), 77).unwrap();
+    for peer in ["buyer", "prov-a", "prov-b"] {
+        engine.register_account(peer, false, 0);
+    }
+    engine.faucet("buyer", UNITS_PER_ARC).unwrap();
+    engine
+        .open_download("dl-partial", "buyer", 1000, Some("book-p"), 10)
+        .unwrap();
+    engine
+        .submit_buyer_ack(ack("dl-partial", "buyer", "c1", "prov-a", 300))
+        .unwrap();
+    engine
+        .submit_buyer_ack(ack("dl-partial", "buyer", "c2", "prov-b", 100))
+        .unwrap();
+
+    let results = engine.timeout_expired_downloads(10 + engine.params.download_timeout_secs);
+    assert_eq!(results.len(), 1);
+    let outcome = results[0].1.as_ref().unwrap();
+    assert_eq!(outcome.refund_units, 0);
+    assert_eq!(outcome.provider_payouts.get("prov-a"), Some(&37_500_000));
+    assert_eq!(outcome.provider_payouts.get("prov-b"), Some(&12_500_000));
+    assert_eq!(outcome.burned_units, 50_000_000);
+    assert_eq!(engine.ledger.balance("buyer"), 0);
+    assert_eq!(engine.ledger.balance("prov-a"), 37_500_000);
+    assert_eq!(engine.ledger.balance("prov-b"), 12_500_000);
+    assert!(engine.ledger.is_conserved());
+}
+
+#[test]
+fn sybil_transfer_ring_cannot_unlock_non_catalog_import_reward() {
+    let mut engine = LedgerEngine::new(ArcParams::testnet(), 88).unwrap();
+    for peer in ["importer", "sybil-a", "sybil-b", "honest-a", "honest-b", "prov", "relay"] {
+        engine.register_account(peer, peer == "relay", 0);
+    }
+    for peer in ["importer", "sybil-a", "sybil-b", "honest-a", "honest-b"] {
+        engine.faucet(peer, 3 * UNITS_PER_ARC).unwrap();
+    }
+    engine.register_non_catalog_candidate("rare-book", "importer");
+
+    // Importer funds sybil buyers directly (leaving transfer-graph links).
+    engine
+        .transfer("importer", "sybil-a", 5_000_000, 10)
+        .unwrap();
+    engine
+        .transfer("importer", "sybil-b", 5_000_000, 12)
+        .unwrap();
+
+    for (idx, buyer) in ["sybil-a", "sybil-b"].iter().enumerate() {
+        let dl = format!("dl-sybil-{idx}");
+        engine
+            .open_download(&dl, buyer, 1000, Some("rare-book"), 20 + idx as u64)
+            .unwrap();
+        engine
+            .submit_buyer_ack(ack(&dl, buyer, "c1", "prov", 200))
+            .unwrap();
+        engine
+            .settle_download(&dl, &["prov".into()], &["relay".into()], 100 + idx as u64)
+            .unwrap();
+        let linked = engine.are_transfer_linked("importer", buyer);
+        assert!(linked);
+        let granted = engine
+            .record_demand_download("rare-book", buyer, linked, &format!("batch-s-{idx}"), 0)
+            .unwrap();
+        assert!(granted.is_none());
+    }
+    assert!(!engine.rewarded_books.contains("rare-book"));
+
+    // Only independent unlinked buyers unlock the non-catalog import reward.
+    let g1 = engine
+        .record_demand_download(
+            "rare-book",
+            "honest-a",
+            engine.are_transfer_linked("importer", "honest-a"),
+            "batch-h-1",
+            0,
+        )
+        .unwrap();
+    assert!(g1.is_none());
+    let g2 = engine
+        .record_demand_download(
+            "rare-book",
+            "honest-b",
+            engine.are_transfer_linked("importer", "honest-b"),
+            "batch-h-2",
+            0,
+        )
+        .unwrap();
+    assert!(g2.is_some());
+    assert!(engine.rewarded_books.contains("rare-book"));
+    assert!(engine.ledger.is_conserved());
+}
+
+#[test]
+fn multi_buyer_multi_provider_mixed_settlement_conserves_supply() {
+    let mut engine = LedgerEngine::new(ArcParams::testnet(), 99).unwrap();
+    let buyers = ["b1", "b2", "b3", "b4", "b5"];
+    let providers = ["p1", "p2", "p3", "p4"];
+    let relays = ["r1".to_string(), "r2".to_string()];
+    for peer in buyers.iter().chain(providers.iter()) {
+        engine.register_account(peer, false, 0);
+    }
+    for relay in &relays {
+        engine.register_account(relay, true, 0);
+    }
+    let mut total_faucet = 0u64;
+    for buyer in buyers {
+        let amt = 2 * UNITS_PER_ARC;
+        engine.faucet(buyer, amt).unwrap();
+        total_faucet += amt;
+        engine
+            .open_download(&format!("dl-{buyer}"), buyer, 1000, None, 100)
+            .unwrap();
+    }
+
+    let online_peers: Vec<String> = providers.iter().map(|s| (*s).to_string()).collect();
+    // 3 successful multi-provider downloads
+    for (idx, buyer) in ["b1", "b2", "b3"].iter().enumerate() {
+        let dl = format!("dl-{buyer}");
+        engine
+            .submit_buyer_ack(ack(&dl, buyer, "c1", providers[idx % 4], 400))
+            .unwrap();
+        engine
+            .submit_buyer_ack(ack(&dl, buyer, "c2", providers[(idx + 1) % 4], 600))
+            .unwrap();
+        engine
+            .settle_download(&dl, &online_peers, &relays, 200 + idx as u64)
+            .unwrap();
+    }
+    // 1 partial timeout (b4) and 1 zero-ack refund timeout (b5)
+    engine
+        .submit_buyer_ack(ack("dl-b4", "b4", "c1", "p1", 100))
+        .unwrap();
+    let expired = engine.timeout_expired_downloads(100 + engine.params.download_timeout_secs);
+    assert_eq!(expired.len(), 2);
+
+    assert!(engine.downloads.is_empty());
+    assert!(engine.ledger.is_conserved());
+    let total_balances: u64 = buyers
+        .iter()
+        .chain(providers.iter())
+        .map(|id| engine.ledger.balance(id))
+        .chain(relays.iter().map(|id| engine.ledger.balance(id)))
+        .sum();
+    assert_eq!(total_balances + engine.ledger.burned(), total_faucet);
+    assert_eq!(engine.ledger.balance("b5"), 2 * UNITS_PER_ARC);
+    assert_eq!(engine.ledger.balance("b4"), UNITS_PER_ARC);
+}

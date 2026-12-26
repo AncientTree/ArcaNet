@@ -257,6 +257,13 @@ pub struct LedgerConfig {
     pub transfer_min_interval_slots: u64,
     pub transfer_daily_limit_units: u64,
     pub transfer_min_account_age_slots: u64,
+    /// Optional primary ledger relay PeerId. Empty (default) runs in standalone/primary
+    /// mode on a relay or auto-selects connected relays on a peer. Setting this to a
+    /// different relay PeerId turns a relay into a read-only snapshot mirror and pins
+    /// peers to that primary relay for mutations.
+    pub primary_relay: String,
+    /// Optional multiaddrs for a mirror relay to dial its primary ledger relay.
+    pub primary_relay_addrs: Vec<String>,
 }
 
 impl Default for LedgerConfig {
@@ -281,6 +288,8 @@ impl Default for LedgerConfig {
             transfer_min_interval_slots: 1,
             transfer_daily_limit_units: 1_000_000_000,
             transfer_min_account_age_slots: 0,
+            primary_relay: String::new(),
+            primary_relay_addrs: Vec::new(),
         }
     }
 }
@@ -682,6 +691,10 @@ impl Config {
                             reason: e.to_string(),
                         })?;
             }
+            "ledger.primary_relay" => self.ledger.primary_relay = value.trim().to_string(),
+            "ledger.primary_relay_addrs" => {
+                self.ledger.primary_relay_addrs = parse_string_list(key, value)?;
+            }
             "log.level" => self.log.level = value.to_string(),
             "volunteer.display_name" => self.volunteer.display_name = value.to_string(),
             "volunteer.consent_attribution" => {
@@ -740,6 +753,8 @@ impl Config {
             "ledger.transfer_min_account_age_slots" => {
                 self.ledger.transfer_min_account_age_slots.to_string()
             }
+            "ledger.primary_relay" => self.ledger.primary_relay.clone(),
+            "ledger.primary_relay_addrs" => format_string_list(&self.ledger.primary_relay_addrs),
             "log.level" => self.log.level.clone(),
             "volunteer.display_name" => self.volunteer.display_name.clone(),
             "volunteer.consent_attribution" => self.volunteer.consent_attribution.to_string(),
@@ -955,5 +970,24 @@ theme = "dark"
         assert!(fresh.ensure_ledger_section(&new_path).unwrap());
         let (loaded, _) = Config::load(Some(&new_path)).unwrap();
         assert!(loaded.ledger.enabled);
+    }
+
+    #[test]
+    fn ledger_primary_relay_keys_roundtrip() {
+        let mut config = Config::default();
+        config
+            .set("ledger.primary_relay", "12D3KooWPrimaryRelay")
+            .unwrap();
+        config
+            .set(
+                "ledger.primary_relay_addrs",
+                r#"["/ip4/1.2.3.4/udp/61216/quic-v1/p2p/12D3KooWPrimaryRelay"]"#,
+            )
+            .unwrap();
+        assert_eq!(config.get("ledger.primary_relay").unwrap(), "12D3KooWPrimaryRelay");
+        assert!(config
+            .get("ledger.primary_relay_addrs")
+            .unwrap()
+            .contains("/ip4/1.2.3.4/udp/61216/quic-v1"));
     }
 }
