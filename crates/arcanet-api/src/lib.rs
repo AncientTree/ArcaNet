@@ -811,3 +811,565 @@ pub fn spawn_with_control(config_path: PathBuf, control: DaemonControl) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcanet_core::{encode_book, BookMetadata, SourceRef};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::mpsc::unbounded_channel,
+    };
+
+    struct TestServer {
+        addr: SocketAddr,
+        _handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self._handle.abort();
+        }
+    }
+
+    async fn start_server(config_path: PathBuf, control: Option<DaemonControl>) -> TestServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router_with_control(config_path, control);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        TestServer {
+            addr,
+            _handle: handle,
+        }
+    }
+
+    fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+            let size_hex = std::str::from_utf8(&data[..pos]).unwrap().trim();
+            let size_hex = size_hex.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_hex, 16).unwrap_or(0);
+            data = &data[pos + 2..];
+            if size == 0 {
+                break;
+            }
+            out.extend_from_slice(&data[..size]);
+            data = &data[size + 2..];
+        }
+        out
+    }
+
+    async fn http_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let payload = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n"
+        );
+        if body.is_some() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(payload);
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("valid HTTP response");
+        let headers = String::from_utf8_lossy(&raw[..split]).to_string();
+        let status_code = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .expect("HTTP status code");
+        let body_bytes = &raw[split + 4..];
+        let decoded = if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+            decode_chunked(body_bytes)
+        } else {
+            body_bytes.to_vec()
+        };
+        (status_code, String::from_utf8_lossy(&decoded).to_string())
+    }
+
+    fn write_sample_config(dir: &Path) -> (PathBuf, Config) {
+        let config_path = dir.join("config.toml");
+        let mut cfg = Config::default();
+        cfg.identity.data_dir = dir.join("data");
+        cfg.save(&config_path).unwrap();
+        (config_path, cfg)
+    }
+
+    fn write_sample_manifest(
+        manifest_dir: &Path,
+        content: &[u8],
+        title: &str,
+        author: &str,
+        original_filename: &str,
+        format: &str,
+        duxiu_ssid: Option<&str>,
+        aacid: Option<&str>,
+    ) -> (PathBuf, ManifestEnvelope) {
+        fs::create_dir_all(manifest_dir).unwrap();
+        let encoded = encode_book(content).unwrap();
+        let sources = match aacid {
+            Some(id) => vec![SourceRef {
+                source: "annas_archive/upload_files".into(),
+                aacid: Some(id.to_string()),
+                filepath: Some(format!("books/{original_filename}")),
+                md5: Some(encoded.md5.clone()),
+                filesize: Some(content.len() as u64),
+            }],
+            None => Vec::new(),
+        };
+        let metadata = BookMetadata {
+            title: title.to_string(),
+            author: author.to_string(),
+            md5: Some(encoded.md5.clone()),
+            sha256: Some(encoded.sha256.clone()),
+            duxiu_ssid: duxiu_ssid.map(str::to_string),
+            format: Some(format.to_string()),
+            original_filename: Some(original_filename.to_string()),
+            sources,
+        };
+        let env = ManifestEnvelope::new(encoded.manifest, metadata).unwrap();
+        let path = manifest_dir.join(format!("{}.json", env.core.book_id));
+        fs::write(&path, env.to_json().unwrap()).unwrap();
+        (path, env)
+    }
+
+    #[tokio::test]
+    async fn status_and_diagnostics_reflect_identity_and_daemon_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config_path, cfg) = write_sample_config(dir.path());
+        fs::create_dir_all(&cfg.identity.data_dir).unwrap();
+        let kp = Keypair::generate_ed25519();
+        let expected_peer = PeerId::from(kp.public()).to_string();
+        fs::write(
+            cfg.identity.data_dir.join("identity.key"),
+            kp.to_protobuf_encoding().unwrap(),
+        )
+        .unwrap();
+
+        // Without daemon control
+        let srv = start_server(config_path.clone(), None).await;
+        let (code, body) = http_request(srv.addr, "GET", "/api/v1/status", None).await;
+        assert_eq!(code, 200);
+        let status_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status_json["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(status_json["peer_id"], expected_peer);
+        assert_eq!(status_json["daemon"]["running"], false);
+        assert_eq!(status_json["vault"]["exists"], false);
+
+        let (diag_code, diag_body) =
+            http_request(srv.addr, "GET", "/api/v1/diagnostics", None).await;
+        assert_eq!(diag_code, 200);
+        let diag_json: serde_json::Value = serde_json::from_str(&diag_body).unwrap();
+        assert_eq!(diag_json["peer_id"], expected_peer);
+        assert!(diag_json.get("daemon").is_none());
+
+        // With daemon control and cached vault stats
+        let (tx, _rx) = unbounded_channel();
+        let control = DaemonControl {
+            status: Arc::new(Mutex::new(DaemonStatus {
+                running: true,
+                peer_id: expected_peer.clone(),
+                online_peers: 3,
+                online_relays: 1,
+                vault_chunk_count: Some(16),
+                vault_usage_bytes: Some(65536),
+                ..DaemonStatus::default()
+            })),
+            task_tx: tx,
+        };
+        let srv2 = start_server(config_path, Some(control)).await;
+        let (code2, body2) = http_request(srv2.addr, "GET", "/api/v1/status", None).await;
+        assert_eq!(code2, 200);
+        let json2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+        assert_eq!(json2["daemon"]["running"], true);
+        assert_eq!(json2["daemon"]["online_peers"], 3);
+        assert_eq!(json2["daemon"]["online_relays"], 1);
+        assert_eq!(json2["vault"]["chunk_count"], 16);
+        assert_eq!(json2["vault"]["usage_bytes"], 65536);
+    }
+
+    #[tokio::test]
+    async fn config_get_and_put_validate_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config_path, mut cfg) = write_sample_config(dir.path());
+        let srv = start_server(config_path, None).await;
+
+        let (code, body) = http_request(srv.addr, "GET", "/api/v1/config", None).await;
+        assert_eq!(code, 200);
+        let initial: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(initial["config"]["tasks"]["max_file_size_mb"], 0);
+
+        cfg.tasks.max_file_size_mb = 64;
+        cfg.volunteer.display_name = "Alice".into();
+        let put_body = serde_json::to_string(&cfg).unwrap();
+        let (put_code, put_resp) =
+            http_request(srv.addr, "PUT", "/api/v1/config", Some(&put_body)).await;
+        assert_eq!(put_code, 200);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&put_resp).unwrap()["ok"], true);
+
+        let (get2_code, get2_body) = http_request(srv.addr, "GET", "/api/v1/config", None).await;
+        assert_eq!(get2_code, 200);
+        let updated: serde_json::Value = serde_json::from_str(&get2_body).unwrap();
+        assert_eq!(updated["config"]["tasks"]["max_file_size_mb"], 64);
+        assert_eq!(updated["config"]["volunteer"]["display_name"], "Alice");
+
+        // Invalid quota (< 1 GiB) should be rejected with 400
+        cfg.network.quota_bytes = 1024;
+        let bad_body = serde_json::to_string(&cfg).unwrap();
+        let (bad_code, _) =
+            http_request(srv.addr, "PUT", "/api/v1/config", Some(&bad_body)).await;
+        assert_eq!(bad_code, 400);
+    }
+
+    #[tokio::test]
+    async fn library_and_lookup_support_all_identifiers_and_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config_path, cfg) = write_sample_config(dir.path());
+        let manifest_dir = cfg.manifest_dir();
+
+        let (_, env1) = write_sample_manifest(
+            &manifest_dir,
+            b"%PDF-1.4\nSample PDF content A",
+            "资治通鉴",
+            "司马光",
+            "zizhitongjian.pdf",
+            "pdf",
+            Some("12345678"),
+            Some("aacid__upload_files_test__001"),
+        );
+        let (_, env2) = write_sample_manifest(
+            &manifest_dir,
+            b"Plain text book content B",
+            "Alpha Guide",
+            "Tester",
+            "alpha_guide.txt",
+            "txt",
+            None,
+            None,
+        );
+
+        let srv = start_server(config_path, None).await;
+
+        let (code, body) = http_request(srv.addr, "GET", "/api/v1/library", None).await;
+        assert_eq!(code, 200);
+        let lib: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(lib["count"], 2);
+        // Sorted by title: "Alpha Guide" before "资治通鉴"
+        assert_eq!(lib["items"][0]["title"], "Alpha Guide");
+        assert_eq!(lib["items"][1]["title"], "资治通鉴");
+
+        // Filter by duxiu_ssid
+        let (f_code, f_body) =
+            http_request(srv.addr, "GET", "/api/v1/library?filter=12345678", None).await;
+        assert_eq!(f_code, 200);
+        let filtered: serde_json::Value = serde_json::from_str(&f_body).unwrap();
+        assert_eq!(filtered["count"], 1);
+        assert_eq!(filtered["items"][0]["original_filename"], "zizhitongjian.pdf");
+
+        // Lookup by md5:<hex>, bare md5, aacid, duxiu, and book prefix
+        let md5_1 = env1.metadata.md5.as_ref().unwrap();
+        let (c1, b1) =
+            http_request(srv.addr, "GET", &format!("/api/v1/lookup?q=md5:{md5_1}"), None).await;
+        assert_eq!(c1, 200);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&b1).unwrap()["count"], 1);
+
+        let (c2, b2) =
+            http_request(srv.addr, "GET", &format!("/api/v1/lookup?q={md5_1}"), None).await;
+        assert_eq!(c2, 200);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&b2).unwrap()["count"], 1);
+
+        let (c3, b3) = http_request(
+            srv.addr,
+            "GET",
+            "/api/v1/lookup?q=aacid:aacid__upload_files_test__001",
+            None,
+        )
+        .await;
+        assert_eq!(c3, 200);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&b3).unwrap()["count"], 1);
+
+        let (c4, b4) =
+            http_request(srv.addr, "GET", "/api/v1/lookup?q=duxiu:12345678", None).await;
+        assert_eq!(c4, 200);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&b4).unwrap()["count"], 1);
+
+        let book_prefix = &env2.core.book_id[..12];
+        let (c5, b5) = http_request(
+            srv.addr,
+            "GET",
+            &format!("/api/v1/lookup?q=book:{book_prefix}"),
+            None,
+        )
+        .await;
+        assert_eq!(c5, 200);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&b5).unwrap()["count"], 1);
+
+        // Validation errors
+        let (missing_q, _) = http_request(srv.addr, "GET", "/api/v1/lookup", None).await;
+        assert_eq!(missing_q, 400);
+        let (bad_duxiu, _) =
+            http_request(srv.addr, "GET", "/api/v1/lookup?q=duxiu:abc", None).await;
+        assert_eq!(bad_duxiu, 400);
+        let (bad_q, _) = http_request(srv.addr, "GET", "/api/v1/lookup?q=hi", None).await;
+        assert_eq!(bad_q, 400);
+    }
+
+    #[tokio::test]
+    async fn task_endpoints_queue_tasks_and_enforce_single_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config_path, _) = write_sample_config(dir.path());
+
+        // Without daemon control -> 503
+        let srv_no_ctrl = start_server(config_path.clone(), None).await;
+        let (unavail_code, _) = http_request(
+            srv_no_ctrl.addr,
+            "POST",
+            "/api/v1/tasks/rebalance",
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(unavail_code, 503);
+
+        // Prepare sample files for upload & import
+        let file1 = dir.path().join("book1.txt");
+        let file2 = dir.path().join("book2.txt");
+        fs::write(&file1, b"hello arcanet 1").unwrap();
+        fs::write(&file2, b"hello arcanet 2").unwrap();
+        let pack_dir = dir.path().join("pack");
+        fs::create_dir_all(&pack_dir).unwrap();
+
+        let (tx, mut rx) = unbounded_channel();
+        let status = Arc::new(Mutex::new(DaemonStatus {
+            running: true,
+            ..DaemonStatus::default()
+        }));
+        let srv = start_server(
+            config_path,
+            Some(DaemonControl {
+                status: status.clone(),
+                task_tx: tx,
+            }),
+        )
+        .await;
+
+        // Download by MD5
+        let md5 = "0123456789abcdef0123456789abcdef";
+        let (dl_code, _) = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/tasks/download",
+            Some(&format!(r#"{{"alias":"md5:{md5}"}}"#)),
+        )
+        .await;
+        assert_eq!(dl_code, 202);
+        match rx.try_recv().unwrap() {
+            PeerTask::DownloadByMd5(opts) => assert_eq!(opts.md5, md5),
+            other => panic!("unexpected task: {other:?}"),
+        }
+
+        // Conflict while current_task is set
+        let (conflict_code, _) = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/tasks/rebalance",
+            Some(r#"{"dry_run":true}"#),
+        )
+        .await;
+        assert_eq!(conflict_code, 409);
+
+        // Clear current_task and test Download by manifest path
+        status.lock().unwrap().current_task = None;
+        let (dl_manifest_code, _) = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/tasks/download",
+            Some(r#"{"alias":"D:/manifests/test.json","output":"D:/out"}"#),
+        )
+        .await;
+        assert_eq!(dl_manifest_code, 202);
+        match rx.try_recv().unwrap() {
+            PeerTask::Download(opts) => {
+                assert_eq!(opts.manifest, PathBuf::from("D:/manifests/test.json"));
+                assert_eq!(opts.output, PathBuf::from("D:/out"));
+            }
+            other => panic!("unexpected task: {other:?}"),
+        }
+
+        // Empty download alias -> 400
+        status.lock().unwrap().current_task = None;
+        let (bad_dl, _) = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/tasks/download",
+            Some(r#"{"alias":"   "}"#),
+        )
+        .await;
+        assert_eq!(bad_dl, 400);
+
+        // Upload validation errors
+        status.lock().unwrap().current_task = None;
+        let (empty_up, _) = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/tasks/upload",
+            Some(r#"{"files":[]}"#),
+        )
+        .await;
+        assert_eq!(empty_up, 400);
+        let missing_file = dir.path().join("does-not-exist.bin");
+        let (missing_up, _) = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/tasks/upload",
+            Some(&serde_json::json!({"file": missing_file.display().to_string()}).to_string()),
+        )
+        .await;
+        assert_eq!(missing_up, 400);
+
+        // Upload single file (local_only = true)
+        let upload_single_body = serde_json::json!({
+            "file": file1.display().to_string(),
+            "title": "Custom Title",
+            "local_only": true
+        })
+        .to_string();
+        let (up1_code, _) = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/tasks/upload",
+            Some(&upload_single_body),
+        )
+        .await;
+        assert_eq!(up1_code, 202);
+        match rx.try_recv().unwrap() {
+            PeerTask::Upload(opts) => {
+                assert_eq!(opts.title, "Custom Title");
+                assert!(opts.local_only);
+            }
+            other => panic!("unexpected task: {other:?}"),
+        }
+
+        // Upload batch
+        status.lock().unwrap().current_task = None;
+        let upload_batch_body = serde_json::json!({
+            "files": [file1.display().to_string(), file2.display().to_string()],
+            "local_only": true
+        })
+        .to_string();
+        let (up2_code, _) = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/tasks/upload",
+            Some(&upload_batch_body),
+        )
+        .await;
+        assert_eq!(up2_code, 202);
+        match rx.try_recv().unwrap() {
+            PeerTask::UploadBatch(items) => assert_eq!(items.len(), 2),
+            other => panic!("unexpected task: {other:?}"),
+        }
+
+        // Import validation error for missing path
+        status.lock().unwrap().current_task = None;
+        let missing_pack = dir.path().join("missing-pack");
+        let (bad_imp, _) = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/tasks/import",
+            Some(&serde_json::json!({"path": missing_pack.display().to_string()}).to_string()),
+        )
+        .await;
+        assert_eq!(bad_imp, 400);
+
+        // Import (dry_run overrides share to false)
+        let import_body = serde_json::json!({
+            "path": pack_dir.display().to_string(),
+            "dry_run": true,
+            "share": true,
+            "limit": 5
+        })
+        .to_string();
+        let (imp_code, _) = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/tasks/import",
+            Some(&import_body),
+        )
+        .await;
+        assert_eq!(imp_code, 202);
+        match rx.try_recv().unwrap() {
+            PeerTask::Import(opts) => {
+                assert!(opts.import.dry_run);
+                assert!(!opts.share);
+                assert_eq!(opts.import.limit, Some(5));
+            }
+            other => panic!("unexpected task: {other:?}"),
+        }
+
+        // Rebalance
+        status.lock().unwrap().current_task = None;
+        let (reb_code, _) = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/tasks/rebalance",
+            Some(r#"{"dry_run":true}"#),
+        )
+        .await;
+        assert_eq!(reb_code, 202);
+        match rx.try_recv().unwrap() {
+            PeerTask::Rebalance(opts) => assert!(opts.dry_run),
+            other => panic!("unexpected task: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn events_endpoint_streams_sse_status_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config_path, _) = write_sample_config(dir.path());
+        let srv = start_server(config_path, None).await;
+
+        let mut stream = TcpStream::connect(srv.addr).await.unwrap();
+        let req = format!(
+            "GET /api/v1/events HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
+            srv.addr
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut buf = Vec::new();
+        let deadline = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut tmp = [0u8; 2048];
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "SSE stream closed before emitting event");
+                buf.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if text.contains("event: status") && text.contains("data: ") && text.contains("\"version\"") {
+                    return text.to_string();
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for SSE status event");
+
+        assert!(deadline.contains("200 OK"));
+        assert!(deadline.contains(env!("CARGO_PKG_VERSION")));
+    }
+}
