@@ -16,7 +16,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test core crates
-        run: cargo test --locked -p arcanet-config -p arcanet-core -p arcanet-storage -p arcanet-ledger -p arcanet-p2p
+      - name: Test workspace crates
+        run: cargo test --locked -p arcanet-config -p arcanet-core -p arcanet-storage -p arcanet-import -p arcanet-ledger -p arcanet-p2p -p arcanet-api
       - name: Check node
         run: cargo check --locked -p arcanet-node
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check node and desktop
+        run: cargo check --locked -p arcanet-node -p arcanet-desktop
