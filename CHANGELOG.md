@@ -2,6 +2,15 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.11-alpha] - 2026-12-26
+
+### Added
+
+- **下载托管与支付凭据闭环（B1/B3）**：下载任务启用账本时在远端拉取前先执行 `OpenDownload` 托管锁定、本地全命中保持免费快速路径，并在完成后展示结算摘要；`DownloadOpened` 携带 relay Ed25519 签发的 `DownloadTicket` 作为 `ChunkRequest.voucher`，存储节点启用 `VoucherPolicy::RequireRelayTicket` 验证与 4 KiB 子分片 Merkle 存储证明（`subchunk_merkle`）
+- **报价预检与激励细节（B2）**：本地 API 新增 `GET /api/v1/ledger/quote` 与 `GET /api/v1/ledger/details`（对应 `QueryDetails` / `Details` 协议），桌面端下载页增加费用预检提示条，Arca Credit 页面补充存储证明/导入归属详情卡片与变动历史分类筛选
+- **多中继主/镜像账本同步（B4）**：新增 `ledger.primary_relay`、`ledger.primary_relay_addrs` 配置与 `ARCANET_LEDGER_PRIMARY_RELAY` 运行时路由，新增签名 `SyncSnapshot` / `Snapshot` 状态同步协议与镜像只读拦截，优先将写入路由至主中继并由镜像中继每 30 秒同步已验签状态
+- **对抗与守恒回归测试**：补充部分回执超时按交付比例分配并销毁余量、转账图谱女巫合谋无法解锁非目录导入奖励、多买家多提供者混合结算供给守恒，以及主/镜像快照签名校验测试
+
 ## [0.3.10-alpha] - 2026-12-26
 
 ### Added
