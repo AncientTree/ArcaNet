@@ -299,9 +299,12 @@ ArcaNet/
 │   ├── arcanet-storage/       # Local shard vault (5 GiB quota, O(1) .stats.json/.index, LRU, hash buckets)
 │   └── arcanet-p2p/           # libp2p network layer (QUIC/TCP/Kademlia/Relay/DCUtR/chunk/ledger protocols)
 ├── docs/
+│   ├── management/                    # Development documentation suite (requirements/design/UI/tests/tracking/deployment)
 │   ├── 后续策划-统一配置与迁移检索.md   # M3/M4/M5 planning
 │   ├── M1-四节点联调调试文档.md
-│   └── M2-四节点分片传输调试文档.md
+│   ├── M2-四节点分片传输调试文档.md
+│   └── 第一期第一轮测试指南.md
+├── tests/                         # Test case matrix and automation script
 ├── scripts/                   # Packaging scripts
 ├── 设计文档.md
 ├── CHANGELOG.md
@@ -310,6 +313,8 @@ ArcaNet/
 
 ## Documentation
 
+- [Development documentation suite (中文)](docs/management/README.md) — requirements, technical design, UI design, test matrix, progress tracking, deployment, privacy/audit/architecture/storage-node design
+- [Test case matrix](tests/test_cases.md) / [Automation script](tests/run_tests.py)
 - [Design document (SDD v0.1)](设计文档.md)
 - [Development log](docs/开发日志.md)
 - [Planning: unified config, canonical encoding, migration import and search](docs/后续策划-统一配置与迁移检索.md)

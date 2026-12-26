@@ -300,9 +300,12 @@ ArcaNet/
 │   ├── arcanet-storage/       # 本地分片仓库（5 GiB 配额、O(1) .stats.json/.index、LRU、哈希分桶）
 │   └── arcanet-p2p/           # libp2p 网络层（QUIC/TCP/Kademlia/Relay/DCUtR/分片与账本协议）
 ├── docs/
+│   ├── management/                # 开发文档套系（需求/技术/UI/测试/进度/部署）
 │   ├── 后续策划-统一配置与迁移检索.md   # M3/M4/M5 策划
 │   ├── M1-四节点联调调试文档.md
-│   └── M2-四节点分片传输调试文档.md
+│   ├── M2-四节点分片传输调试文档.md
+│   └── 第一期第一轮测试指南.md
+├── tests/                         # 测试用例矩阵与自动化脚本
 ├── scripts/                   # 打包脚本
 ├── 设计文档.md
 ├── CHANGELOG.md
@@ -311,11 +314,33 @@ ArcaNet/
 
 ## 文档
 
+### 开发文档套系（可审查 / 可测试 / 可追溯）
+
+依据《智能体项目审查与 Windows 内网部署操作手册 V1.0》建立，基于实际代码事实编写：
+
+- [文档套系索引](docs/management/README.md)
+- [需求规格说明书](docs/management/01-需求规格说明书.md)（20 条需求，10 标准字段，P0/P1/P2）
+- [技术设计文档](docs/management/02-技术设计文档.md)（架构、选型、流程、API、安全、部署限制）
+- [UI 设计文档](docs/management/03-UI设计文档.md)（7 个页面）
+- [需求追踪矩阵与测试补充](docs/management/04-需求追踪矩阵与测试补充.md)（REQ→测试追踪）
+- [进度跟踪文档](docs/management/05-进度跟踪文档.md)（功能/问题/风险/版本四表）
+- [Windows 内网部署方案](docs/management/06-Windows内网部署方案.md)（依赖盘点、断网验证、离线包、验收）
+- [隐私模式威胁模型与设计](docs/management/07-隐私模式威胁模型与设计.md)（三档 off/relay/tor、三跳中继、边界声明）
+- [文件审计系统设计](docs/management/08-文件审计系统设计.md)（A 层违法内容 / B 层法域合规、三层检测管道）
+- [架构升级方案（最终版）](docs/management/09-架构升级方案.md)（硬内核 + 七 Seam + 四 Profile、Distribution 多模式分发、Phase 0~3）
+- [存储节点选型与多后端分发分析](docs/management/10-存储节点选型与多后端分发分析.md)（社区/志愿者/付费节点对比、数百 TB 可行性与风险结论）
+- [开源项目复用与工程增强清单](docs/management/11-开源项目复用与工程增强清单.md)（按痛点分级的开源组件选型、风险证据与 Phase 映射）
+- [存储节点层架构与治理方案](docs/management/12-存储节点层架构与治理方案.md)（L0~L3 节点角色、准入治理、k-of-n 按重要度分档与降级规则、租约修复与恢复演练；D-03 已定案）
+- [测试用例矩阵与自动化脚本](tests/test_cases.md) / [自动化执行脚本](tests/run_tests.py)
+
+### 其他文档
+
 - [设计文档（SDD v0.1）](设计文档.md)
 - [开发日志](docs/开发日志.md)
 - [后续策划：统一配置、规范编码、迁移导入与检索](docs/后续策划-统一配置与迁移检索.md)
 - [M1 四节点联调调试文档](docs/M1-四节点联调调试文档.md)
 - [M2 四节点分片传输调试文档](docs/M2-四节点分片传输调试文档.md)
+- [第一期第一轮测试指南](docs/第一期第一轮测试指南.md)
 - [更新日志](CHANGELOG.md)
 
 ## 许可证
