@@ -77,7 +77,7 @@ impl LedgerHistoryFilter {
     pub(crate) fn matches(self, kind: &str) -> bool {
         match self {
             Self::All => true,
-            Self::Online => kind == "online_reward" || kind == "faucet",
+            Self::Online => kind == "online_lottery" || kind == "online_reward" || kind == "faucet",
             Self::Storage => kind == "storage_reward",
             Self::Download => kind.starts_with("download_"),
             Self::Import => kind.starts_with("import_"),
@@ -407,4 +407,22 @@ pub(crate) fn peer_id_badge(id: &str, base: Hsla, highlight: Hsla) -> AnyElement
         .child(div().child(prefix))
         .child(div().text_color(highlight).font_semibold().child(tail))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LedgerHistoryFilter;
+
+    #[test]
+    fn history_filter_matches_online_lottery_and_all_categories() {
+        assert!(LedgerHistoryFilter::Online.matches("online_lottery"));
+        assert!(LedgerHistoryFilter::Online.matches("faucet"));
+        assert!(!LedgerHistoryFilter::Online.matches("storage_reward"));
+
+        assert!(LedgerHistoryFilter::Storage.matches("storage_reward"));
+        assert!(LedgerHistoryFilter::Download.matches("download_escrow"));
+        assert!(LedgerHistoryFilter::Import.matches("import_immediate"));
+        assert!(LedgerHistoryFilter::Import.matches("import_unlock"));
+        assert!(LedgerHistoryFilter::Transfer.matches("transfer_in"));
+    }
 }

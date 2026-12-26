@@ -967,6 +967,7 @@ impl DesktopApp {
         h_flex()
             .h(px(24.))
             .w_full()
+            .overflow_hidden()
             .px_3()
             .gap_3()
             .items_center()
@@ -975,27 +976,49 @@ impl DesktopApp {
             .bg(status_bg)
             .text_xs()
             .line_height(relative(1.0))
-            .child(div().text_color(dot_color).child("●"))
-            .child(div().text_color(status_fg).child(status_text))
+            .child(div().flex_shrink_0().text_color(dot_color).child("●"))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(status_fg)
+                    .child(status_text),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .text_color(status_fg)
                     .child(format!("存储节点 {storage_nodes}/4")),
             )
-            .child(div().text_color(status_fg).child(vault_text))
-            .child(div().text_color(status_fg).child(peer_short))
-            .child(div().flex_1())
             .child(
-                Button::new("toggle-log-drawer")
-                    .label(log_label)
-                    .xsmall()
-                    .ghost()
-                    .line_height(relative(1.0))
-                    .pb(px(1.))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.log_drawer_open = !this.log_drawer_open;
-                        cx.notify();
-                    })),
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_color(status_fg)
+                    .child(vault_text),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_color(status_fg)
+                    .child(peer_short),
+            )
+            .child(
+                div().flex_shrink_0().child(
+                    Button::new("toggle-log-drawer")
+                        .label(log_label)
+                        .xsmall()
+                        .ghost()
+                        .line_height(relative(1.0))
+                        .pb(px(1.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.log_drawer_open = !this.log_drawer_open;
+                            cx.notify();
+                        })),
+                ),
             )
             .into_any_element()
     }
