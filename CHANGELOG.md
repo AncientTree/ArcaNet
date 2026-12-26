@@ -2,6 +2,23 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.10-alpha] - 2026-12-26
+
+### Added
+
+- `arcanet-api` 补充本地 HTTP/SSE 单元测试（覆盖 `/api/v1/status`、`/api/v1/diagnostics`、`/api/v1/config`、`/api/v1/library`、`/api/v1/lookup`、`/api/v1/tasks/{download,upload,import,rebalance}` 参数校验与单任务并发冲突，以及 `/api/v1/events` SSE 推送）
+
+### Changed
+
+- 升级工作区版本号到 `0.3.10-alpha`
+- 扩展 GitHub Actions CI（`.github/workflows/ci.yml`）：Linux 测试覆盖 `arcanet-import` 与 `arcanet-api`，新增 `windows-latest` 任务检查 `arcanet-node` 与 `arcanet-desktop` 编译
+- 同步更新中英文 README（补齐 Arca Credit 测试网账本、`migrate`/`ledger` 命令、`import` 任务 API、桌面端 8 页面及托盘/开机自启说明）
+- 模块化重构 `arcanet-p2p` 与 `arcanet-desktop`：`crates/arcanet-p2p/src/lib.rs` 拆分为 `types`/`download_output`/`ledger_sync`/`relay`/`peer_tasks`/`peer`；`apps/arcanet-desktop/src/main.rs` 拆分为 `ui`/`library`/`daemon`/`dialogs`/`ledger_view`/`app` 与 `pages/{dashboard,library,transfer,ledger,settings,diagnostics}`
+
+### Fixed
+
+- 存储挑战过期后自动续期（`9024b7f`），旧版 relay 自动回退旧库存上报协议（`6b0a7fe`）
+
 ## [0.3.9-alpha] - 2026-12-24
 
 ### Added
