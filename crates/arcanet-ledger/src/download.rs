@@ -154,26 +154,28 @@ pub fn settle_download_success(
 }
 
 /// Timeout settlement when the buyer never submits final settlement.
-/// - no valid acks: full refund;
-/// - at least one valid ack: providers split the 50% provider pool by bytes,
-///   and all remaining escrow is burned (never refunded to the boycotting buyer).
+/// - incomplete or zero delivery (`delivered_bytes < escrow.book_size`): full refund;
+/// - complete delivery (`delivered_bytes >= escrow.book_size`) without final settlement:
+///   providers split the 50% provider pool by bytes and remaining escrow is burned.
 pub fn settle_download_timeout(
     escrow: &DownloadEscrow,
     acks: &[BuyerChunkAck],
     params: &ArcParams,
 ) -> Result<SettlementOutcome, String> {
     let acks = valid_acks(escrow, acks)?;
-    if acks.is_empty() {
+    let mut weights: BTreeMap<String, u64> = BTreeMap::new();
+    let mut delivered_bytes = 0u64;
+    for ack in &acks {
+        *weights.entry(ack.provider_id.clone()).or_insert(0) += ack.bytes;
+        delivered_bytes = delivered_bytes.saturating_add(ack.bytes);
+    }
+    if acks.is_empty() || delivered_bytes < escrow.book_size {
         return Ok(SettlementOutcome {
             refund_units: escrow.price_units,
             ..Default::default()
         });
     }
     let (provider_pool, _, _, _) = download_split(escrow.price_units, params);
-    let mut weights: BTreeMap<String, u64> = BTreeMap::new();
-    for ack in acks {
-        *weights.entry(ack.provider_id.clone()).or_insert(0) += ack.bytes;
-    }
     let provider_payouts = proportional_split(provider_pool, &weights);
     let paid: u64 = provider_payouts.values().sum();
     let burned = escrow.price_units.saturating_sub(paid);

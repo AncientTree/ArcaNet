@@ -313,7 +313,7 @@ fn download_engine_offsets_escrow_and_conserves_ledger() {
     assert_eq!(engine.ledger.burned(), 30_000_000);
     assert!(engine.ledger.is_conserved());
 
-    // Timeout with a delivery: buyer gets no refund; remaining escrow burns.
+    // Timeout after complete delivery without settlement: buyer gets no refund; remaining burns.
     engine.register_account("buyer2", false, 0);
     engine.register_account("provider2", false, 0);
     engine.faucet("buyer2", UNITS_PER_ARC).unwrap();
@@ -321,7 +321,7 @@ fn download_engine_offsets_escrow_and_conserves_ledger() {
         .open_download("dl-2", "buyer2", 1000, None, 1)
         .unwrap();
     engine
-        .submit_buyer_ack(ack("dl-2", "buyer2", "c1", "provider2", 100))
+        .submit_buyer_ack(ack("dl-2", "buyer2", "c1", "provider2", 1000))
         .unwrap();
     let timeout = engine.timeout_download("dl-2").unwrap();
     assert_eq!(timeout.refund_units, 0);
@@ -330,7 +330,7 @@ fn download_engine_offsets_escrow_and_conserves_ledger() {
     assert_eq!(timeout.burned_units, 50_000_000);
     assert!(engine.ledger.is_conserved());
 
-    // Pure failure with no acks refunds the buyer.
+    // Pure failure (no acks) refunds the buyer in full.
     engine.register_account("buyer3", false, 0);
     engine.faucet("buyer3", UNITS_PER_ARC).unwrap();
     engine
@@ -341,7 +341,7 @@ fn download_engine_offsets_escrow_and_conserves_ledger() {
     assert_eq!(engine.ledger.balance("buyer3"), UNITS_PER_ARC);
     assert!(engine.ledger.is_conserved());
 
-    // Expired escrows are settled automatically by the relay scheduler.
+    // Expired incomplete escrows refund the buyer in full automatically.
     engine.register_account("buyer4", false, 0);
     engine.register_account("provider4", false, 0);
     engine.faucet("buyer4", UNITS_PER_ARC).unwrap();
@@ -349,23 +349,25 @@ fn download_engine_offsets_escrow_and_conserves_ledger() {
         .open_download("dl-4", "buyer4", 1000, Some("book-4"), 100)
         .unwrap();
     engine
-        .submit_buyer_ack(ack("dl-4", "buyer4", "c1", "provider4", 10))
+        .submit_buyer_ack(ack("dl-4", "buyer4", "c1", "provider4", 100))
         .unwrap();
     assert!(engine.timeout_expired_downloads(699).is_empty());
     let settled = engine.timeout_expired_downloads(700);
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].0, "dl-4");
     let outcome = settled[0].1.as_ref().unwrap();
-    assert_eq!(outcome.provider_payouts.get("provider4"), Some(&50_000_000));
-    assert_eq!(outcome.burned_units, 50_000_000);
+    assert_eq!(outcome.refund_units, UNITS_PER_ARC);
+    assert_eq!(outcome.burned_units, 0);
+    assert_eq!(engine.ledger.balance("buyer4"), UNITS_PER_ARC);
+    assert_eq!(engine.ledger.balance("provider4"), 0);
     assert!(!engine.downloads.contains_key("dl-4"));
     assert!(engine.ledger.is_conserved());
 }
 
 #[test]
-fn partial_ack_timeout_splits_by_delivered_bytes_and_burns_remainder() {
+fn partial_ack_timeout_refunds_buyer_while_unsettled_full_delivery_splits_and_burns() {
     let mut engine = LedgerEngine::new(ArcParams::testnet(), 77).unwrap();
-    for peer in ["buyer", "prov-a", "prov-b"] {
+    for peer in ["buyer", "buyer-full", "prov-a", "prov-b"] {
         engine.register_account(peer, false, 0);
     }
     engine.faucet("buyer", UNITS_PER_ARC).unwrap();
@@ -379,14 +381,37 @@ fn partial_ack_timeout_splits_by_delivered_bytes_and_burns_remainder() {
         .submit_buyer_ack(ack("dl-partial", "buyer", "c2", "prov-b", 100))
         .unwrap();
 
-    let results = engine.timeout_expired_downloads(10 + engine.params.download_timeout_secs);
-    assert_eq!(results.len(), 1);
-    let outcome = results[0].1.as_ref().unwrap();
+    // Incomplete failed download (< book_size) refunds the buyer completely.
+    let partial_results =
+        engine.timeout_expired_downloads(10 + engine.params.download_timeout_secs);
+    assert_eq!(partial_results.len(), 1);
+    let partial_outcome = partial_results[0].1.as_ref().unwrap();
+    assert_eq!(partial_outcome.refund_units, UNITS_PER_ARC);
+    assert_eq!(partial_outcome.burned_units, 0);
+    assert_eq!(engine.ledger.balance("buyer"), UNITS_PER_ARC);
+    assert_eq!(engine.ledger.balance("prov-a"), 0);
+    assert_eq!(engine.ledger.balance("prov-b"), 0);
+
+    // Full delivery (>= book_size) left unsettled splits provider pool 3:1 and burns rest.
+    engine.faucet("buyer-full", UNITS_PER_ARC).unwrap();
+    engine
+        .open_download("dl-full-timeout", "buyer-full", 1000, Some("book-f"), 20)
+        .unwrap();
+    engine
+        .submit_buyer_ack(ack("dl-full-timeout", "buyer-full", "c1", "prov-a", 750))
+        .unwrap();
+    engine
+        .submit_buyer_ack(ack("dl-full-timeout", "buyer-full", "c2", "prov-b", 250))
+        .unwrap();
+    let full_results =
+        engine.timeout_expired_downloads(20 + engine.params.download_timeout_secs);
+    assert_eq!(full_results.len(), 1);
+    let outcome = full_results[0].1.as_ref().unwrap();
     assert_eq!(outcome.refund_units, 0);
     assert_eq!(outcome.provider_payouts.get("prov-a"), Some(&37_500_000));
     assert_eq!(outcome.provider_payouts.get("prov-b"), Some(&12_500_000));
     assert_eq!(outcome.burned_units, 50_000_000);
-    assert_eq!(engine.ledger.balance("buyer"), 0);
+    assert_eq!(engine.ledger.balance("buyer-full"), 0);
     assert_eq!(engine.ledger.balance("prov-a"), 37_500_000);
     assert_eq!(engine.ledger.balance("prov-b"), 12_500_000);
     assert!(engine.ledger.is_conserved());
@@ -492,9 +517,12 @@ fn multi_buyer_multi_provider_mixed_settlement_conserves_supply() {
             .settle_download(&dl, &online_peers, &relays, 200 + idx as u64)
             .unwrap();
     }
-    // 1 partial timeout (b4) and 1 zero-ack refund timeout (b5)
+    // 1 unsettled full-delivery timeout (b4) and 1 incomplete-delivery refund timeout (b5)
     engine
-        .submit_buyer_ack(ack("dl-b4", "b4", "c1", "p1", 100))
+        .submit_buyer_ack(ack("dl-b4", "b4", "c1", "p1", 1000))
+        .unwrap();
+    engine
+        .submit_buyer_ack(ack("dl-b5", "b5", "c1", "p2", 100))
         .unwrap();
     let expired = engine.timeout_expired_downloads(100 + engine.params.download_timeout_secs);
     assert_eq!(expired.len(), 2);

@@ -317,7 +317,7 @@ fn download_success_split_and_buyer_signed_acks() {
 }
 
 #[test]
-fn download_timeout_burns_unclaimed_escrow_and_only_refunds_zero_delivery() {
+fn download_timeout_refunds_incomplete_delivery_and_burns_unsettled_full_delivery() {
     let p = ArcParams::testnet();
     let escrow = DownloadEscrow {
         download_id: "dl-2".into(),
@@ -331,11 +331,22 @@ fn download_timeout_burns_unclaimed_escrow_and_only_refunds_zero_delivery() {
     assert_eq!(none.burned_units, 0);
     assert_eq!(none.provider_payouts.len(), 0);
 
-    let acks = vec![
+    // Partial delivery (< book_size) could not reconstruct the book, so buyer gets a full refund.
+    let partial_acks = vec![
         ack("dl-2", "buyer", "c1", "provider-a", 100),
         ack("dl-2", "buyer", "c2", "provider-b", 300),
     ];
-    let out = settle_download_timeout(&escrow, &acks, &p).unwrap();
+    let partial_out = settle_download_timeout(&escrow, &partial_acks, &p).unwrap();
+    assert_eq!(partial_out.refund_units, UNITS_PER_ARC);
+    assert_eq!(partial_out.burned_units, 0);
+    assert!(partial_out.provider_payouts.is_empty());
+
+    // Complete delivery (>= book_size) without settlement pays providers and burns the rest.
+    let full_acks = vec![
+        ack("dl-2", "buyer", "c1", "provider-a", 250),
+        ack("dl-2", "buyer", "c2", "provider-b", 750),
+    ];
+    let out = settle_download_timeout(&escrow, &full_acks, &p).unwrap();
     assert_eq!(out.refund_units, 0);
     assert_eq!(out.provider_payouts.get("provider-a"), Some(&12_500_000));
     assert_eq!(out.provider_payouts.get("provider-b"), Some(&37_500_000));
@@ -361,7 +372,7 @@ fn ledger_conservation_and_escrow_settlement() {
     assert_eq!(ledger.balance("buyer"), UNITS_PER_ARC);
     let out = settle_download_timeout(
         &escrow,
-        &[ack("dl-3", "buyer", "c1", "provider-a", 100)],
+        &[ack("dl-3", "buyer", "c1", "provider-a", 1000)],
         &p,
     )
     .unwrap();
