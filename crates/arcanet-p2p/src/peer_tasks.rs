@@ -38,7 +38,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub(crate) struct PendingPut {
     pub(crate) peer: PeerId,
@@ -539,7 +539,7 @@ pub(crate) fn handle_chunk_response(
             match &response {
                 ChunkProtocolResponse::Stored { chunk_id } if *chunk_id == expected_id => {
                     up.pending.remove(&chunk_idx);
-                    info!(
+                    debug!(
                         "[Upload] 分片 {} 已存储于 {} ({}/{})",
                         short_id(&expected_id),
                         peer,
@@ -598,7 +598,7 @@ pub(crate) fn handle_chunk_response(
                     }
                 }
                 ChunkProtocolResponse::ManifestNotFound { lookup_key } => {
-                    info!(
+                    debug!(
                         "[Manifest] {} 没有加密 Manifest {}",
                         peer,
                         short_id(&lookup_key)
@@ -643,7 +643,7 @@ pub(crate) fn handle_chunk_response(
                             delivered_bytes,
                         ));
                         dl.last_progress = Instant::now();
-                        info!(
+                        debug!(
                             "[Download] 分片 {} 校验通过 <- {} ({}/{})",
                             short_id(&chunk_id),
                             peer,
@@ -704,7 +704,7 @@ pub(crate) fn handle_chunk_response(
             match response {
                 ChunkProtocolResponse::Stored { chunk_id } if chunk_id == job.chunk_id => {
                     job.done = true;
-                    info!("[Rebalance] 分片 {} 已推送至 {}", short_id(&chunk_id), peer);
+                    debug!("[Rebalance] 分片 {} 已推送至 {}", short_id(&chunk_id), peer);
                 }
                 other => {
                     job.in_flight = false;
@@ -1082,7 +1082,7 @@ pub(crate) fn drive_task(
                     })?;
                     announce_chunk(&mut swarm.behaviour_mut().kademlia, &chunk.id);
                     local_count += 1;
-                    info!(
+                    debug!(
                         "[Upload] 本地存储分片 {} ({} 字节)",
                         short_id(&chunk.id),
                         chunk.data.len()
@@ -1170,7 +1170,7 @@ pub(crate) fn drive_task(
                         p.attempts += 1;
                         let attempts = p.attempts;
                         up.in_flight.insert(request_id, idx);
-                        info!(
+                        debug!(
                             "[Upload] -> {} 发送分片 {} (第 {} 次尝试)",
                             peer,
                             short_id(&up.chunks[idx].id),
@@ -1415,7 +1415,7 @@ pub(crate) fn drive_task(
                     mr.in_flight.insert(request_id, peer);
                     mr.last_requested.insert(peer, now);
                     budget -= 1;
-                    info!(
+                    debug!(
                         "[Manifest] <- {} 请求加密 Manifest {}",
                         peer,
                         short_id(&mr.lookup_key)
@@ -1454,7 +1454,7 @@ pub(crate) fn drive_task(
                             let len = data.len();
                             dl.collected.insert(id.clone(), data);
                             dl.last_progress = Instant::now();
-                            info!("[Download] 本地命中分片 {} ({} 字节)", short_id(&id), len);
+                            debug!("[Download] 本地命中分片 {} ({} 字节)", short_id(&id), len);
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -1678,7 +1678,7 @@ pub(crate) fn drive_task(
                     .get_providers(kad::RecordKey::new(&id.as_bytes()));
                 dl.provider_queries.insert(query_id, id.clone());
                 dl.provider_tried_queries.insert(id.clone());
-                info!("[Download] 查询分片 {} 的 provider", short_id(&id));
+                debug!("[Download] 查询分片 {} 的 provider", short_id(&id));
             }
 
             let mut budget = MAX_INFLIGHT_FETCH.saturating_sub(dl.in_flight.len());
@@ -1765,7 +1765,7 @@ pub(crate) fn drive_task(
                         let attempts = p.attempts;
                         dl.in_flight.insert(request_id, id.clone());
                         budget -= 1;
-                        info!(
+                        debug!(
                             "[Download] <- {} 请求分片 {} (第 {} 次尝试)",
                             peer,
                             short_id(&id),
@@ -2023,7 +2023,7 @@ pub(crate) fn drive_task(
                     rb.in_flight.insert(request_id, idx);
                     budget -= 1;
                     if attempt == 1 || attempt % 5 == 0 {
-                        info!(
+                        debug!(
                             "[Rebalance] -> {} 推送分片 {} (第 {} 次)",
                             target,
                             short_id(&chunk_id),

@@ -224,7 +224,7 @@ pub(crate) fn handle_chunk_request_with_policy(
             }
             match vault.get_chunk(&req.chunk_id) {
                 Ok(Some(data)) => {
-                    info!(
+                    debug!(
                         "[Chunk] 发送分片 {} ({} 字节) -> {}",
                         short_id(&req.chunk_id),
                         data.len(),
@@ -236,7 +236,7 @@ pub(crate) fn handle_chunk_request_with_policy(
                     }
                 }
                 Ok(None) => {
-                    info!(
+                    debug!(
                         "[Chunk] 未找到分片 {} (请求方 {})",
                         short_id(&req.chunk_id),
                         peer
@@ -264,7 +264,7 @@ pub(crate) fn handle_chunk_request_with_policy(
             voucher: _,
         } => match vault.put_chunk(&chunk_id, &data) {
             Ok(()) => {
-                info!(
+                debug!(
                     "[Chunk] 已存储分片 {} ({} 字节) <- {}",
                     short_id(&chunk_id),
                     data.len(),
@@ -289,7 +289,7 @@ pub(crate) fn handle_chunk_request_with_policy(
             voucher: _,
         } => match manifests.get(&lookup_key) {
             Ok(Some(blob)) => {
-                info!(
+                debug!(
                     "[Manifest] 发送加密 Manifest {} ({} 字节) -> {}",
                     short_id(&lookup_key),
                     blob.len(),
@@ -298,7 +298,7 @@ pub(crate) fn handle_chunk_request_with_policy(
                 ChunkProtocolResponse::ManifestBlob { lookup_key, blob }
             }
             Ok(None) => {
-                info!(
+                debug!(
                     "[Manifest] 未找到加密 Manifest {} (请求方 {})",
                     short_id(&lookup_key),
                     peer
@@ -846,7 +846,7 @@ pub async fn run_peer_node(
                         match result {
                             Ok(rtt) => {
                                 peer_rtts.insert(peer, rtt);
-                                info!("[Ping] Peer={} RTT={:?}", peer, rtt);
+                                debug!("[Ping] Peer={} RTT={:?}", peer, rtt);
                             }
                             Err(e) => warn!("[Ping Failed] Peer={} err={:?}", peer, e),
                         }
@@ -938,7 +938,7 @@ pub async fn run_peer_node(
                                         kad::GetProvidersOk::FoundProviders { providers, .. },
                                     )) => {
                                         let providers: Vec<PeerId> = providers.into_iter().collect();
-                                        info!(
+                                        debug!(
                                             "[Download] 分片 {} 找到 {} 个 provider",
                                             short_id(&chunk_id),
                                             providers.len()
@@ -979,7 +979,7 @@ pub async fn run_peer_node(
                                         {
                                             dl.provider_queries.remove(&id);
                                         }
-                                        info!(
+                                        debug!(
                                             "[Download] 分片 {} provider 查询结束",
                                             short_id(&chunk_id)
                                         );
@@ -1495,7 +1495,7 @@ pub async fn run_peer_node(
                         .collect();
                     for (peer, addr) in to_redial {
                         last_peer_redial.insert(peer, now);
-                        info!("[Retry] 重新连接已知 peer {}", peer);
+                        debug!("[Retry] 重新连接已知 peer {}", peer);
                         let addresses: Vec<Multiaddr> = addr.into_iter().collect();
                         let opts = DialOpts::peer_id(peer)
                             .addresses(addresses)
