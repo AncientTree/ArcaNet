@@ -3,7 +3,7 @@
 use crate::chunk::{ChunkProtocolRequest, ChunkProtocolResponse};
 use crate::download_output::{find_local_manifest_by_md5, resolve_download_output, write_manifest_file};
 use crate::ledger_protocol::{self, DownloadTicket, LedgerRequest};
-use crate::ledger_sync::send_ledger_manifest_registrations;
+use crate::ledger_sync::{flush_ledger_import_claims, select_ledger_relay};
 use crate::manifest_store::ManifestStore;
 use crate::peer::{
     announce_chunk, announce_manifest, prepare_local_manifest_providers, response_summary,
@@ -20,7 +20,7 @@ use anyhow::{bail, Context, Result};
 use arcanet_core::{
     chunk_id_of, decode_book, encode_book, lookup_key_hex_for_md5, md5_hex, normalize_md5,
     open_manifest_blob, seal_manifest_blob, BookMetadata, Chunk, ChunkRequest, CoreManifest,
-    ManifestEnvelope, PaymentProvider, ZeroCostPaymentProvider,
+    EncodedBook, ManifestEnvelope, PaymentProvider, ZeroCostPaymentProvider,
 };
 use arcanet_storage::Vault;
 use libp2p::{
@@ -32,7 +32,7 @@ use libp2p::{
     Multiaddr, PeerId,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -86,6 +86,67 @@ impl UploadOutcome {
             ok: false,
             detail: detail.into(),
         }
+    }
+}
+
+pub(crate) fn abort_download_escrow(
+    state: &PeerTaskState,
+    swarm: &mut Swarm<PeerBehaviour>,
+    bootstraps: &[Multiaddr],
+    ledger_enabled: bool,
+    primary_relay: Option<PeerId>,
+) {
+    if !ledger_enabled {
+        return;
+    }
+    let PeerTaskState::Downloading(dl) = state else {
+        return;
+    };
+    if dl.ledger_settled {
+        return;
+    }
+    let Some(download_id) = dl.ledger_download_id.as_ref() else {
+        return;
+    };
+    let Some(relay) = dl
+        .ledger_relay
+        .or_else(|| select_ledger_relay(bootstraps, swarm, primary_relay))
+    else {
+        return;
+    };
+    let _ = swarm.behaviour_mut().ledger.send_request(
+        &relay,
+        LedgerRequest::TimeoutDownload {
+            download_id: download_id.clone(),
+        },
+    );
+    info!(
+        "[Ledger] 下载任务失败，已发送托管全额退回请求 download={}",
+        short_id(download_id)
+    );
+}
+
+fn sign_pending_buyer_acks(dl: &mut DownloadRun, local: &str, keypair: Option<&Keypair>) {
+    if dl.pending_buyer_acks.is_empty() {
+        return;
+    }
+    let Some(download_id) = dl.ledger_download_id.as_ref() else {
+        return;
+    };
+    for (chunk_id, provider_id, bytes) in std::mem::take(&mut dl.pending_buyer_acks) {
+        let payload =
+            ledger_protocol::buyer_ack_payload(download_id, local, &chunk_id, &provider_id, bytes);
+        let buyer_signature = keypair
+            .and_then(|kp| kp.sign(&payload).ok())
+            .unwrap_or_default();
+        dl.ledger_acks.push(arcanet_ledger::BuyerChunkAck {
+            download_id: download_id.clone(),
+            buyer: local.to_string(),
+            chunk_id,
+            provider_id,
+            bytes,
+            buyer_signature,
+        });
     }
 }
 
@@ -761,10 +822,73 @@ pub(crate) fn handle_outbound_failure(
 pub(crate) struct PeerObservations<'a> {
     pub(crate) rtts: &'a HashMap<PeerId, Duration>,
     pub(crate) relays: &'a HashSet<PeerId>,
-    pub(crate) provider_queue: &'a mut std::collections::VecDeque<String>,
+    pub(crate) provider_queue: &'a mut VecDeque<String>,
+    pub(crate) import_claim_queue: &'a mut VecDeque<(String, String)>,
+    pub(crate) import_claims_in_flight: &'a mut HashMap<OutboundRequestId, Vec<(String, String)>>,
+    pub(crate) manifest_reg_seen: &'a mut HashSet<String>,
     pub(crate) ledger_keypair: Option<&'a Keypair>,
     pub(crate) ledger_enabled: bool,
+    pub(crate) ledger_registered: bool,
     pub(crate) primary_ledger_relay: Option<PeerId>,
+}
+
+impl PeerObservations<'_> {
+    fn enqueue_imported_books(&mut self, books: impl IntoIterator<Item = (String, String)>) {
+        if self.ledger_enabled {
+            self.import_claim_queue.extend(books);
+        }
+    }
+
+    fn flush_imported_books(
+        &mut self,
+        swarm: &mut Swarm<PeerBehaviour>,
+        bootstraps: &[Multiaddr],
+        manifest_dir: &Path,
+    ) -> usize {
+        if !self.ledger_enabled || !self.ledger_registered {
+            return 0;
+        }
+        let Some(relay) = select_ledger_relay(bootstraps, swarm, self.primary_ledger_relay) else {
+            return 0;
+        };
+        flush_ledger_import_claims(
+            &mut swarm.behaviour_mut().ledger,
+            relay,
+            manifest_dir,
+            self.import_claim_queue,
+            self.import_claims_in_flight,
+            self.manifest_reg_seen,
+        )
+    }
+}
+
+fn prepare_upload_artifact(opts: &UploadOptions) -> Result<(EncodedBook, BookMetadata)> {
+    let file_data = fs::read(&opts.file)
+        .with_context(|| format!("读取待导入/上传文件失败: {}", opts.file.display()))?;
+    let file_size = file_data.len() as u64;
+    let file_format = arcanet_import::detect_book_format(&file_data, opts.file.to_str());
+    let encoded = encode_book(&file_data)?;
+    let metadata = BookMetadata {
+        title: opts.title.clone(),
+        author: opts.author.clone(),
+        md5: Some(encoded.md5.clone()),
+        sha256: Some(encoded.sha256.clone()),
+        duxiu_ssid: None,
+        format: Some(file_format),
+        original_filename: opts
+            .file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(String::from),
+        sources: vec![arcanet_core::SourceRef {
+            source: "local_upload".to_string(),
+            aacid: None,
+            filepath: Some(opts.file.display().to_string()),
+            md5: Some(encoded.md5.clone()),
+            filesize: Some(file_size),
+        }],
+    };
+    Ok((encoded, metadata))
 }
 
 pub(crate) fn drive_task(
@@ -784,34 +908,10 @@ pub(crate) fn drive_task(
             results,
         } => {
             if opts.local_only {
-                let file_data = fs::read(&opts.file)
-                    .with_context(|| format!("读取待导入文件失败: {}", opts.file.display()))?;
-                let file_size = file_data.len() as u64;
-                let file_format =
-                    arcanet_import::detect_book_format(&file_data, opts.file.to_str());
-                let encoded = encode_book(&file_data)?;
-                drop(file_data);
-                let metadata = BookMetadata {
-                    title: opts.title.clone(),
-                    author: opts.author.clone(),
-                    md5: Some(encoded.md5.clone()),
-                    sha256: Some(encoded.sha256.clone()),
-                    duxiu_ssid: None,
-                    format: Some(file_format),
-                    original_filename: opts
-                        .file
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(String::from),
-                    sources: vec![arcanet_core::SourceRef {
-                        source: "local_upload".to_string(),
-                        aacid: None,
-                        filepath: Some(opts.file.display().to_string()),
-                        md5: Some(encoded.md5.clone()),
-                        filesize: Some(file_size),
-                    }],
-                };
+                let (encoded, metadata) = prepare_upload_artifact(opts)?;
+                let book_md5 = encoded.md5.clone();
                 let envelope = ManifestEnvelope::new(encoded.manifest, metadata)?;
+                let book_id = envelope.core.book_id.clone();
                 let sealed = seal_manifest_blob(&envelope)?;
                 manifest_store.put(&sealed.lookup_key, &sealed.blob)?;
                 for chunk in &encoded.chunks {
@@ -837,20 +937,21 @@ pub(crate) fn drive_task(
                 };
                 write_manifest(&manifest_path)?;
                 if let Some(store_dir) = &opts.manifest_store_dir {
-                    write_manifest(&store_dir.join(format!("{}.json", envelope.core.book_id)))?;
+                    write_manifest(&store_dir.join(format!("{}.json", book_id)))?;
                 }
                 info!(
                     "[LocalImport] 完成: book_id={} manifest_id={} md5={} chunks={} 仅存储于本机，未分发",
-                    envelope.core.book_id,
+                    book_id,
                     envelope.manifest_id,
-                    encoded.md5,
+                    book_md5,
                     encoded.chunks.len()
                 );
+                obs.enqueue_imported_books([(book_id.clone(), book_md5)]);
                 results.push(UploadOutcome::success(
                     &opts.file,
                     format!(
                         "本地导入完成，book_id={}，chunks={}",
-                        envelope.core.book_id,
+                        book_id,
                         encoded.chunks.len()
                     ),
                 ));
@@ -865,6 +966,7 @@ pub(crate) fn drive_task(
                     };
                     return Ok(TaskDrive::Continue);
                 }
+                obs.flush_imported_books(swarm, bootstraps, manifest_dir);
                 return Ok(TaskDrive::Finished(Some(upload_outcome_summary(
                     results.as_slice(),
                     true,
@@ -937,32 +1039,7 @@ pub(crate) fn drive_task(
                     .collect()
             };
 
-            let file_data = fs::read(&opts.file)
-                .with_context(|| format!("读取待上传文件失败: {}", opts.file.display()))?;
-            let file_size = file_data.len() as u64;
-            let file_format = arcanet_import::detect_book_format(&file_data, opts.file.to_str());
-            let encoded = encode_book(&file_data)?;
-            let metadata = BookMetadata {
-                title: opts.title.clone(),
-                author: opts.author.clone(),
-                md5: Some(encoded.md5.clone()),
-                sha256: Some(encoded.sha256.clone()),
-                duxiu_ssid: None,
-                format: Some(file_format),
-                original_filename: opts
-                    .file
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(String::from),
-                sources: vec![arcanet_core::SourceRef {
-                    source: "local_upload".to_string(),
-                    aacid: None,
-                    filepath: Some(opts.file.display().to_string()),
-                    md5: Some(encoded.md5.clone()),
-                    filesize: Some(file_size),
-                }],
-            };
-            drop(file_data);
+            let (encoded, metadata) = prepare_upload_artifact(opts)?;
 
             let total = encoded.chunks.len();
             let shards_per_stripe = encoded.manifest.shards_per_stripe();
@@ -1198,26 +1275,10 @@ pub(crate) fn drive_task(
                     up.total,
                     up.manifest_targets.len()
                 );
-                if obs.ledger_enabled {
-                    let relay = crate::ledger_sync::select_ledger_relay(
-                        bootstraps,
-                        swarm,
-                        obs.primary_ledger_relay,
-                    );
-                    if let Some(relay) = relay {
-                        let mut seen_files = HashSet::new();
-                        let batches = send_ledger_manifest_registrations(
-                            &mut swarm.behaviour_mut().ledger,
-                            relay,
-                            manifest_dir,
-                            &mut seen_files,
-                            1,
-                        );
-                        if batches > 0 {
-                            info!("[Ledger] 上传完成，已发送 {} 批 Manifest 自动登记", batches);
-                        }
-                    }
-                }
+                obs.enqueue_imported_books([(
+                    up.manifest.book_id.clone(),
+                    up.metadata.md5.clone().unwrap_or_default(),
+                )]);
                 up.results.push(UploadOutcome::success(
                     &up.opts.file,
                     format!(
@@ -1243,6 +1304,7 @@ pub(crate) fn drive_task(
                     };
                     return Ok(TaskDrive::Continue);
                 }
+                obs.flush_imported_books(swarm, bootstraps, manifest_dir);
                 return Ok(TaskDrive::Finished(Some(upload_outcome_summary(
                     up.results.as_slice(),
                     false,
@@ -1463,41 +1525,8 @@ pub(crate) fn drive_task(
                 }
             }
             if dl.ledger_open_confirmed {
-                if let (Some(download_id), Some(relay)) =
-                    (dl.ledger_download_id.clone(), dl.ledger_relay)
-                {
-                    if !dl.pending_buyer_acks.is_empty() {
-                        let local = swarm.local_peer_id().to_string();
-                        for (chunk_id, provider_id, bytes) in
-                            std::mem::take(&mut dl.pending_buyer_acks)
-                        {
-                            let payload = ledger_protocol::buyer_ack_payload(
-                                &download_id,
-                                &local,
-                                &chunk_id,
-                                &provider_id,
-                                bytes,
-                            );
-                            let buyer_signature = obs
-                                .ledger_keypair
-                                .and_then(|keypair| keypair.sign(&payload).ok())
-                                .unwrap_or_default();
-                            let ack = arcanet_ledger::BuyerChunkAck {
-                                download_id: download_id.clone(),
-                                buyer: local.clone(),
-                                chunk_id,
-                                provider_id,
-                                bytes,
-                                buyer_signature,
-                            };
-                            dl.ledger_acks.push(ack.clone());
-                            let _ = swarm
-                                .behaviour_mut()
-                                .ledger
-                                .send_request(&relay, LedgerRequest::SubmitBuyerAck(ack));
-                        }
-                    }
-                }
+                let local = swarm.local_peer_id().to_string();
+                sign_pending_buyer_acks(dl, &local, obs.ledger_keypair);
             }
 
             if dl.pending.is_empty() {
@@ -1542,6 +1571,8 @@ pub(crate) fn drive_task(
                         output.display()
                     );
                     dl.output_written = Some(output.clone());
+                    let local = swarm.local_peer_id().to_string();
+                    sign_pending_buyer_acks(dl, &local, obs.ledger_keypair);
                     if let (Some(download_id), Some(relay)) =
                         (dl.ledger_download_id.clone(), dl.ledger_relay)
                     {
@@ -1582,7 +1613,7 @@ pub(crate) fn drive_task(
                 if dl.ledger_settle_error.is_some()
                     || dl
                         .ledger_settle_sent_at
-                        .is_some_and(|sent| sent.elapsed() > Duration::from_secs(10))
+                        .is_some_and(|sent| sent.elapsed() > Duration::from_secs(20))
                 {
                     return Ok(TaskDrive::Finished(Some(download_completion_summary(
                         &output,
@@ -2137,39 +2168,9 @@ pub(crate) fn drive_task(
                     }
                 },
             )?;
-            if !report.imported_books.is_empty() && obs.ledger_enabled {
-                let relay = crate::ledger_sync::select_ledger_relay(
-                    bootstraps,
-                    swarm,
-                    obs.primary_ledger_relay,
-                );
-                if let Some(relay) = relay {
-                    let books = report.imported_books.clone();
-                    let _ = swarm
-                        .behaviour_mut()
-                        .ledger
-                        .send_request(&relay, LedgerRequest::ClaimCatalogImport { books });
-                    let book_ids: Vec<String> = report
-                        .imported_books
-                        .iter()
-                        .map(|(book_id, _)| book_id.clone())
-                        .collect();
-                    let _ = swarm
-                        .behaviour_mut()
-                        .ledger
-                        .send_request(&relay, LedgerRequest::RegisterNonCatalogBooks { book_ids });
-                    let mut seen_files = HashSet::new();
-                    let batches = send_ledger_manifest_registrations(
-                        &mut swarm.behaviour_mut().ledger,
-                        relay,
-                        manifest_dir,
-                        &mut seen_files,
-                        1,
-                    );
-                    if batches > 0 {
-                        info!("[Ledger] 导入完成，已发送 {} 批 Manifest 自动登记", batches);
-                    }
-                }
+            if !report.imported_books.is_empty() {
+                obs.enqueue_imported_books(report.imported_books.clone());
+                obs.flush_imported_books(swarm, bootstraps, manifest_dir);
             }
             let manifest_count =
                 prepare_local_manifest_providers(manifest_dir, manifest_store, obs.provider_queue);
@@ -2469,6 +2470,74 @@ mod tests {
             Some("timeout"),
         );
         assert!(fallback.contains("结算回执待确认：timeout"));
+    }
+
+    #[test]
+    fn prepare_upload_artifact_and_import_claim_queue_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "arcanet-peer-tasks-upload-prep-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.pdf");
+        fs::write(&file, b"%PDF-1.7 sample content for import claim test").unwrap();
+
+        let opts = UploadOptions {
+            file: file.clone(),
+            title: "Sample".into(),
+            author: "Tester".into(),
+            targets: Vec::new(),
+            manifest_out: None,
+            manifest_store_dir: None,
+            local_only: true,
+        };
+        let (encoded, metadata) = prepare_upload_artifact(&opts).unwrap();
+        assert_eq!(metadata.format.as_deref(), Some("pdf"));
+        assert_eq!(metadata.md5.as_deref(), Some(encoded.md5.as_str()));
+        assert_eq!(metadata.sources[0].source, "local_upload");
+
+        let rtts = HashMap::new();
+        let relays = HashSet::new();
+        let mut provider_queue = VecDeque::new();
+        let mut import_claim_queue = VecDeque::new();
+        let mut import_claims_in_flight = HashMap::new();
+        let mut manifest_reg_seen = HashSet::new();
+
+        let mut disabled_obs = PeerObservations {
+            rtts: &rtts,
+            relays: &relays,
+            provider_queue: &mut provider_queue,
+            import_claim_queue: &mut import_claim_queue,
+            import_claims_in_flight: &mut import_claims_in_flight,
+            manifest_reg_seen: &mut manifest_reg_seen,
+            ledger_keypair: None,
+            ledger_enabled: false,
+            ledger_registered: false,
+            primary_ledger_relay: None,
+        };
+        disabled_obs.enqueue_imported_books([(encoded.manifest.book_id.clone(), encoded.md5.clone())]);
+        assert!(import_claim_queue.is_empty());
+
+        let mut enabled_obs = PeerObservations {
+            rtts: &rtts,
+            relays: &relays,
+            provider_queue: &mut provider_queue,
+            import_claim_queue: &mut import_claim_queue,
+            import_claims_in_flight: &mut import_claims_in_flight,
+            manifest_reg_seen: &mut manifest_reg_seen,
+            ledger_keypair: None,
+            ledger_enabled: true,
+            ledger_registered: true,
+            primary_ledger_relay: None,
+        };
+        enabled_obs.enqueue_imported_books([(encoded.manifest.book_id.clone(), encoded.md5.clone())]);
+        assert_eq!(import_claim_queue.len(), 1);
+        assert_eq!(
+            import_claim_queue.front(),
+            Some(&(encoded.manifest.book_id, encoded.md5))
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

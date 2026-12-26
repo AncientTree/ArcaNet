@@ -3,13 +3,13 @@
 use crate::chunk::{self, ChunkBehaviour, ChunkProtocolRequest, ChunkProtocolResponse};
 use crate::ledger_protocol::{self, LedgerBehaviour, LedgerRequest, LedgerResponse};
 use crate::ledger_sync::{
-    build_subchunk_merkle_proof, collect_legacy_ledger_inventory, inventory_protocol_incompatible,
-    send_ledger_manifest_registrations, verify_download_voucher, InventoryUpload, LedgerCommand,
-    LEDGER_COMMAND_TX,
+    build_subchunk_merkle_proof, collect_legacy_ledger_inventory, flush_ledger_import_claims,
+    inventory_protocol_incompatible, select_ledger_relay, verify_download_voucher, InventoryUpload,
+    LedgerCommand, LEDGER_COMMAND_TX,
 };
 use crate::manifest_store::ManifestStore;
 use crate::peer_tasks::{
-    drive_task, handle_chunk_response, handle_outbound_failure, task_to_state,
+    abort_download_escrow, drive_task, handle_chunk_response, handle_outbound_failure, task_to_state,
     upload_failure_from_state, PeerObservations, PeerTaskState, TaskDrive,
 };
 use crate::types::{
@@ -31,7 +31,7 @@ use libp2p::{
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -686,6 +686,9 @@ pub async fn run_peer_node(
     let mut next_storage_refresh: Option<Instant> = None;
     let mut storage_refresh_unsupported = false;
     let mut manifest_reg_seen: HashSet<String> = HashSet::new();
+    let mut pending_import_claims: VecDeque<(String, String)> = VecDeque::new();
+    let mut import_claims_in_flight: HashMap<OutboundRequestId, Vec<(String, String)>> =
+        HashMap::new();
     let boot_ids: HashSet<PeerId> = bootstraps
         .iter()
         .filter_map(|addr| match addr.iter().last() {
@@ -753,6 +756,20 @@ pub async fn run_peer_node(
                                     }
                                     Err(e) => warn!("[Retry] 中继监听失败: {}", e),
                                 }
+                            }
+                        }
+                        if ledger_client_enabled
+                            && !ledger_registered
+                            && (boot_ids.contains(&peer_id)
+                                || primary_ledger_relay == Some(peer_id))
+                        {
+                            if let Some(relay) =
+                                select_ledger_relay(&bootstraps, &swarm, primary_ledger_relay)
+                            {
+                                let _ = swarm
+                                    .behaviour_mut()
+                                    .ledger
+                                    .send_request(&relay, LedgerRequest::Register);
                             }
                         }
                         if !announced_existing && swarm.connected_peers().next().is_some() {
@@ -1178,8 +1195,47 @@ pub async fn run_peer_node(
                                         );
                                     }
                                     LedgerResponse::Ok { message } => {
-                                        if message.contains("no storage inventory") {
+                                        import_claims_in_flight.remove(&request_id);
+                                        if message == "registered" {
+                                            ledger_registered = true;
+                                            if !pending_import_claims.is_empty() {
+                                                if let Some(relay) = select_ledger_relay(
+                                                    &bootstraps,
+                                                    &swarm,
+                                                    primary_ledger_relay,
+                                                ) {
+                                                    flush_ledger_import_claims(
+                                                        &mut swarm.behaviour_mut().ledger,
+                                                        relay,
+                                                        &manifest_dir,
+                                                        &mut pending_import_claims,
+                                                        &mut import_claims_in_flight,
+                                                        &mut manifest_reg_seen,
+                                                    );
+                                                }
+                                            }
+                                        } else if message.starts_with("candidates registered:") {
+                                            info!("[Ledger] 非目录候选书已登记到账本: {message}");
+                                        } else if message.contains("no storage inventory") {
                                             debug!("[Ledger] 存储挑战续期跳过: {message}");
+                                        }
+                                    }
+                                    LedgerResponse::ImportGrant {
+                                        granted,
+                                        batch_id,
+                                        book_count,
+                                        immediate_units,
+                                        remaining_units,
+                                    } => {
+                                        import_claims_in_flight.remove(&request_id);
+                                        if granted {
+                                            info!(
+                                                "[Ledger] 目录导入激励已发放: books={} immediate={} units remaining={} units batch={}",
+                                                book_count,
+                                                immediate_units,
+                                                remaining_units,
+                                                batch_id.as_deref().unwrap_or("-")
+                                            );
                                         }
                                     }
                                     LedgerResponse::DownloadOpened {
@@ -1211,11 +1267,27 @@ pub async fn run_peer_node(
                                                 dl.ledger_settle_request = None;
                                                 dl.ledger_settlement = Some(outcome);
                                             }
+                                        } else if outcome.refund_units > 0 {
+                                            info!(
+                                                "[Ledger] 下载失败托管已全额退回: refund={}",
+                                                arcanet_ledger::format_arc(outcome.refund_units)
+                                            );
                                         }
                                     }
                                     LedgerResponse::Error { message } => {
+                                        let failed_claim =
+                                            import_claims_in_flight.remove(&request_id);
                                         if message.contains("register first") {
                                             ledger_registered = false;
+                                            if let Some(books) = failed_claim {
+                                                pending_import_claims.extend(books);
+                                            }
+                                            let _ = swarm
+                                                .behaviour_mut()
+                                                .ledger
+                                                .send_request(&peer, LedgerRequest::Register);
+                                        } else if let Some(_) = failed_claim {
+                                            warn!("[Ledger] 导入激励申报失败: {message}");
                                         }
                                         if message.contains("storage proof failed") {
                                             warn!("[Ledger] 存储挑战应答失败：relay 校验未通过");
@@ -1242,6 +1314,9 @@ pub async fn run_peer_node(
                             error,
                         } => {
                             warn!("[Ledger] 出站请求失败 peer={} err={}", peer, error);
+                            if let Some(books) = import_claims_in_flight.remove(&request_id) {
+                                pending_import_claims.extend(books);
+                            }
                             if storage_refresh_request == Some(request_id) {
                                 storage_refresh_request = None;
                                 let error_text = error.to_string();
@@ -1499,16 +1574,12 @@ pub async fn run_peer_node(
                         primary_ledger_relay,
                     );
                     if let Some(relay) = relay {
-                        let mut registered_now = false;
                         if !ledger_registered {
                             let _ = swarm
                                 .behaviour_mut()
                                 .ledger
                                 .send_request(&relay, LedgerRequest::Register);
-                            ledger_registered = true;
-                            registered_now = true;
-                        }
-                        if !registered_now {
+                        } else {
                             let _ = swarm
                                 .behaviour_mut()
                                 .ledger
@@ -1566,20 +1637,14 @@ pub async fn run_peer_node(
                                     }
                                 }
                             }
-                            let batches = send_ledger_manifest_registrations(
+                            flush_ledger_import_claims(
                                 &mut swarm.behaviour_mut().ledger,
                                 relay,
                                 &manifest_dir,
+                                &mut pending_import_claims,
+                                &mut import_claims_in_flight,
                                 &mut manifest_reg_seen,
-                                4,
                             );
-                            if batches > 0 {
-                                info!(
-                                    "[Ledger] 已发送 {} 批 Manifest 自动登记（累计 {} 个文件）",
-                                    batches,
-                                    manifest_reg_seen.len()
-                                );
-                            }
                             // Storage proofs expire; renew with one random
                             // chunk from the relay's cached inventory instead
                             // of rescanning/re-uploading the full vault.
@@ -1696,8 +1761,12 @@ pub async fn run_peer_node(
                         rtts: &peer_rtts,
                         relays: &relay_peers,
                         provider_queue: &mut pending_providers,
+                        import_claim_queue: &mut pending_import_claims,
+                        import_claims_in_flight: &mut import_claims_in_flight,
+                        manifest_reg_seen: &mut manifest_reg_seen,
                         ledger_keypair: Some(&ledger_keypair),
                         ledger_enabled: ledger_client_enabled,
+                        ledger_registered,
                         primary_ledger_relay,
                     };
                     let outcome = drive_task(
@@ -1737,6 +1806,32 @@ pub async fn run_peer_node(
                             }
                         }
                         Err(e) => {
+                            abort_download_escrow(
+                                state,
+                                &mut swarm,
+                                &bootstraps,
+                                ledger_client_enabled,
+                                primary_ledger_relay,
+                            );
+                            if ledger_client_enabled
+                                && ledger_registered
+                                && !pending_import_claims.is_empty()
+                            {
+                                if let Some(relay) = select_ledger_relay(
+                                    &bootstraps,
+                                    &swarm,
+                                    primary_ledger_relay,
+                                ) {
+                                    flush_ledger_import_claims(
+                                        &mut swarm.behaviour_mut().ledger,
+                                        relay,
+                                        &manifest_dir,
+                                        &mut pending_import_claims,
+                                        &mut import_claims_in_flight,
+                                        &mut manifest_reg_seen,
+                                    );
+                                }
+                            }
                             let failure_message = upload_failure_from_state(state, &e)
                                 .unwrap_or_else(|| format!("任务失败: {e:#}"));
                             task_state = None;

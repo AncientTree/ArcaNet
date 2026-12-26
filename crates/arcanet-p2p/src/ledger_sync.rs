@@ -14,7 +14,7 @@ use libp2p::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -680,6 +680,93 @@ pub(crate) fn send_ledger_manifest_registrations(
         requests += 1;
     }
     requests
+}
+
+/// Deduplicate `(book_id, md5)` import-claim pairs while preserving insertion
+/// order and keeping a non-empty MD5 if the same book is queued more than once.
+pub(crate) fn dedup_import_claims(
+    items: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut md5_by_book: HashMap<String, String> = HashMap::new();
+    for (raw_book, raw_md5) in items {
+        let book_id = raw_book.trim().to_string();
+        if book_id.is_empty() {
+            continue;
+        }
+        let md5 = raw_md5.trim().to_ascii_lowercase();
+        match md5_by_book.get_mut(&book_id) {
+            Some(existing) => {
+                if existing.is_empty() && !md5.is_empty() {
+                    *existing = md5;
+                }
+            }
+            None => {
+                order.push(book_id.clone());
+                md5_by_book.insert(book_id, md5);
+            }
+        }
+    }
+    order
+        .into_iter()
+        .map(|book_id| {
+            let md5 = md5_by_book.remove(&book_id).unwrap_or_default();
+            (book_id, md5)
+        })
+        .collect()
+}
+
+/// Flush pending imported book claims (`ClaimCatalogImport` +
+/// `RegisterNonCatalogBooks`) and new local manifests to the active ledger relay.
+pub(crate) fn flush_ledger_import_claims(
+    ledger: &mut LedgerBehaviour,
+    relay: PeerId,
+    manifest_dir: &Path,
+    pending_claims: &mut VecDeque<(String, String)>,
+    in_flight_claims: &mut HashMap<OutboundRequestId, Vec<(String, String)>>,
+    manifest_reg_seen: &mut HashSet<String>,
+) -> usize {
+    let manifest_batches =
+        send_ledger_manifest_registrations(ledger, relay, manifest_dir, manifest_reg_seen, 8);
+    if manifest_batches > 0 {
+        info!(
+            "[Ledger] 导入/上传完成，已发送 {} 批 Manifest 自动登记（累计 {} 个文件）",
+            manifest_batches,
+            manifest_reg_seen.len()
+        );
+    }
+
+    if pending_claims.is_empty() {
+        return 0;
+    }
+    let books = dedup_import_claims(pending_claims.drain(..));
+    if books.is_empty() {
+        return 0;
+    }
+
+    let total = books.len();
+    for chunk in books.chunks(5_000) {
+        let chunk_vec = chunk.to_vec();
+        let catalog_req = ledger.send_request(
+            &relay,
+            LedgerRequest::ClaimCatalogImport {
+                books: chunk_vec.clone(),
+            },
+        );
+        in_flight_claims.insert(catalog_req, chunk_vec.clone());
+
+        let book_ids: Vec<String> = chunk_vec.iter().map(|(id, _)| id.clone()).collect();
+        let demand_req = ledger.send_request(
+            &relay,
+            LedgerRequest::RegisterNonCatalogBooks { book_ids },
+        );
+        in_flight_claims.insert(demand_req, chunk_vec);
+    }
+    info!(
+        "[Ledger] 已向中继 {} 提交 {} 本书籍的导入激励与非目录候选登记",
+        relay, total
+    );
+    total
 }
 
 /// Apply current config-derived parameters to a loaded ledger while keeping
@@ -3033,6 +3120,139 @@ mod ledger_handler_tests {
             book_id: None,
             manifest_id: None,
         }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedup_import_claims_merges_md5_and_drops_empty_ids() {
+        let deduped = dedup_import_claims([
+            ("".into(), "abcd".into()),
+            ("book-1".into(), "".into()),
+            ("book-2".into(), "ABCDEF1234".into()),
+            (" book-1 ".into(), " 0123ABCD ".into()),
+        ]);
+        assert_eq!(
+            deduped,
+            vec![
+                ("book-1".to_string(), "0123abcd".to_string()),
+                ("book-2".to_string(), "abcdef1234".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn single_book_claim_and_non_catalog_fallback_update_query_details() {
+        let peer = PeerId::from(Keypair::generate_ed25519().public());
+        let dir = std::env::temp_dir().join(format!(
+            "arcanet-ledger-single-import-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 61).unwrap();
+        engine.catalog = Some(arcanet_ledger::CatalogSnapshot::from_md5s(
+            1,
+            ["11111111111111111111111111111111"],
+        ));
+        let mut challenges = HashMap::new();
+        let _ = handle_ledger_request(
+            peer,
+            LedgerRequest::Register,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+
+        // Non-catalog single book: catalog claim returns granted=false,
+        // candidate registration puts it into pending_demand_books=1.
+        let non_cat = handle_ledger_request(
+            peer,
+            LedgerRequest::ClaimCatalogImport {
+                books: vec![(
+                    "noncat-book-1".into(),
+                    "22222222222222222222222222222222".into(),
+                )],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(
+            non_cat,
+            LedgerResponse::ImportGrant { granted: false, .. }
+        ));
+        let reg = handle_ledger_request(
+            peer,
+            LedgerRequest::RegisterNonCatalogBooks {
+                book_ids: vec!["noncat-book-1".into()],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(reg, LedgerResponse::Ok { .. }));
+        match handle_ledger_request(
+            peer,
+            LedgerRequest::QueryDetails { peer: None },
+            &mut engine,
+            &mut challenges,
+            &path,
+        ) {
+            LedgerResponse::Details {
+                active_vesting_batches,
+                pending_demand_books,
+                ..
+            } => {
+                assert_eq!(active_vesting_batches, 0);
+                assert_eq!(pending_demand_books, 1);
+            }
+            other => panic!("unexpected details: {other:?}"),
+        }
+
+        // Catalog-matched single book: ClaimCatalogImport immediately creates a batch.
+        let cat = handle_ledger_request(
+            peer,
+            LedgerRequest::ClaimCatalogImport {
+                books: vec![(
+                    "cat-book-1".into(),
+                    "11111111111111111111111111111111".into(),
+                )],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(
+            cat,
+            LedgerResponse::ImportGrant {
+                granted: true,
+                book_count: 1,
+                ..
+            }
+        ));
+        match handle_ledger_request(
+            peer,
+            LedgerRequest::QueryDetails { peer: None },
+            &mut engine,
+            &mut challenges,
+            &path,
+        ) {
+            LedgerResponse::Details {
+                active_vesting_batches,
+                pending_demand_books,
+                vesting_paid_units,
+                ..
+            } => {
+                assert_eq!(active_vesting_batches, 1);
+                assert_eq!(pending_demand_books, 1);
+                assert_eq!(
+                    vesting_paid_units,
+                    arcanet_ledger::ArcParams::testnet().import_immediate_units
+                );
+            }
+            other => panic!("unexpected details: {other:?}"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
