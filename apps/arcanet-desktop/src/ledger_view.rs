@@ -40,6 +40,91 @@ pub(crate) enum LedgerSubview {
     History,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LedgerHistoryFilter {
+    #[default]
+    All,
+    Online,
+    Storage,
+    Download,
+    Import,
+    Transfer,
+}
+
+impl LedgerHistoryFilter {
+    pub(crate) fn from_key(key: &str) -> Self {
+        match key {
+            "online" => Self::Online,
+            "storage" => Self::Storage,
+            "download" => Self::Download,
+            "import" => Self::Import,
+            "transfer" => Self::Transfer,
+            _ => Self::All,
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Online => "online",
+            Self::Storage => "storage",
+            Self::Download => "download",
+            Self::Import => "import",
+            Self::Transfer => "transfer",
+        }
+    }
+
+    pub(crate) fn matches(self, kind: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Online => kind == "online_reward" || kind == "faucet",
+            Self::Storage => kind == "storage_reward",
+            Self::Download => kind.starts_with("download_"),
+            Self::Import => kind.starts_with("import_"),
+            Self::Transfer => kind.starts_with("transfer_"),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ImportBatchView {
+    pub(crate) batch_id: String,
+    pub(crate) book_count: u64,
+    pub(crate) catalog_track: bool,
+    pub(crate) paid_units: u64,
+    pub(crate) remaining_units: u64,
+    pub(crate) burned_units: u64,
+    pub(crate) periods_paid: u32,
+    pub(crate) completed: bool,
+    pub(crate) audit_state: String,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct LedgerDetailsView {
+    pub(crate) download_price_units: u64,
+    pub(crate) storage_weight_bytes: u64,
+    pub(crate) storage_chunk_count: usize,
+    pub(crate) storage_valid_until_hour: Option<u64>,
+    pub(crate) current_hour: u64,
+    pub(crate) active_vesting_batches: usize,
+    pub(crate) vesting_remaining_units: u64,
+    pub(crate) vesting_paid_units: u64,
+    pub(crate) import_batches: Vec<ImportBatchView>,
+    pub(crate) pending_demand_books: usize,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DownloadQuoteView {
+    pub(crate) loading: bool,
+    pub(crate) loaded: bool,
+    pub(crate) enabled: bool,
+    pub(crate) registered: bool,
+    pub(crate) balance_units: u64,
+    pub(crate) price_units: u64,
+    pub(crate) affordable: bool,
+    pub(crate) error: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct LedgerView {
     pub(crate) loading: bool,
@@ -48,10 +133,12 @@ pub(crate) struct LedgerView {
     pub(crate) notice: Option<String>,
     pub(crate) account: Option<LedgerAccountView>,
     pub(crate) checkpoint: Option<LedgerCheckpointView>,
+    pub(crate) details: Option<LedgerDetailsView>,
     pub(crate) history_loading: bool,
     pub(crate) history_loaded: bool,
     pub(crate) history_error: Option<String>,
     pub(crate) history_entries: Vec<LedgerHistoryEntryView>,
+    pub(crate) history_filter: LedgerHistoryFilter,
     pub(crate) subview: LedgerSubview,
     pub(crate) checkpoint_expanded: bool,
 }

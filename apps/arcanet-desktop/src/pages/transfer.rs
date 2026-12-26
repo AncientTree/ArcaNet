@@ -1,8 +1,9 @@
 //! Download, upload/share, pack import, and network rebalance pages.
 
-use crate::app::{DesktopApp, UploadFileEntry};
-use crate::daemon::normalize_download_alias;
+use crate::app::{DesktopApp, Page, UploadFileEntry};
+use crate::daemon::{http_call, normalize_download_alias};
 use crate::dialogs::{pick_files_dialog, pick_folder_dialog};
+use crate::ledger_view::format_arc_units;
 use crate::ui::{ghost_button, primary_button, secondary_button, styled_input};
 use gpui_kit::component::{
     h_flex,
@@ -15,6 +16,69 @@ use gpui_kit::*;
 use std::path::{Path, PathBuf};
 
 impl DesktopApp {
+    pub(crate) fn refresh_download_quote(&mut self, cx: &mut Context<Self>) {
+        if self.download_quote.loading {
+            return;
+        }
+        let addr = self.api_addr.clone();
+        self.download_quote.loading = true;
+        self.download_quote.error = None;
+        cx.notify();
+        let task = cx
+            .background_spawn(async move { http_call(&addr, "GET", "/api/v1/ledger/quote", None) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.download_quote.loading = false;
+                app.download_quote.loaded = true;
+                match result {
+                    Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
+                        Ok(value) if value.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                            app.download_quote.enabled = value
+                                .get("enabled")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            app.download_quote.registered = value
+                                .get("registered")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            app.download_quote.balance_units = value
+                                .get("balance_units")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            app.download_quote.price_units = value
+                                .get("price_units")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            app.download_quote.affordable = value
+                                .get("affordable")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            app.download_quote.error = None;
+                        }
+                        Ok(value) => {
+                            app.download_quote.error = Some(
+                                value
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("账本报价查询失败")
+                                    .to_string(),
+                            );
+                        }
+                        Err(e) => {
+                            app.download_quote.error = Some(format!("解析报价响应失败: {e}"));
+                        }
+                    },
+                    Err(e) => {
+                        app.download_quote.error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_download(&mut self, cx: &mut Context<Self>) {
         let raw = self.download_alias.read(cx).value().trim().to_string();
         if raw.is_empty() {
@@ -193,7 +257,98 @@ impl DesktopApp {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let radius = cx.theme().radius_lg;
+        let danger = cx.theme().danger;
+        let success = cx.theme().success;
         let busy = self.busy;
+        let quote_banner: Option<AnyElement> = if self.config.ledger.enabled {
+            let quote = self.download_quote.clone();
+            let (status_text, status_color, need_topup) = if quote.loading && !quote.loaded {
+                ("正在查询测试网账本余额与下载定价…".to_string(), muted, false)
+            } else if let Some(err) = quote.error.as_deref() {
+                (format!("暂无法查询账本报价：{err}"), muted, false)
+            } else if quote.loaded && quote.enabled {
+                if !quote.registered {
+                    (
+                        format!(
+                            "当前节点尚未在 relay 账本注册（下载需托管 {}，连接 relay 后自动注册）。",
+                            format_arc_units(quote.price_units)
+                        ),
+                        danger,
+                        true,
+                    )
+                } else if !quote.affordable {
+                    (
+                        format!(
+                            "余额不足：本次远程下载需托管 {}，当前可用 {}（全本地分片命中不扣费）。",
+                            format_arc_units(quote.price_units),
+                            format_arc_units(quote.balance_units)
+                        ),
+                        danger,
+                        true,
+                    )
+                } else {
+                    (
+                        format!(
+                            "测试网托管已启用 · 下载定价 {} · 当前余额 {}（全本地分片命中不扣费）",
+                            format_arc_units(quote.price_units),
+                            format_arc_units(quote.balance_units)
+                        ),
+                        success,
+                        false,
+                    )
+                }
+            } else {
+                ("测试网账本托管已启用 · 点击“刷新报价”查看余额与定价".to_string(), muted, false)
+            };
+            Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().background)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(status_color)
+                            .child(status_text),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .when(need_topup, |el| {
+                                el.child(ghost_button(
+                                    cx.theme(),
+                                    "download-go-ledger",
+                                    "前往 Arca Credit",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.page = Page::Ledger;
+                                        this.refresh_ledger(cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(ghost_button(
+                                cx.theme(),
+                                "download-refresh-quote",
+                                if quote.loading { "查询中…" } else { "刷新报价" },
+                                quote.loading,
+                                cx.listener(|this, _, _, cx| this.refresh_download_quote(cx)),
+                            )),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         v_flex()
             .flex_1()
             .m_3()
@@ -210,6 +365,7 @@ impl DesktopApp {
                     .text_color(muted)
                     .child("输入外部检索工具（如 Swarmholler）给出的 32 位 MD5（可带 md5: 前缀）或本地 manifest.json 路径；文件需已在 ArcaNet 网络中发布且分片在线。"),
             )
+            .when_some(quote_banner, |el, banner| el.child(banner))
             .child(div().text_sm().child("MD5 / Manifest 路径"))
             .child(styled_input(&self.download_alias, cx.theme()))
             .child(div().text_sm().child("输出路径（可选）"))

@@ -673,6 +673,37 @@ async fn ledger_call(
             "entries": entries,
         }))
         .into_response(),
+        arcanet_p2p::ledger_protocol::LedgerResponse::Details {
+            peer,
+            registered,
+            balance_units,
+            download_price_units,
+            storage_weight_bytes,
+            storage_chunk_count,
+            storage_valid_until_hour,
+            current_hour,
+            active_vesting_batches,
+            vesting_remaining_units,
+            vesting_paid_units,
+            import_batches,
+            pending_demand_books,
+        } => Json(json!({
+            "ok": true,
+            "peer": peer,
+            "registered": registered,
+            "balance_units": balance_units,
+            "download_price_units": download_price_units,
+            "storage_weight_bytes": storage_weight_bytes,
+            "storage_chunk_count": storage_chunk_count,
+            "storage_valid_until_hour": storage_valid_until_hour,
+            "current_hour": current_hour,
+            "active_vesting_batches": active_vesting_batches,
+            "vesting_remaining_units": vesting_remaining_units,
+            "vesting_paid_units": vesting_paid_units,
+            "import_batches": import_batches,
+            "pending_demand_books": pending_demand_books,
+        }))
+        .into_response(),
         arcanet_p2p::ledger_protocol::LedgerResponse::Error { message } => (
             StatusCode::BAD_REQUEST,
             Json(json!({"ok": false, "error": message})),
@@ -743,6 +774,103 @@ async fn ledger_transfer(Json(body): Json<LedgerTransferBody>) -> axum::response
     .await
 }
 
+async fn ledger_details(Query(query): Query<LedgerAccountQuery>) -> axum::response::Response {
+    let peer = query
+        .peer
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    ledger_call(arcanet_p2p::ledger_protocol::LedgerRequest::QueryDetails { peer }).await
+}
+
+async fn ledger_quote(State(state): State<Arc<ApiState>>) -> axum::response::Response {
+    let Ok((config, _)) = load_config(&state) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": "无法读取配置"})),
+        )
+            .into_response();
+    };
+    if !config.ledger.enabled {
+        return Json(json!({
+            "ok": true,
+            "enabled": false,
+            "registered": false,
+            "balance_units": 0,
+            "price_units": 0,
+            "affordable": true,
+            "faucet_claimed": config.ledger.faucet_claimed,
+        }))
+        .into_response();
+    }
+    let account_res = tokio::task::spawn_blocking(|| {
+        arcanet_p2p::send_ledger_command(arcanet_p2p::ledger_protocol::LedgerRequest::QueryAccount)
+    })
+    .await;
+    let account_resp = match account_res {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"ok": false, "enabled": true, "error": e})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "enabled": true, "error": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    let (registered, balance_units, faucet_claimed) = match account_resp {
+        arcanet_p2p::ledger_protocol::LedgerResponse::Account {
+            registered,
+            balance_units,
+            faucet_claimed,
+            ..
+        } => (registered, balance_units, faucet_claimed),
+        arcanet_p2p::ledger_protocol::LedgerResponse::Error { message } => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "enabled": true, "error": message})),
+            )
+                .into_response();
+        }
+        other => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"ok": false, "enabled": true, "error": format!("unexpected ledger response: {other:?}")})),
+            )
+                .into_response();
+        }
+    };
+    let details_res = tokio::task::spawn_blocking(|| {
+        arcanet_p2p::send_ledger_command(
+            arcanet_p2p::ledger_protocol::LedgerRequest::QueryDetails { peer: None },
+        )
+    })
+    .await;
+    let price_units = match details_res {
+        Ok(Ok(arcanet_p2p::ledger_protocol::LedgerResponse::Details {
+            download_price_units,
+            ..
+        })) => download_price_units,
+        // Fallback to testnet default (1 ARC) when connected to an older relay.
+        _ => 100_000_000,
+    };
+    Json(json!({
+        "ok": true,
+        "enabled": true,
+        "registered": registered,
+        "balance_units": balance_units,
+        "price_units": price_units,
+        "affordable": registered && balance_units >= price_units,
+        "faucet_claimed": faucet_claimed || config.ledger.faucet_claimed,
+    }))
+    .into_response()
+}
+
 pub fn router_with_control(config_path: PathBuf, control: Option<DaemonControl>) -> Router {
     let state = Arc::new(ApiState {
         config_path,
@@ -760,6 +888,8 @@ pub fn router_with_control(config_path: PathBuf, control: Option<DaemonControl>)
         .route("/api/v1/tasks/import", post(task_import))
         .route("/api/v1/tasks/rebalance", post(task_rebalance))
         .route("/api/v1/ledger/account", get(ledger_account))
+        .route("/api/v1/ledger/details", get(ledger_details))
+        .route("/api/v1/ledger/quote", get(ledger_quote))
         .route("/api/v1/ledger/faucet", post(ledger_faucet))
         .route("/api/v1/ledger/checkpoint", get(ledger_checkpoint))
         .route("/api/v1/ledger/history", get(ledger_history))
@@ -1371,5 +1501,20 @@ mod tests {
 
         assert!(deadline.contains("200 OK"));
         assert!(deadline.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[tokio::test]
+    async fn ledger_quote_reflects_disabled_ledger_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config_path, _) = write_sample_config(dir.path());
+        let srv = start_server(config_path, None).await;
+
+        let (code, body) = http_request(srv.addr, "GET", "/api/v1/ledger/quote", None).await;
+        assert_eq!(code, 200);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["enabled"], false);
+        assert_eq!(json["affordable"], true);
+        assert_eq!(json["price_units"], 0);
     }
 }

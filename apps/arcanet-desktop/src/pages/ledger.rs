@@ -4,9 +4,10 @@ use crate::app::DesktopApp;
 use crate::daemon::http_call;
 use crate::ledger_view::{
     format_arc_units, format_history_detail, ledger_history_row, parse_arc_amount,
-    LedgerAccountView, LedgerCheckpointView, LedgerHistoryEntryView, LedgerSubview,
+    ImportBatchView, LedgerAccountView, LedgerCheckpointView, LedgerDetailsView,
+    LedgerHistoryEntryView, LedgerHistoryFilter, LedgerSubview,
 };
-use crate::ui::{secondary_button, styled_input, truncate_display};
+use crate::ui::{format_size, secondary_button, styled_input, truncate_display};
 use gpui_kit::component::{h_flex, scroll::ScrollableElement, v_flex, ActiveTheme as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,6 +17,7 @@ impl DesktopApp {
         &mut self,
         account: Result<String, String>,
         checkpoint: Result<String, String>,
+        details: Result<String, String>,
     ) {
         self.ledger.loaded = true;
         let mut error = None;
@@ -129,6 +131,99 @@ impl DesktopApp {
             }
         }
         self.ledger.error = error;
+        self.ledger.details = details
+            .ok()
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+            .filter(|value| value.get("ok").and_then(|v| v.as_bool()) == Some(true))
+            .map(|value| {
+                let import_batches = value
+                    .get("import_batches")
+                    .and_then(|v| v.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|item| ImportBatchView {
+                                batch_id: item
+                                    .get("batch_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                book_count: item
+                                    .get("book_count")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0),
+                                catalog_track: item
+                                    .get("catalog_track")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
+                                paid_units: item
+                                    .get("paid_units")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0),
+                                remaining_units: item
+                                    .get("remaining_units")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0),
+                                burned_units: item
+                                    .get("burned_units")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0),
+                                periods_paid: item
+                                    .get("periods_paid")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0) as u32,
+                                completed: item
+                                    .get("completed")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
+                                audit_state: item
+                                    .get("audit_state")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                LedgerDetailsView {
+                    download_price_units: value
+                        .get("download_price_units")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    storage_weight_bytes: value
+                        .get("storage_weight_bytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    storage_chunk_count: value
+                        .get("storage_chunk_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize,
+                    storage_valid_until_hour: value
+                        .get("storage_valid_until_hour")
+                        .and_then(|v| v.as_u64()),
+                    current_hour: value
+                        .get("current_hour")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    active_vesting_batches: value
+                        .get("active_vesting_batches")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize,
+                    vesting_remaining_units: value
+                        .get("vesting_remaining_units")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    vesting_paid_units: value
+                        .get("vesting_paid_units")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    import_batches,
+                    pending_demand_books: value
+                        .get("pending_demand_books")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize,
+                }
+            });
     }
 
     pub(crate) fn refresh_ledger(&mut self, cx: &mut Context<Self>) {
@@ -142,17 +237,28 @@ impl DesktopApp {
         let task = cx.background_spawn(async move {
             let account = http_call(&addr, "GET", "/api/v1/ledger/account", None);
             let checkpoint = http_call(&addr, "GET", "/api/v1/ledger/checkpoint", None);
-            (account, checkpoint)
+            let details = http_call(&addr, "GET", "/api/v1/ledger/details", None);
+            (account, checkpoint, details)
         });
         cx.spawn(async move |this, cx| {
-            let (account, checkpoint) = task.await;
+            let (account, checkpoint, details) = task.await;
             let _ = this.update(cx, |app, cx| {
                 app.ledger.loading = false;
-                app.apply_ledger_results(account, checkpoint);
+                app.apply_ledger_results(account, checkpoint, details);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn on_history_filter_select(
+        &mut self,
+        value: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ledger.history_filter = LedgerHistoryFilter::from_key(value);
+        cx.notify();
     }
 
     fn on_ledger_subview_select(
@@ -425,10 +531,12 @@ impl DesktopApp {
         let notice = self.ledger.notice.clone();
         let account = self.ledger.account.clone();
         let checkpoint = self.ledger.checkpoint.clone();
+        let details = self.ledger.details.clone();
         let history_loading = self.ledger.history_loading;
         let history_loaded = self.ledger.history_loaded;
         let history_error = self.ledger.history_error.clone();
         let history_entries = self.ledger.history_entries.clone();
+        let history_filter = self.ledger.history_filter;
         let subview = self.ledger.subview;
         let checkpoint_expanded = self.ledger.checkpoint_expanded;
         let faucet_claimed = self.config.ledger.faucet_claimed
@@ -722,6 +830,91 @@ impl DesktopApp {
                                         .child("转账会按 relay 配置销毁一定比例税费；转账关系将用于需求解锁的关联账户判定。"),
                                 ),
                         );
+                    if let Some(details) = details.clone() {
+                        let challenge_text = match details.storage_valid_until_hour {
+                            Some(valid_until) if valid_until > details.current_hour => {
+                                format!("挑战有效（剩余约 {} 小时）", valid_until - details.current_hour)
+                            }
+                            Some(_) => "挑战已过期，节点将自动续期".to_string(),
+                            None if details.storage_chunk_count > 0 => "等待首次存储挑战".to_string(),
+                            None => "暂无已登记合法分片".to_string(),
+                        };
+                        let batch_preview = if details.import_batches.is_empty() {
+                            "暂无导入锁仓批次".to_string()
+                        } else {
+                            let sample: Vec<String> = details
+                                .import_batches
+                                .iter()
+                                .rev()
+                                .take(2)
+                                .map(|b| {
+                                    let track = if b.catalog_track { "目录" } else { "需求解锁" };
+                                    let status = if b.completed {
+                                        "已完结".to_string()
+                                    } else {
+                                        format!("{}期/{}", b.periods_paid, b.audit_state)
+                                    };
+                                    let burned = if b.burned_units > 0 {
+                                        format!("，销毁 {}", format_arc_units(b.burned_units))
+                                    } else {
+                                        String::new()
+                                    };
+                                    format!(
+                                        "{}（{}，{} 本，{}，已发 {}，待解 {}{}）",
+                                        truncate_display(&b.batch_id, 12),
+                                        track,
+                                        b.book_count,
+                                        status,
+                                        format_arc_units(b.paid_units),
+                                        format_arc_units(b.remaining_units),
+                                        burned
+                                    )
+                                })
+                                .collect();
+                            sample.join(" · ")
+                        };
+                        overview = overview.child(
+                            v_flex()
+                                .w_full()
+                                .flex_shrink_0()
+                                .p_3()
+                                .gap_1()
+                                .rounded(radius)
+                                .border_1()
+                                .border_color(border)
+                                .bg(cx.theme().background)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .child("存储贡献与导入锁仓"),
+                                        )
+                                        .child(div().text_xs().text_color(muted).child(format!(
+                                            "下载定价 {}",
+                                            format_arc_units(details.download_price_units)
+                                        ))),
+                                )
+                                .child(div().text_xs().text_color(muted).child(format!(
+                                    "已验证存储：{} 个分片（{}） · {}",
+                                    details.storage_chunk_count,
+                                    format_size(details.storage_weight_bytes),
+                                    challenge_text
+                                )))
+                                .child(div().text_xs().text_color(muted).child(format!(
+                                    "导入解锁：进行中 {} 批（已发放 {}，待解锁 {}） · 待需求解锁非目录书籍 {} 本",
+                                    details.active_vesting_batches,
+                                    format_arc_units(details.vesting_paid_units),
+                                    format_arc_units(details.vesting_remaining_units),
+                                    details.pending_demand_books
+                                )))
+                                .child(div().text_xs().text_color(muted).child(batch_preview)),
+                        );
+                    }
                 } else if !loaded && loading {
                     overview = overview.child(
                         div()
@@ -743,11 +936,30 @@ impl DesktopApp {
                     .into_any_element()
             }
             LedgerSubview::History => {
-                let history_rows: Vec<AnyElement> = history_entries
+                let filtered_entries: Vec<&LedgerHistoryEntryView> = history_entries
                     .iter()
                     .rev()
+                    .filter(|entry| history_filter.matches(&entry.kind))
+                    .collect();
+                let filtered_count = filtered_entries.len();
+                let history_rows: Vec<AnyElement> = filtered_entries
+                    .into_iter()
                     .map(|entry| ledger_history_row(entry, muted, success, danger))
                     .collect();
+                let filter_group = self.segmented_control(
+                    "ledger-history-filter",
+                    &[
+                        ("all", "全部"),
+                        ("online", "在线"),
+                        ("storage", "存储"),
+                        ("download", "下载"),
+                        ("import", "导入"),
+                        ("transfer", "转账"),
+                    ],
+                    history_filter.key(),
+                    Self::on_history_filter_select,
+                    cx,
+                );
                 let list_body: AnyElement = if let Some(err) = history_error.clone() {
                     div()
                         .p_3()
@@ -762,12 +974,16 @@ impl DesktopApp {
                         .text_color(muted)
                         .child("正在加载账户变动历史…")
                         .into_any_element()
-                } else if history_entries.is_empty() {
+                } else if history_rows.is_empty() {
                     div()
                         .p_3()
                         .text_xs()
                         .text_color(muted)
-                        .child("暂无账户变动记录")
+                        .child(if history_entries.is_empty() {
+                            "暂无账户变动记录"
+                        } else {
+                            "当前筛选分类下暂无记录"
+                        })
                         .into_any_element()
                 } else {
                     v_flex()
@@ -802,6 +1018,7 @@ impl DesktopApp {
                             .flex_shrink_0()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(
                                 h_flex()
                                     .items_center()
@@ -811,9 +1028,14 @@ impl DesktopApp {
                                         div()
                                             .text_xs()
                                             .text_color(muted)
-                                            .child(format!("共 {} 条记录", history_entries.len())),
+                                            .child(format!(
+                                                "显示 {} / 共 {} 条",
+                                                filtered_count,
+                                                history_entries.len()
+                                            )),
                                     ),
                             )
+                            .child(filter_group)
                             .child(secondary_button(
                                 cx.theme(),
                                 "ledger-history-refresh",

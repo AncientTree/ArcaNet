@@ -4,7 +4,7 @@ use crate::daemon::{
     api_connect_addr, http_call, kill_managed_child, redact_text, spawn_node_process, strip_ansi,
     DaemonView, PeerView, ProgressView, Shared,
 };
-use crate::ledger_view::{peer_id_display_parts, LedgerView};
+use crate::ledger_view::{peer_id_display_parts, DownloadQuoteView, LedgerView};
 use crate::library::{
     compute_dashboard, filter_books, load_books_cached, BookRow, DashboardStats,
 };
@@ -132,6 +132,7 @@ pub(crate) struct DesktopApp {
     // Runtime state
     pub(crate) dashboard: DashboardStats,
     pub(crate) ledger: LedgerView,
+    pub(crate) download_quote: DownloadQuoteView,
     pub(crate) daemon: DaemonView,
     pub(crate) api_addr: String,
     pub(crate) node_child: Rc<RefCell<Option<Child>>>,
@@ -335,6 +336,7 @@ impl DesktopApp {
             shared: shared.clone(),
             dashboard: DashboardStats::default(),
             ledger: LedgerView::default(),
+            download_quote: DownloadQuoteView::default(),
             daemon: initial_daemon,
             api_addr: api_connect_addr(&api_bind),
             node_child: shared.node_child.clone(),
@@ -523,6 +525,13 @@ impl DesktopApp {
                         let tag = task_result_tag(&last);
                         self.append_log(&format!("{tag} {last}"));
                         self.reload_books(cx);
+                        if self.config.ledger.enabled {
+                            if self.page == Page::Download {
+                                self.refresh_download_quote(cx);
+                            } else if self.page == Page::Ledger {
+                                self.refresh_ledger(cx);
+                            }
+                        }
                     }
                 }
                 if let Some(progress) = self.daemon.task_progress.clone() {
@@ -820,6 +829,8 @@ impl DesktopApp {
                 if !this.ledger.history_loaded && !this.ledger.history_loading {
                     this.request_ledger_history(cx);
                 }
+            } else if page == Page::Download && this.config.ledger.enabled {
+                this.refresh_download_quote(cx);
             }
             cx.notify();
         }))
