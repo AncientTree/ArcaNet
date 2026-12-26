@@ -1,0 +1,2132 @@
+//! Arca Credit (ARC) relay ledger handlers and peer inventory/manifest sync.
+
+use crate::ledger_protocol::{self, LedgerBehaviour, LedgerRequest, LedgerResponse};
+use crate::peer::is_chunk_filename;
+use crate::types::short_id;
+use arcanet_core::ManifestEnvelope;
+use arcanet_storage::Vault;
+use libp2p::{identity::Keypair, request_response::OutboundRequestId, PeerId};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tracing::{info, warn};
+
+pub struct LedgerCommand {
+    pub request: LedgerRequest,
+    pub reply: std::sync::mpsc::Sender<LedgerResponse>,
+}
+
+pub(crate) static LEDGER_COMMAND_TX: OnceLock<Mutex<std::sync::mpsc::Sender<LedgerCommand>>> = OnceLock::new();
+
+/// Send a ledger request through the running peer node to its connected relay.
+/// Intended for local API/CLI/GUI integration.
+pub fn send_ledger_command(request: LedgerRequest) -> Result<LedgerResponse, String> {
+    let tx = LEDGER_COMMAND_TX.get().ok_or("ledger client not running")?;
+    let tx = tx
+        .lock()
+        .map_err(|_| "ledger command lock poisoned")?
+        .clone();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    tx.send(LedgerCommand {
+        request,
+        reply: reply_tx,
+    })
+    .map_err(|_| "ledger client channel closed".to_string())?;
+    reply_rx
+        .recv_timeout(Duration::from_secs(20))
+        .map_err(|_| "ledger request timed out".to_string())
+}
+
+/// Verify the relay Ed25519 signature carried by a Checkpoint response.
+pub fn verify_checkpoint_signature(response: &LedgerResponse) -> bool {
+    let LedgerResponse::Checkpoint {
+        network_id,
+        genesis_hash,
+        seq,
+        hash,
+        relay,
+        relay_signature,
+    } = response
+    else {
+        return false;
+    };
+    let Ok(relay_peer) = relay.parse::<PeerId>() else {
+        return false;
+    };
+    let Some(public_key) = peer_public_key(&relay_peer) else {
+        return false;
+    };
+    let payload = crate::ledger_protocol::checkpoint_payload(network_id, genesis_hash, *seq, hash);
+    public_key.verify(&payload, relay_signature)
+}
+
+pub(crate) fn sign_checkpoint_response(
+    response: LedgerResponse,
+    keypair: &Keypair,
+    relay_peer: &PeerId,
+) -> LedgerResponse {
+    match response {
+        LedgerResponse::Checkpoint {
+            network_id,
+            genesis_hash,
+            seq,
+            hash,
+            ..
+        } => {
+            let payload =
+                crate::ledger_protocol::checkpoint_payload(&network_id, &genesis_hash, seq, &hash);
+            LedgerResponse::Checkpoint {
+                network_id,
+                genesis_hash,
+                seq,
+                hash,
+                relay: relay_peer.to_string(),
+                relay_signature: keypair.sign(&payload).unwrap_or_default(),
+            }
+        }
+        other => other,
+    }
+}
+
+pub(crate) fn collect_legacy_ledger_inventory(
+    manifest_dir: &Path,
+    vault: &Vault,
+) -> Vec<arcanet_ledger::InventoryEntry> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let Ok(rd) = fs::read_dir(manifest_dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(envelope) = ManifestEnvelope::from_json(&text) else {
+            continue;
+        };
+        for stripe in &envelope.core.stripes {
+            for chunk_id in stripe {
+                if out.len() >= 1024 {
+                    return out;
+                }
+                if !seen.insert(chunk_id.clone()) {
+                    continue;
+                }
+                if vault.contains(chunk_id).unwrap_or(false) {
+                    out.push(arcanet_ledger::InventoryEntry {
+                        manifest_id: envelope.manifest_id.clone(),
+                        chunk_id: chunk_id.clone(),
+                        bytes: 0,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn inventory_protocol_incompatible(error: &str) -> bool {
+    error.contains("Eof")
+        || error.contains("enum")
+        || error.contains("unknown variant")
+        || error.contains("Failed to decode")
+}
+
+/// Number of chunk ids per streaming inventory batch (256 KiB payload).
+const INVENTORY_BATCH_CHUNKS: usize = 8192;
+
+/// Lazily walks vault buckets and emits raw 32-byte chunk digests, so a large
+/// local library can be reported to the relay without loading all chunk ids
+/// into memory.
+pub(crate) struct VaultInventoryFeed {
+    buckets: Vec<PathBuf>,
+    next_bucket: usize,
+    current: Option<fs::ReadDir>,
+    exhausted: bool,
+}
+
+impl VaultInventoryFeed {
+    fn new(vault: &Vault) -> Self {
+        let mut buckets = Vec::new();
+        if let Ok(rd) = fs::read_dir(vault.root()) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let valid = entry.file_name().to_str().is_some_and(|name| {
+                    name.len() == 2
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                });
+                if valid {
+                    buckets.push(path);
+                }
+            }
+        }
+        buckets.sort();
+        let exhausted = buckets.is_empty();
+        Self {
+            buckets,
+            next_bucket: 0,
+            current: None,
+            exhausted,
+        }
+    }
+
+    fn fill(&mut self, out: &mut Vec<u8>, limit: usize) -> usize {
+        let mut added = 0usize;
+        while added < limit {
+            if self.current.is_none() {
+                let Some(path) = self.buckets.get(self.next_bucket) else {
+                    self.exhausted = true;
+                    break;
+                };
+                self.next_bucket += 1;
+                self.current = fs::read_dir(path).ok();
+                if self.current.is_none() {
+                    continue;
+                }
+            }
+            let mut bucket_done = false;
+            while added < limit {
+                let Some(entry) = self.current.as_mut().and_then(|rd| rd.next()) else {
+                    bucket_done = true;
+                    break;
+                };
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if is_chunk_filename(name) {
+                    if let Some(bytes) = arcanet_ledger::decode_chunk_id_bytes(name) {
+                        out.extend_from_slice(&bytes);
+                        added += 1;
+                    }
+                }
+            }
+            if bucket_done {
+                self.current = None;
+            }
+        }
+        if added < limit {
+            self.exhausted = true;
+        }
+        added
+    }
+}
+
+pub(crate) struct InventoryUpload {
+    pub(crate) sync_id: u64,
+    pub(crate) next_seq: u64,
+    pub(crate) feed: VaultInventoryFeed,
+    pub(crate) in_flight: Option<OutboundRequestId>,
+    pub(crate) awaiting_final: bool,
+    pub(crate) sent_chunks: u64,
+    pub(crate) sent_batches: u64,
+    pub(crate) started: Instant,
+    /// Vault (chunk_count, usage_bytes) snapshot when this scan started.
+    pub(crate) vault_stats: (usize, u64),
+}
+
+impl InventoryUpload {
+    pub(crate) fn new(vault: &Vault, vault_stats: (usize, u64)) -> Self {
+        let sync_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1)
+            | 1;
+        Self {
+            sync_id,
+            next_seq: 0,
+            feed: VaultInventoryFeed::new(vault),
+            in_flight: None,
+            awaiting_final: false,
+            sent_chunks: 0,
+            sent_batches: 0,
+            started: Instant::now(),
+            vault_stats,
+        }
+    }
+
+    pub(crate) fn build_batch(&mut self) -> (Vec<u8>, bool) {
+        let mut data = Vec::with_capacity(INVENTORY_BATCH_CHUNKS * 32);
+        let count = self.feed.fill(&mut data, INVENTORY_BATCH_CHUNKS);
+        self.sent_chunks += count as u64;
+        self.sent_batches += 1;
+        let done = self.feed.exhausted || count < INVENTORY_BATCH_CHUNKS;
+        (data, done)
+    }
+}
+
+pub(crate) fn send_ledger_manifest_registrations(
+    ledger: &mut LedgerBehaviour,
+    relay: PeerId,
+    manifest_dir: &Path,
+    seen_files: &mut HashSet<String>,
+    max_requests: usize,
+) -> usize {
+    if max_requests == 0 {
+        return 0;
+    }
+    let Ok(rd) = fs::read_dir(manifest_dir) else {
+        return 0;
+    };
+    let mut requests = 0usize;
+    let mut batch: Vec<ledger_protocol::ManifestRegistration> = Vec::new();
+    let mut chunk_total = 0usize;
+    for entry in rd.flatten() {
+        if requests >= max_requests {
+            break;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(file_key) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if seen_files.contains(&file_key) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            seen_files.insert(file_key);
+            continue;
+        };
+        let Ok(envelope) = ManifestEnvelope::from_json(&text) else {
+            seen_files.insert(file_key);
+            continue;
+        };
+        let mut seen = HashSet::new();
+        let mut chunks = Vec::new();
+        for stripe in &envelope.core.stripes {
+            for chunk_id in stripe {
+                if seen.insert(chunk_id.clone()) {
+                    chunks.push(chunk_id.clone());
+                }
+                if chunks.len() >= 8192 {
+                    break;
+                }
+            }
+            if chunks.len() >= 8192 {
+                break;
+            }
+        }
+        if chunks.is_empty() || envelope.core.original_size == 0 {
+            seen_files.insert(file_key);
+            continue;
+        }
+        let chunks_len = chunks.len();
+        if !batch.is_empty() && (batch.len() >= 32 || chunk_total + chunks_len > 2048) {
+            let _ = ledger.send_request(
+                &relay,
+                LedgerRequest::RegisterManifests {
+                    manifests: std::mem::take(&mut batch),
+                },
+            );
+            requests += 1;
+            chunk_total = 0;
+            if requests >= max_requests {
+                // Re-process this manifest on the next call.
+                break;
+            }
+        }
+        seen_files.insert(file_key);
+        chunk_total += chunks_len;
+        batch.push(ledger_protocol::ManifestRegistration {
+            manifest_id: envelope.manifest_id,
+            book_id: envelope.core.book_id,
+            md5: envelope.metadata.md5.unwrap_or_default(),
+            original_size: envelope.core.original_size,
+            chunks,
+        });
+    }
+    if requests < max_requests && !batch.is_empty() {
+        let _ = ledger.send_request(
+            &relay,
+            LedgerRequest::RegisterManifests { manifests: batch },
+        );
+        requests += 1;
+    }
+    requests
+}
+
+/// Apply current config-derived parameters to a loaded ledger while keeping
+/// the persisted network identity/genesis intact.
+pub(crate) fn apply_runtime_ledger_params(
+    engine: &mut arcanet_ledger::LedgerEngine,
+    params: arcanet_ledger::ArcParams,
+) {
+    let network_id = engine.network_id.clone();
+    engine.params = params;
+    engine.params.network_id = network_id;
+}
+
+pub(crate) fn resolve_data_path(data_dir: &Path, value: &str) -> PathBuf {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        path
+    } else {
+        data_dir.join(path)
+    }
+}
+
+pub(crate) fn load_catalog_snapshot(path: &Path) -> Result<arcanet_ledger::CatalogSnapshot, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let md5s: Vec<String> = match serde_json::from_str::<Vec<String>>(&text) {
+        Ok(values) => values,
+        Err(_) => text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(String::from)
+            .collect(),
+    };
+    Ok(arcanet_ledger::CatalogSnapshot::from_md5s(1, md5s))
+}
+
+pub(crate) fn load_manifest_registry(
+    path: &Path,
+) -> Result<BTreeMap<String, arcanet_ledger::LegalManifest>, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+pub(crate) fn peer_public_key(peer: &PeerId) -> Option<libp2p::identity::PublicKey> {
+    let bytes = peer.to_bytes();
+    if bytes.len() < 2 || bytes[0] != 0 {
+        return None;
+    }
+    let len = bytes[1] as usize;
+    if len == 0 || len != bytes.len().saturating_sub(2) {
+        return None;
+    }
+    libp2p::identity::PublicKey::try_decode_protobuf(&bytes[2..]).ok()
+}
+
+pub(crate) fn verify_buyer_ack_signature(ack: &arcanet_ledger::BuyerChunkAck) -> Result<(), String> {
+    let buyer_peer = ack
+        .buyer
+        .parse::<PeerId>()
+        .map_err(|_| "invalid buyer peer id".to_string())?;
+    let public_key = peer_public_key(&buyer_peer).ok_or("buyer public key unavailable")?;
+    let payload = ledger_protocol::buyer_ack_payload(
+        &ack.download_id,
+        &ack.buyer,
+        &ack.chunk_id,
+        &ack.provider_id,
+        ack.bytes,
+    );
+    if !public_key.verify(&payload, &ack.buyer_signature) {
+        return Err("invalid BuyerChunkAck buyer signature".into());
+    }
+    Ok(())
+}
+
+pub(crate) struct PendingStorageChallenge {
+    pub(crate) peer: String,
+    pub(crate) chunk_id: String,
+    pub(crate) created: Instant,
+}
+
+pub(crate) fn whitelisted_chunks_for(
+    peer: &str,
+    entries: &[arcanet_ledger::InventoryEntry],
+    registry: &arcanet_ledger::StorageRegistry,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(manifest) = registry.manifest(&entry.manifest_id) else {
+            continue;
+        };
+        if manifest.chunk_bytes_for(&entry.chunk_id, peer).is_none() {
+            continue;
+        }
+        if !out.contains(&entry.chunk_id) {
+            out.push(entry.chunk_id.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn handle_ledger_request(
+    peer: PeerId,
+    request: LedgerRequest,
+    engine: &mut arcanet_ledger::LedgerEngine,
+    challenges: &mut HashMap<String, PendingStorageChallenge>,
+    ledger_path: &Path,
+) -> LedgerResponse {
+    let peer_id = peer.to_string();
+    let slot = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() / 300)
+        .unwrap_or(0);
+    let save =
+        |engine: &arcanet_ledger::LedgerEngine| -> Result<(), String> { engine.save(ledger_path) };
+    match request {
+        LedgerRequest::Register => {
+            if !engine.accounts.contains_key(&peer_id) {
+                engine.register_account(&peer_id, false, slot);
+                if let Err(e) = save(engine) {
+                    return LedgerResponse::Error { message: e };
+                }
+            }
+            LedgerResponse::Ok {
+                message: "registered".into(),
+            }
+        }
+        LedgerRequest::Heartbeat => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            engine.heartbeat(&peer_id, slot);
+            if let Err(e) = save(engine) {
+                return LedgerResponse::Error { message: e };
+            }
+            LedgerResponse::Ok {
+                message: "heartbeat".into(),
+            }
+        }
+        LedgerRequest::Faucet => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            let amount = engine.params.faucet_units;
+            match engine.faucet(&peer_id, amount) {
+                Ok(()) => {
+                    if let Err(e) = save(engine) {
+                        return LedgerResponse::Error { message: e };
+                    }
+                    LedgerResponse::Ok {
+                        message: format!("faucet {amount} units"),
+                    }
+                }
+                Err(e) => LedgerResponse::Error { message: e },
+            }
+        }
+        LedgerRequest::QueryAccount => {
+            let account = engine.accounts.get(&peer_id);
+            LedgerResponse::Account {
+                registered: account.is_some(),
+                is_relay: account.map(|a| a.is_relay).unwrap_or(false),
+                balance_units: engine.ledger.balance(&peer_id),
+                online_minutes: engine.online_minutes_in_window(&peer_id, slot),
+                checkpoint_hash: engine.checkpoint_hash(),
+                faucet_claimed: engine.faucet_claimed.contains(&peer_id),
+            }
+        }
+        LedgerRequest::QueryAccountOf { peer: target } => {
+            let target = target.trim().to_string();
+            if target.is_empty() || target.parse::<PeerId>().is_err() {
+                return LedgerResponse::Error {
+                    message: "invalid target peer id".into(),
+                };
+            }
+            let account = engine.accounts.get(&target);
+            LedgerResponse::Account {
+                registered: account.is_some(),
+                is_relay: account.map(|a| a.is_relay).unwrap_or(false),
+                balance_units: engine.ledger.balance(&target),
+                online_minutes: engine.online_minutes_in_window(&target, slot),
+                checkpoint_hash: engine.checkpoint_hash(),
+                faucet_claimed: engine.faucet_claimed.contains(&target),
+            }
+        }
+        LedgerRequest::QueryCheckpoint => LedgerResponse::Checkpoint {
+            network_id: engine.network_id.clone(),
+            genesis_hash: engine.genesis_hash.clone(),
+            seq: engine.event_count(),
+            hash: engine.checkpoint_hash(),
+            relay: String::new(),
+            relay_signature: Vec::new(),
+        },
+        LedgerRequest::QueryHistory { peer, limit } => {
+            let target = peer
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| peer_id.clone());
+            if target.parse::<PeerId>().is_err() {
+                return LedgerResponse::Error {
+                    message: "invalid target peer id".into(),
+                };
+            }
+            let limit = if limit == 0 {
+                100
+            } else {
+                limit.min(1000) as usize
+            };
+            LedgerResponse::History {
+                entries: engine.account_history(&target, limit),
+                peer: target,
+            }
+        }
+        LedgerRequest::RegisterManifests { manifests } => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            if manifests.len() > 128 {
+                return LedgerResponse::Error {
+                    message: "too many manifests in one batch".into(),
+                };
+            }
+            let mut registered = 0usize;
+            let mut skipped = 0usize;
+            for reg in manifests {
+                if reg.manifest_id.trim().is_empty()
+                    || reg.manifest_id.len() > 128
+                    || reg.book_id.trim().is_empty()
+                    || reg.book_id.len() > 128
+                    || reg.original_size == 0
+                    || reg.chunks.is_empty()
+                    || reg.chunks.len() > 8192
+                {
+                    skipped += 1;
+                    continue;
+                }
+                let md5 = reg.md5.trim().to_ascii_lowercase();
+                let known_book = engine.rewarded_books.contains(&reg.book_id)
+                    || engine.demand.contains_key(&reg.book_id);
+                let catalog_ok = match &engine.catalog {
+                    Some(catalog) if !catalog.is_empty() => {
+                        (!md5.is_empty() && catalog.contains_md5(&md5)) || known_book
+                    }
+                    _ => true,
+                };
+                if !catalog_ok {
+                    skipped += 1;
+                    continue;
+                }
+                let shard_len = arcanet_core::canonical_shard_size(reg.original_size) as u64;
+                let mut chunks = BTreeMap::new();
+                let mut all_valid = true;
+                for chunk_id in &reg.chunks {
+                    if !arcanet_core::is_valid_chunk_id(chunk_id) {
+                        all_valid = false;
+                        break;
+                    }
+                    chunks.insert(chunk_id.clone(), shard_len);
+                }
+                if !all_valid || chunks.is_empty() {
+                    skipped += 1;
+                    continue;
+                }
+                let already_registered = engine
+                    .storage_registry
+                    .manifest(&reg.manifest_id)
+                    .is_some_and(|existing| {
+                        existing.chunks.len() == chunks.len()
+                            && chunks
+                                .iter()
+                                .all(|(k, v)| existing.chunks.get(k) == Some(v))
+                    });
+                if already_registered {
+                    continue;
+                }
+                engine.register_manifest(
+                    &reg.manifest_id,
+                    arcanet_ledger::LegalManifest {
+                        chunks,
+                        allowed_holders: BTreeMap::new(),
+                    },
+                );
+                registered += 1;
+            }
+            if registered > 0 {
+                if let Err(e) = save(engine) {
+                    return LedgerResponse::Error { message: e };
+                }
+                info!(
+                    "[Ledger] 自动登记合法 Manifest {} 个（跳过 {} 个）",
+                    registered, skipped
+                );
+            }
+            LedgerResponse::Ok {
+                message: format!("manifests registered={registered} skipped={skipped}"),
+            }
+        }
+        LedgerRequest::SubmitInventory { entries } => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            if entries.len() > 4096 {
+                return LedgerResponse::Error {
+                    message: "inventory too large".into(),
+                };
+            }
+            let weight =
+                arcanet_ledger::verify_storage_weight(&peer_id, &entries, &engine.storage_registry);
+            let legal_chunks = whitelisted_chunks_for(&peer_id, &entries, &engine.storage_registry);
+            if weight == 0 || legal_chunks.is_empty() {
+                return LedgerResponse::Error {
+                    message: "no whitelisted chunks in inventory".into(),
+                };
+            }
+            engine.submit_inventory(&peer_id, entries);
+            if let Err(e) = save(engine) {
+                return LedgerResponse::Error { message: e };
+            }
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            let idx = (nonce as usize) % legal_chunks.len();
+            let chunk_id = legal_chunks[idx].clone();
+            let challenge_id = blake3::hash(format!("{peer_id}|{chunk_id}|{nonce}").as_bytes())
+                .to_hex()
+                .to_string();
+            challenges.insert(
+                challenge_id.clone(),
+                PendingStorageChallenge {
+                    peer: peer_id,
+                    chunk_id: chunk_id.clone(),
+                    created: Instant::now(),
+                },
+            );
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                chunk_id,
+                nonce,
+                proof_mode: "chunk".into(),
+            }
+        }
+        LedgerRequest::InventoryBatch {
+            sync_id,
+            seq,
+            data,
+            done,
+        } => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            let ack = match engine.submit_inventory_batch(&peer_id, sync_id, seq, &data, done) {
+                Ok(ack) => ack,
+                Err(e) => {
+                    return LedgerResponse::Error { message: e };
+                }
+            };
+            if !done {
+                return LedgerResponse::Ok {
+                    message: format!("inventory batch accepted: legal_chunks={}", ack.legal_chunks),
+                };
+            }
+            let count = engine.compact_inventory_chunk_count(&peer_id);
+            if count == 0 || ack.weight_bytes == 0 {
+                info!(
+                    "[Ledger] 分片库存同步完成 peer={} legal_chunks=0 weight_bytes=0",
+                    short_id(&peer_id)
+                );
+                return LedgerResponse::Ok {
+                    message: "inventory synced: chunks=0 weight=0".into(),
+                };
+            }
+            info!(
+                "[Ledger] 分片库存同步完成 peer={} legal_chunks={} weight_bytes={}",
+                short_id(&peer_id),
+                count,
+                ack.weight_bytes
+            );
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            let idx = (nonce as usize) % count;
+            let Some(chunk_bytes) = engine.compact_inventory_chunk_at(&peer_id, idx) else {
+                return LedgerResponse::Error {
+                    message: "inventory empty after verification".into(),
+                };
+            };
+            let chunk_id = arcanet_ledger::encode_chunk_id_hex(&chunk_bytes);
+            let challenge_id = blake3::hash(format!("{peer_id}|{chunk_id}|{nonce}").as_bytes())
+                .to_hex()
+                .to_string();
+            challenges.insert(
+                challenge_id.clone(),
+                PendingStorageChallenge {
+                    peer: peer_id,
+                    chunk_id: chunk_id.clone(),
+                    created: Instant::now(),
+                },
+            );
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                chunk_id,
+                nonce,
+                proof_mode: "chunk".into(),
+            }
+        }
+        LedgerRequest::RequestStorageChallenge => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            let count = engine.peer_storage_chunk_count(&peer_id);
+            if count == 0 {
+                return LedgerResponse::Ok {
+                    message: "no storage inventory to challenge".into(),
+                };
+            }
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            let idx = (nonce as usize) % count;
+            let Some(chunk_id) = engine.peer_storage_chunk_id(&peer_id, idx) else {
+                return LedgerResponse::Error {
+                    message: "inventory chunk lookup failed".into(),
+                };
+            };
+            let challenge_id = blake3::hash(format!("{peer_id}|{chunk_id}|{nonce}").as_bytes())
+                .to_hex()
+                .to_string();
+            challenges.insert(
+                challenge_id.clone(),
+                PendingStorageChallenge {
+                    peer: peer_id,
+                    chunk_id: chunk_id.clone(),
+                    created: Instant::now(),
+                },
+            );
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                chunk_id,
+                nonce,
+                proof_mode: "chunk".into(),
+            }
+        }
+        LedgerRequest::SubmitStorageProof {
+            challenge_id,
+            chunk_id,
+            data,
+            proof_mode,
+            subchunk_merkle: _,
+        } => {
+            let Some(pending) = challenges.remove(&challenge_id) else {
+                warn!(
+                    "[Ledger] 存储挑战失败 peer={} reason=unknown or expired challenge",
+                    peer_id
+                );
+                return LedgerResponse::Error {
+                    message: "unknown or expired challenge".into(),
+                };
+            };
+            if pending.peer != peer_id || pending.chunk_id != chunk_id {
+                warn!(
+                    "[Ledger] 存储挑战失败 peer={} reason=challenge mismatch",
+                    peer_id
+                );
+                return LedgerResponse::Error {
+                    message: "challenge mismatch".into(),
+                };
+            }
+            let valid = proof_mode == "chunk"
+                && data.len() <= 256 * 1024
+                && blake3::hash(&data).to_hex().as_str() == chunk_id;
+            let current_hour = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() / 3600)
+                .unwrap_or(0);
+            if !valid {
+                warn!(
+                    "[Ledger] 存储挑战失败 peer={} chunk={} proof_mode={} bytes={} reason=invalid proof",
+                    peer_id,
+                    chunk_id,
+                    proof_mode,
+                    data.len()
+                );
+                engine.record_storage_challenge(&peer_id, 0, false);
+                let _ = save(engine);
+                return LedgerResponse::Error {
+                    message: "storage proof failed".into(),
+                };
+            }
+            // `storage_valid_until_hour` is an exclusive hour bound. The +1
+            // makes a configured N-hour interval cover at least N full hours
+            // instead of expiring at the next top-of-hour boundary.
+            let valid_until =
+                current_hour + engine.params.storage_challenge_interval_hours + 1;
+            engine.record_storage_challenge(&peer_id, valid_until, true);
+            if let Err(e) = save(engine) {
+                return LedgerResponse::Error { message: e };
+            }
+            let weight = engine.peer_storage_weight(&peer_id);
+            info!(
+                "[Ledger] 存储挑战通过 peer={} weight_bytes={} valid_until_hour={}",
+                peer_id, weight, valid_until
+            );
+            LedgerResponse::StorageAccepted {
+                weight_bytes: weight,
+                valid_until_hour: valid_until,
+            }
+        }
+        LedgerRequest::OpenDownload {
+            book_size,
+            download_id,
+            book_id,
+        } => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            if download_id.is_empty() || download_id.len() > 64 {
+                return LedgerResponse::Error {
+                    message: "invalid download_id".into(),
+                };
+            }
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            match engine.open_download(
+                &download_id,
+                &peer_id,
+                book_size,
+                book_id.as_deref(),
+                now_unix,
+            ) {
+                Ok(escrow) => {
+                    if let Err(e) = save(engine) {
+                        return LedgerResponse::Error { message: e };
+                    }
+                    LedgerResponse::DownloadOpened {
+                        download_id,
+                        price_units: escrow.price_units,
+                    }
+                }
+                Err(e) => LedgerResponse::Error { message: e },
+            }
+        }
+        LedgerRequest::SubmitBuyerAck(ack) => {
+            if ack.provider_id != peer_id && ack.buyer != peer_id {
+                return LedgerResponse::Error {
+                    message: "buyer or provider must submit BuyerChunkAck".into(),
+                };
+            }
+            if let Err(message) = verify_buyer_ack_signature(&ack) {
+                return LedgerResponse::Error { message };
+            }
+            match engine.submit_buyer_ack(ack) {
+                Ok(()) => {
+                    if let Err(e) = save(engine) {
+                        return LedgerResponse::Error { message: e };
+                    }
+                    LedgerResponse::Ok {
+                        message: "ack accepted".into(),
+                    }
+                }
+                Err(e) => LedgerResponse::Error { message: e },
+            }
+        }
+        LedgerRequest::SettleDownload { download_id, acks } => {
+            let Some(state) = engine.downloads.get(&download_id) else {
+                return LedgerResponse::Error {
+                    message: "download not found".into(),
+                };
+            };
+            if state.escrow.buyer != peer_id {
+                return LedgerResponse::Error {
+                    message: "only buyer can settle this download".into(),
+                };
+            }
+            let book_id = state.escrow.book_id.clone();
+            if acks.len() > 4096 {
+                return LedgerResponse::Error {
+                    message: "too many acks".into(),
+                };
+            }
+            for ack in acks {
+                if let Err(message) = verify_buyer_ack_signature(&ack) {
+                    return LedgerResponse::Error { message };
+                }
+                if let Err(e) = engine.submit_buyer_ack(ack) {
+                    return LedgerResponse::Error { message: e };
+                }
+            }
+            let slot = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() / 300)
+                .unwrap_or(0);
+            let eligible = engine.online_eligible(slot);
+            let online_peers: Vec<String> = eligible
+                .iter()
+                .filter(|p| {
+                    !engine
+                        .accounts
+                        .get(*p)
+                        .is_some_and(|account| account.is_relay)
+                })
+                .cloned()
+                .collect();
+            let online_relays: Vec<String> = eligible
+                .iter()
+                .filter(|p| {
+                    engine
+                        .accounts
+                        .get(*p)
+                        .is_some_and(|account| account.is_relay)
+                })
+                .cloned()
+                .collect();
+            let seed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            match engine.settle_download(&download_id, &online_peers, &online_relays, seed) {
+                Ok(outcome) => {
+                    if let Some(book_id) = book_id {
+                        let unix = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(1);
+                        let batch_id = format!(
+                            "unlock-{}",
+                            &blake3::hash(format!("{peer_id}|{book_id}|{unix}").as_bytes())
+                                .to_hex()
+                                .to_string()[..24]
+                        );
+                        let start_online = engine
+                            .demand
+                            .get(&book_id)
+                            .map(|tracker| engine.online_minutes_total(&tracker.importer))
+                            .unwrap_or(0);
+                        let associated = engine.demand.get(&book_id).is_some_and(|tracker| {
+                            engine.are_transfer_linked(&peer_id, &tracker.importer)
+                        });
+                        if let Err(e) = engine.record_demand_download(
+                            &book_id,
+                            &peer_id,
+                            associated,
+                            &batch_id,
+                            start_online,
+                        ) {
+                            warn!("[Ledger] 记录需求下载失败 book={book_id}: {e}");
+                        }
+                    }
+                    if let Err(e) = save(engine) {
+                        return LedgerResponse::Error { message: e };
+                    }
+                    LedgerResponse::Settlement(outcome)
+                }
+                Err(e) => LedgerResponse::Error { message: e },
+            }
+        }
+        LedgerRequest::TimeoutDownload { download_id } => {
+            match engine.timeout_download(&download_id) {
+                Ok(outcome) => {
+                    if let Err(e) = save(engine) {
+                        return LedgerResponse::Error { message: e };
+                    }
+                    LedgerResponse::Settlement(outcome)
+                }
+                Err(e) => LedgerResponse::Error { message: e },
+            }
+        }
+        LedgerRequest::Transfer { to, amount_units } => {
+            let Ok(recipient) = to.parse::<PeerId>() else {
+                return LedgerResponse::Error {
+                    message: "invalid recipient peer id".into(),
+                };
+            };
+            let to_id = recipient.to_string();
+            match engine.transfer(&peer_id, &to_id, amount_units, slot) {
+                Ok(receipt) => {
+                    if let Err(e) = save(engine) {
+                        return LedgerResponse::Error { message: e };
+                    }
+                    LedgerResponse::Transferred {
+                        from: receipt.from,
+                        to: receipt.to,
+                        amount_units: receipt.amount_units,
+                        net_units: receipt.net_units,
+                        tax_burned_units: receipt.tax_burned_units,
+                        balance_units: engine.ledger.balance(&peer_id),
+                    }
+                }
+                Err(e) => LedgerResponse::Error { message: e },
+            }
+        }
+        LedgerRequest::ResetTestnet => {
+            let is_relay = engine
+                .accounts
+                .get(&peer_id)
+                .is_some_and(|account| account.is_relay);
+            if !is_relay {
+                return LedgerResponse::Error {
+                    message: "only relay may reset the testnet ledger".into(),
+                };
+            }
+            let seed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            match engine.reset(seed) {
+                Ok(mut fresh) => {
+                    fresh.register_account(&peer_id, true, slot);
+                    let genesis = fresh.genesis_hash.clone();
+                    *engine = fresh;
+                    challenges.clear();
+                    if let Err(e) = save(engine) {
+                        return LedgerResponse::Error { message: e };
+                    }
+                    LedgerResponse::Ok {
+                        message: format!("testnet ledger reset; genesis={genesis}"),
+                    }
+                }
+                Err(e) => LedgerResponse::Error { message: e },
+            }
+        }
+        LedgerRequest::ClaimCatalogImport { books } => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            if books.len() > 20_000 {
+                return LedgerResponse::Error {
+                    message: "import batch too large".into(),
+                };
+            }
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            let batch_id = format!(
+                "import-{}",
+                &blake3::hash(format!("{peer_id}|{}|{nonce}", books.len()).as_bytes())
+                    .to_hex()
+                    .to_string()[..24]
+            );
+            let start_online = engine.online_minutes_total(&peer_id);
+            match engine.claim_catalog_import(&batch_id, &peer_id, &books, start_online) {
+                Ok(Some(grant)) => {
+                    if let Err(e) = save(engine) {
+                        return LedgerResponse::Error { message: e };
+                    }
+                    LedgerResponse::ImportGrant {
+                        granted: true,
+                        batch_id: Some(batch_id),
+                        book_count: grant.batch.book_count,
+                        immediate_units: grant.immediate_units,
+                        remaining_units: grant.batch.remaining_units,
+                    }
+                }
+                Ok(None) => LedgerResponse::ImportGrant {
+                    granted: false,
+                    batch_id: None,
+                    book_count: 0,
+                    immediate_units: 0,
+                    remaining_units: 0,
+                },
+                Err(e) => LedgerResponse::Error { message: e },
+            }
+        }
+        LedgerRequest::RegisterNonCatalogBook { book_id } => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            engine.register_non_catalog_candidate(&book_id, &peer_id);
+            if let Err(e) = save(engine) {
+                return LedgerResponse::Error { message: e };
+            }
+            LedgerResponse::Ok {
+                message: "candidate registered".into(),
+            }
+        }
+        LedgerRequest::RegisterNonCatalogBooks { book_ids } => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            if book_ids.len() > 20_000 {
+                return LedgerResponse::Error {
+                    message: "candidate batch too large".into(),
+                };
+            }
+            for book_id in &book_ids {
+                engine.register_non_catalog_candidate(book_id, &peer_id);
+            }
+            if let Err(e) = save(engine) {
+                return LedgerResponse::Error { message: e };
+            }
+            LedgerResponse::Ok {
+                message: format!("candidates registered: {}", book_ids.len()),
+            }
+        }
+        LedgerRequest::DemandDownload { book_id } => {
+            if !engine.accounts.contains_key(&peer_id) {
+                return LedgerResponse::Error {
+                    message: "register first".into(),
+                };
+            }
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            let batch_id = format!(
+                "unlock-{}",
+                &blake3::hash(format!("{peer_id}|{book_id}|{nonce}").as_bytes())
+                    .to_hex()
+                    .to_string()[..24]
+            );
+            let start_online = engine
+                .demand
+                .get(&book_id)
+                .map(|tracker| engine.online_minutes_total(&tracker.importer))
+                .unwrap_or(0);
+            let associated = engine
+                .demand
+                .get(&book_id)
+                .is_some_and(|tracker| engine.are_transfer_linked(&peer_id, &tracker.importer));
+            match engine.record_demand_download(
+                &book_id,
+                &peer_id,
+                associated,
+                &batch_id,
+                start_online,
+            ) {
+                Ok(Some(grant)) => {
+                    if let Err(e) = save(engine) {
+                        return LedgerResponse::Error { message: e };
+                    }
+                    LedgerResponse::ImportGrant {
+                        granted: true,
+                        batch_id: Some(batch_id),
+                        book_count: grant.batch.book_count,
+                        immediate_units: grant.immediate_units,
+                        remaining_units: grant.batch.remaining_units,
+                    }
+                }
+                Ok(None) => LedgerResponse::ImportGrant {
+                    granted: false,
+                    batch_id: None,
+                    book_count: 0,
+                    immediate_units: 0,
+                    remaining_units: 0,
+                },
+                Err(e) => LedgerResponse::Error { message: e },
+            }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod ledger_handler_tests {
+    use super::*;
+
+    #[test]
+    fn relay_ledger_register_faucet_heartbeat_and_persist() {
+        let peer = PeerId::from(Keypair::generate_ed25519().public());
+        let dir = std::env::temp_dir().join(format!("arcanet-ledger-p2p-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 5).unwrap();
+        let mut challenges = HashMap::new();
+
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::Register,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Ok { .. }));
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::Heartbeat,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Ok { .. }));
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::Faucet,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Ok { .. }));
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::QueryAccount,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        match resp {
+            LedgerResponse::Account {
+                registered,
+                balance_units,
+                online_minutes,
+                faucet_claimed,
+                ..
+            } => {
+                assert!(registered);
+                assert_eq!(balance_units, arcanet_ledger::UNITS_PER_ARC);
+                assert!(online_minutes > 0);
+                assert!(faucet_claimed);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::Faucet,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Error { .. }));
+        let loaded = arcanet_ledger::LedgerEngine::load(&path).unwrap().unwrap();
+        assert_eq!(
+            loaded.ledger.balance(&peer.to_string()),
+            arcanet_ledger::UNITS_PER_ARC
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_inventory_batches_report_full_weight_and_challenge() {
+        let peer = PeerId::from(Keypair::generate_ed25519().public());
+        let dir = std::env::temp_dir().join(format!(
+            "arcanet-ledger-stream-inventory-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 9).unwrap();
+        let mut challenges = HashMap::new();
+        let proof_data = b"streamed inventory chunk payload".to_vec();
+        let chunk_id = blake3::hash(&proof_data).to_hex().to_string();
+        let chunk_bytes = arcanet_ledger::decode_chunk_id_bytes(&chunk_id).unwrap();
+        let mut manifest = arcanet_ledger::LegalManifest::default();
+        manifest.chunks.insert(chunk_id.clone(), 262_144);
+        // Register after the account so the relay accepts inventory batches.
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::Register,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Ok { .. }));
+        engine.register_manifest("manifest-stream", manifest);
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&chunk_bytes);
+        payload.extend_from_slice(&[0xAB; 32]); // non-whitelisted chunk
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::InventoryBatch {
+                sync_id: 7,
+                seq: 0,
+                data: payload.clone(),
+                done: false,
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Ok { .. }));
+        // Duplicate the same chunk in the final batch: weight must not double.
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::InventoryBatch {
+                sync_id: 7,
+                seq: 1,
+                data: payload,
+                done: true,
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let (challenge_id, challenged_chunk) = match resp {
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                chunk_id,
+                ..
+            } => (challenge_id, chunk_id),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(challenged_chunk, chunk_id);
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SubmitStorageProof {
+                challenge_id,
+                chunk_id: chunk_id.clone(),
+                data: proof_data.clone(),
+                proof_mode: "chunk".into(),
+                subchunk_merkle: Vec::new(),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        match resp {
+            LedgerResponse::StorageAccepted { weight_bytes, .. } => {
+                assert_eq!(weight_bytes, 262_144);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let peer_id = peer.to_string();
+        assert_eq!(engine.compact_inventory_chunk_count(&peer_id), 1);
+
+        // Refresh requests reuse the cached inventory and issue a fresh
+        // one-chunk challenge without another inventory upload.
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::RequestStorageChallenge,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let (refresh_challenge, refresh_chunk) = match resp {
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                chunk_id,
+                ..
+            } => (challenge_id, chunk_id),
+            other => panic!("unexpected refresh response: {other:?}"),
+        };
+        assert_eq!(refresh_chunk, chunk_id);
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SubmitStorageProof {
+                challenge_id: refresh_challenge,
+                chunk_id: refresh_chunk,
+                data: proof_data,
+                proof_mode: "chunk".into(),
+                subchunk_merkle: Vec::new(),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::StorageAccepted { .. }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_inventory_challenge_and_proof_roundtrip() {
+        let peer = PeerId::from(Keypair::generate_ed25519().public());
+        let peer_id = peer.to_string();
+        let dir =
+            std::env::temp_dir().join(format!("arcanet-ledger-storage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 6).unwrap();
+        let data = b"verified chunk payload".to_vec();
+        let chunk_id = blake3::hash(&data).to_hex().to_string();
+        let mut manifest = arcanet_ledger::LegalManifest::default();
+        manifest.chunks.insert(chunk_id.clone(), data.len() as u64);
+        manifest
+            .allowed_holders
+            .insert(chunk_id.clone(), vec![peer_id.clone()]);
+        engine.register_manifest("manifest-1", manifest);
+        let mut challenges = HashMap::new();
+        let _ = handle_ledger_request(
+            peer,
+            LedgerRequest::Register,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SubmitInventory {
+                entries: vec![arcanet_ledger::InventoryEntry {
+                    manifest_id: "manifest-1".into(),
+                    chunk_id: chunk_id.clone(),
+                    bytes: data.len() as u64,
+                }],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let (challenge_id, challenged_chunk) = match resp {
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                chunk_id,
+                ..
+            } => (challenge_id, chunk_id),
+            other => panic!("unexpected challenge: {other:?}"),
+        };
+        assert_eq!(challenged_chunk, chunk_id);
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SubmitStorageProof {
+                challenge_id,
+                chunk_id: chunk_id.clone(),
+                data: data.clone(),
+                proof_mode: "chunk".into(),
+                subchunk_merkle: Vec::new(),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        match resp {
+            LedgerResponse::StorageAccepted { weight_bytes, .. } => {
+                assert_eq!(weight_bytes, data.len() as u64);
+            }
+            other => panic!("unexpected proof response: {other:?}"),
+        }
+        assert!(engine.storage_valid_until_hour.contains_key(&peer_id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_escrow_ack_and_settlement_roundtrip() {
+        let buyer_key = Keypair::generate_ed25519();
+        let buyer = PeerId::from(buyer_key.public());
+        let provider = PeerId::from(Keypair::generate_ed25519().public());
+        let peer1 = PeerId::from(Keypair::generate_ed25519().public());
+        let relay1 = PeerId::from(Keypair::generate_ed25519().public());
+        let dir = std::env::temp_dir().join(format!("arcanet-ledger-dl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 8).unwrap();
+        let mut challenges = HashMap::new();
+        // Relays are operator-registered roles; clients cannot self-claim relay status.
+        engine.register_account(&relay1.to_string(), true, 0);
+        for peer in [&buyer, &provider, &peer1, &relay1] {
+            let _ = handle_ledger_request(
+                *peer,
+                LedgerRequest::Register,
+                &mut engine,
+                &mut challenges,
+                &path,
+            );
+            let _ = handle_ledger_request(
+                *peer,
+                LedgerRequest::Heartbeat,
+                &mut engine,
+                &mut challenges,
+                &path,
+            );
+        }
+        let _ = handle_ledger_request(
+            buyer,
+            LedgerRequest::Faucet,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let download_id = match handle_ledger_request(
+            buyer,
+            LedgerRequest::OpenDownload {
+                book_size: 1000,
+                download_id: "dl-test".into(),
+                book_id: None,
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        ) {
+            LedgerResponse::DownloadOpened {
+                download_id,
+                price_units,
+            } => {
+                assert_eq!(price_units, arcanet_ledger::UNITS_PER_ARC);
+                download_id
+            }
+            other => panic!("unexpected open response: {other:?}"),
+        };
+        let buyer_id = buyer.to_string();
+        let provider_id = provider.to_string();
+        let signature = buyer_key
+            .sign(&ledger_protocol::buyer_ack_payload(
+                &download_id,
+                &buyer_id,
+                "c1",
+                &provider_id,
+                500,
+            ))
+            .unwrap();
+        let ack = arcanet_ledger::BuyerChunkAck {
+            download_id: download_id.clone(),
+            buyer: buyer_id,
+            chunk_id: "c1".into(),
+            provider_id,
+            bytes: 500,
+            buyer_signature: signature,
+        };
+        let resp = handle_ledger_request(
+            provider,
+            LedgerRequest::SubmitBuyerAck(ack.clone()),
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Ok { .. }));
+        let resp = handle_ledger_request(
+            buyer,
+            LedgerRequest::SettleDownload {
+                download_id,
+                acks: vec![ack],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        match resp {
+            LedgerResponse::Settlement(outcome) => {
+                assert_eq!(
+                    outcome.provider_payouts.get(&provider.to_string()),
+                    Some(&50_000_000)
+                );
+                assert_eq!(outcome.burned_units, 30_000_000);
+            }
+            other => panic!("unexpected settlement: {other:?}"),
+        }
+        // A provider may additionally win the 15% random online-peer share.
+        assert!(engine.ledger.balance(&provider.to_string()) >= 50_000_000);
+        assert!(engine.ledger.is_conserved());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paid_download_with_book_id_unlocks_non_catalog_demand_reward() {
+        let importer = PeerId::from(Keypair::generate_ed25519().public());
+        let buyer_a_key = Keypair::generate_ed25519();
+        let buyer_b_key = Keypair::generate_ed25519();
+        let buyer_a = PeerId::from(buyer_a_key.public());
+        let buyer_b = PeerId::from(buyer_b_key.public());
+        let provider = PeerId::from(Keypair::generate_ed25519().public());
+        let dir =
+            std::env::temp_dir().join(format!("arcanet-ledger-demand-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 12).unwrap();
+        let mut challenges = HashMap::new();
+        for peer in [importer, buyer_a, buyer_b, provider] {
+            let _ = handle_ledger_request(
+                peer,
+                LedgerRequest::Register,
+                &mut engine,
+                &mut challenges,
+                &path,
+            );
+        }
+        let _ = handle_ledger_request(
+            importer,
+            LedgerRequest::RegisterNonCatalogBook {
+                book_id: "new-book".into(),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        for (idx, (buyer, buyer_key)) in [(buyer_a, &buyer_a_key), (buyer_b, &buyer_b_key)]
+            .into_iter()
+            .enumerate()
+        {
+            let _ = handle_ledger_request(
+                buyer,
+                LedgerRequest::Faucet,
+                &mut engine,
+                &mut challenges,
+                &path,
+            );
+            let download_id = format!("dl-demand-{idx}");
+            let resp = handle_ledger_request(
+                buyer,
+                LedgerRequest::OpenDownload {
+                    book_size: 1000,
+                    download_id: download_id.clone(),
+                    book_id: Some("new-book".into()),
+                },
+                &mut engine,
+                &mut challenges,
+                &path,
+            );
+            assert!(matches!(resp, LedgerResponse::DownloadOpened { .. }));
+            let buyer_id = buyer.to_string();
+            let provider_id = provider.to_string();
+            let signature = buyer_key
+                .sign(&ledger_protocol::buyer_ack_payload(
+                    &download_id,
+                    &buyer_id,
+                    "c1",
+                    &provider_id,
+                    100,
+                ))
+                .unwrap();
+            let ack = arcanet_ledger::BuyerChunkAck {
+                download_id: download_id.clone(),
+                buyer: buyer_id,
+                chunk_id: "c1".into(),
+                provider_id,
+                bytes: 100,
+                buyer_signature: signature,
+            };
+            let resp = handle_ledger_request(
+                buyer,
+                LedgerRequest::SettleDownload {
+                    download_id,
+                    acks: vec![ack],
+                },
+                &mut engine,
+                &mut challenges,
+                &path,
+            );
+            assert!(matches!(resp, LedgerResponse::Settlement(_)));
+        }
+        assert!(engine.rewarded_books.contains("new-book"));
+        assert_eq!(
+            engine.ledger.balance(&importer.to_string()),
+            arcanet_ledger::ArcParams::testnet().import_immediate_units
+        );
+        assert!(engine.ledger.is_conserved());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_registered_manifest_counts_storage_without_holder_list() {
+        let peer = PeerId::from(Keypair::generate_ed25519().public());
+        let peer_id = peer.to_string();
+        let dir = std::env::temp_dir().join(format!(
+            "arcanet-ledger-automanifest-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 41).unwrap();
+        let mut challenges = HashMap::new();
+        let _ = handle_ledger_request(
+            peer,
+            LedgerRequest::Register,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let shard_len = arcanet_core::canonical_shard_size(10_000) as u64;
+        let data = vec![7u8; shard_len as usize];
+        let chunk_id = blake3::hash(&data).to_hex().to_string();
+        let entry = arcanet_ledger::InventoryEntry {
+            manifest_id: "manifest-auto".into(),
+            chunk_id: chunk_id.clone(),
+            bytes: shard_len,
+        };
+        // Before registration the chunk has zero weight and is rejected.
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SubmitInventory {
+                entries: vec![entry.clone()],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Error { .. }));
+
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::RegisterManifests {
+                manifests: vec![ledger_protocol::ManifestRegistration {
+                    manifest_id: "manifest-auto".into(),
+                    book_id: "b".repeat(64),
+                    md5: String::new(),
+                    original_size: 10_000,
+                    chunks: vec![chunk_id.clone()],
+                }],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Ok { .. }));
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SubmitInventory {
+                entries: vec![entry],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let (challenge_id, challenged_chunk) = match resp {
+            LedgerResponse::StorageChallenge {
+                challenge_id,
+                chunk_id,
+                ..
+            } => (challenge_id, chunk_id),
+            other => panic!("unexpected challenge: {other:?}"),
+        };
+        assert_eq!(challenged_chunk, chunk_id);
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SubmitStorageProof {
+                challenge_id,
+                chunk_id: chunk_id.clone(),
+                data,
+                proof_mode: "chunk".into(),
+                subchunk_merkle: Vec::new(),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        match resp {
+            LedgerResponse::StorageAccepted { weight_bytes, .. } => {
+                assert_eq!(weight_bytes, shard_len);
+            }
+            other => panic!("unexpected proof response: {other:?}"),
+        }
+        let _ = handle_ledger_request(
+            peer,
+            LedgerRequest::Faucet,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::QueryHistory {
+                peer: None,
+                limit: 10,
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        match resp {
+            LedgerResponse::History {
+                peer: target,
+                entries,
+            } => {
+                assert_eq!(target, peer_id);
+                assert!(entries.iter().any(|entry| entry.kind == "faucet"));
+            }
+            other => panic!("unexpected history response: {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loaded_ledger_applies_new_runtime_params_without_resetting_state() {
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 30).unwrap();
+        let network = engine.network_id.clone();
+        let genesis = engine.genesis_hash.clone();
+        engine.register_account("alice", false, 0);
+        let mut params = arcanet_ledger::ArcParams::testnet();
+        params.network_id = "should-not-replace".into();
+        params.online_interval_min_secs = 60;
+        params.online_interval_max_secs = 60;
+        apply_runtime_ledger_params(&mut engine, params);
+        assert_eq!(engine.params.online_interval_min_secs, 60);
+        assert_eq!(engine.params.online_interval_max_secs, 60);
+        assert_eq!(engine.network_id, network);
+        assert_eq!(engine.params.network_id, network);
+        assert_eq!(engine.genesis_hash, genesis);
+        assert!(engine.accounts.contains_key("alice"));
+    }
+
+    #[test]
+    fn transfer_protocol_burns_tax_and_persists_link() {
+        let sender = PeerId::from(Keypair::generate_ed25519().public());
+        let recipient = PeerId::from(Keypair::generate_ed25519().public());
+        let dir =
+            std::env::temp_dir().join(format!("arcanet-ledger-transfer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 15).unwrap();
+        let mut challenges = HashMap::new();
+        for peer in [sender, recipient] {
+            let _ = handle_ledger_request(
+                peer,
+                LedgerRequest::Register,
+                &mut engine,
+                &mut challenges,
+                &path,
+            );
+        }
+        let _ = handle_ledger_request(
+            sender,
+            LedgerRequest::Faucet,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let resp = handle_ledger_request(
+            sender,
+            LedgerRequest::Transfer {
+                to: recipient.to_string(),
+                amount_units: 100_000_000,
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        match resp {
+            LedgerResponse::Transferred {
+                net_units,
+                tax_burned_units,
+                balance_units,
+                ..
+            } => {
+                assert_eq!(net_units, 90_000_000);
+                assert_eq!(tax_burned_units, 10_000_000);
+                assert_eq!(balance_units, 0);
+            }
+            other => panic!("unexpected transfer response: {other:?}"),
+        }
+        assert_eq!(engine.ledger.balance(&recipient.to_string()), 90_000_000);
+        assert!(engine.are_transfer_linked(&sender.to_string(), &recipient.to_string()));
+        assert!(engine.ledger.is_conserved());
+        let loaded = arcanet_ledger::LedgerEngine::load(&path).unwrap().unwrap();
+        assert!(loaded.are_transfer_linked(&sender.to_string(), &recipient.to_string()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_checkpoint_signature_verifies_and_detects_tampering() {
+        let relay_key = Keypair::generate_ed25519();
+        let relay = PeerId::from(relay_key.public());
+        let dir =
+            std::env::temp_dir().join(format!("arcanet-ledger-checkpoint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 14).unwrap();
+        let mut challenges = HashMap::new();
+        let response = handle_ledger_request(
+            relay,
+            LedgerRequest::QueryCheckpoint,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(!verify_checkpoint_signature(&response));
+        let signed = sign_checkpoint_response(response, &relay_key, &relay);
+        assert!(verify_checkpoint_signature(&signed));
+        let tampered = match signed {
+            LedgerResponse::Checkpoint {
+                network_id,
+                genesis_hash,
+                seq,
+                hash,
+                relay,
+                relay_signature,
+            } => LedgerResponse::Checkpoint {
+                network_id,
+                genesis_hash,
+                seq: seq + 1,
+                hash,
+                relay,
+                relay_signature,
+            },
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(!verify_checkpoint_signature(&tampered));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_rejects_invalid_ack_and_reset_is_relay_only() {
+        let peer = PeerId::from(Keypair::generate_ed25519().public());
+        let relay = PeerId::from(Keypair::generate_ed25519().public());
+        let dir =
+            std::env::temp_dir().join(format!("arcanet-ledger-security-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 13).unwrap();
+        let mut challenges = HashMap::new();
+        engine.register_account(&relay.to_string(), true, 0);
+        for p in [peer, relay] {
+            let _ = handle_ledger_request(
+                p,
+                LedgerRequest::Register,
+                &mut engine,
+                &mut challenges,
+                &path,
+            );
+        }
+        let _ = handle_ledger_request(
+            peer,
+            LedgerRequest::Faucet,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let _ = handle_ledger_request(
+            peer,
+            LedgerRequest::OpenDownload {
+                book_size: 1000,
+                download_id: "dl-sec".into(),
+                book_id: None,
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        let forged = arcanet_ledger::BuyerChunkAck {
+            download_id: "dl-sec".into(),
+            buyer: peer.to_string(),
+            chunk_id: "c1".into(),
+            provider_id: relay.to_string(),
+            bytes: 100,
+            buyer_signature: vec![0; 64],
+        };
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::SettleDownload {
+                download_id: "dl-sec".into(),
+                acks: vec![forged],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Error { .. }));
+        assert!(engine.downloads.contains_key("dl-sec"));
+
+        let old_genesis = engine.genesis_hash.clone();
+        let resp = handle_ledger_request(
+            peer,
+            LedgerRequest::ResetTestnet,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Error { .. }));
+        assert_eq!(engine.genesis_hash, old_genesis);
+        let resp = handle_ledger_request(
+            relay,
+            LedgerRequest::ResetTestnet,
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Ok { .. }));
+        assert_ne!(engine.genesis_hash, old_genesis);
+        assert!(engine.downloads.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_catalog_and_demand_protocol_roundtrip() {
+        let alice = PeerId::from(Keypair::generate_ed25519().public());
+        let bob = PeerId::from(Keypair::generate_ed25519().public());
+        let carol = PeerId::from(Keypair::generate_ed25519().public());
+        let dir = std::env::temp_dir().join(format!("arcanet-ledger-imp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("ledger/state.json");
+        let mut engine =
+            arcanet_ledger::LedgerEngine::new(arcanet_ledger::ArcParams::testnet(), 9).unwrap();
+        let md5 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        engine.set_catalog(arcanet_ledger::CatalogSnapshot::from_md5s(1, [md5]));
+        let mut challenges = HashMap::new();
+        for peer in [&alice, &bob, &carol] {
+            let _ = handle_ledger_request(
+                *peer,
+                LedgerRequest::Register,
+                &mut engine,
+                &mut challenges,
+                &path,
+            );
+        }
+        let resp = handle_ledger_request(
+            alice,
+            LedgerRequest::ClaimCatalogImport {
+                books: vec![("book-1".into(), md5.into())],
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        match resp {
+            LedgerResponse::ImportGrant {
+                granted,
+                book_count,
+                immediate_units,
+                ..
+            } => {
+                assert!(granted);
+                assert_eq!(book_count, 1);
+                assert_eq!(immediate_units, 200_000);
+            }
+            other => panic!("unexpected grant: {other:?}"),
+        }
+        let resp = handle_ledger_request(
+            alice,
+            LedgerRequest::RegisterNonCatalogBook {
+                book_id: "new-book".into(),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(resp, LedgerResponse::Ok { .. }));
+        let resp = handle_ledger_request(
+            bob,
+            LedgerRequest::DemandDownload {
+                book_id: "new-book".into(),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(
+            resp,
+            LedgerResponse::ImportGrant { granted: false, .. }
+        ));
+        let resp = handle_ledger_request(
+            carol,
+            LedgerRequest::DemandDownload {
+                book_id: "new-book".into(),
+            },
+            &mut engine,
+            &mut challenges,
+            &path,
+        );
+        assert!(matches!(
+            resp,
+            LedgerResponse::ImportGrant { granted: true, .. }
+        ));
+        assert_eq!(
+            engine.ledger.balance(&alice.to_string()),
+            400_000,
+            "catalog immediate + unlocked immediate"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
